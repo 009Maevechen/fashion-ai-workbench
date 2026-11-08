@@ -8,10 +8,12 @@ import {
 import { cropAndUpscaleRegion } from "@/lib/ai/product-visual-regions";
 import { moveFileToTrash } from "@/lib/ai/storage";
 import { invalidateForAssetChange } from "@/lib/workflow";
+import { confirmGarmentDetailEvidence, normalizeGarmentDetailNote } from "@/lib/garment-detail-lock";
 
 const DETAIL_CROP_KEYS = [
   "productFrontImage",
   "productBackImage",
+  "productSideImage",
   "productDetailImage",
   "printCloseupImage",
   "buttonCloseupImage",
@@ -33,8 +35,12 @@ const cropSchema = z.object({
     width: z.number().min(0.01).max(1),
     height: z.number().min(0.01).max(1),
   }),
+  note: z.string().max(1000).optional(),
 });
-const confirmSchema = z.object({ assetKey: assetKeySchema });
+const confirmSchema = z.union([
+  z.object({ assetKey: assetKeySchema }),
+  z.object({ assetKeys: z.array(assetKeySchema).min(1) }),
+]);
 
 export async function POST(request: Request, { params }: { params: Promise<{ id: string }> }) {
   try {
@@ -45,6 +51,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     const source = project.assets.garmentEnhancedImage || project.assets.garmentImage;
     if (!source) throw new Error("请先上传并保存产品主图");
     const previous = project.assets[input.assetKey];
+    const note = normalizeGarmentDetailNote(input.note);
     const cropped = await cropAndUpscaleRegion(project.sku, source, input.boundingBox);
     const now = new Date().toISOString();
     const updated = await updateProjectWith(id, (current) => ({
@@ -59,6 +66,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
           needsReview: false,
           confirmed: true,
           reason: "用户从产品主图手动框选并确认",
+          ...(note ? { note } : {}),
           createdAt: now,
           reviewedAt: now,
         },
@@ -76,28 +84,22 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
 export async function PATCH(request: Request, { params }: { params: Promise<{ id: string }> }) {
   try {
     const id = (await params).id;
-    const { assetKey } = confirmSchema.parse(await request.json());
+    const input = confirmSchema.parse(await request.json());
+    const assetKeys = "assetKeys" in input ? [...new Set(input.assetKeys)] : [input.assetKey];
     const project = await getProject(id);
     if (!project) throw new Error("商品项目不存在");
-    if (!project.assets[assetKey]) throw new Error("该补充素材还没有可确认的图片");
-    const currentEvidence = project.assetEvidence?.[assetKey];
-    if (!currentEvidence) throw new Error("该补充素材没有可确认的来源信息，请重新上传或从主图框选");
     const now = new Date().toISOString();
     const updated = await updateProjectWith(id, (current) => ({
-      assetEvidence: {
-        ...(current.assetEvidence || {}),
-        [assetKey]: {
-          ...currentEvidence,
-          needsReview: false,
-          confirmed: true,
-          reason: currentEvidence.source === "ai_crop" ? "AI建议裁图已经用户人工确认" : currentEvidence.reason,
-          reviewedAt: now,
-        },
-      },
+      assetEvidence: confirmGarmentDetailEvidence(current, assetKeys, now),
       garmentDetailLock: undefined,
     }));
-    await invalidateForAssetChange(id, assetKey);
-    return NextResponse.json({ project: updated, evidence: updated.assetEvidence?.[assetKey] });
+    for (const assetKey of assetKeys) await invalidateForAssetChange(id, assetKey);
+    return NextResponse.json({
+      project: updated,
+      evidence: assetKeys.length === 1 ? updated.assetEvidence?.[assetKeys[0]] : undefined,
+      evidences: Object.fromEntries(assetKeys.map((assetKey) => [assetKey, updated.assetEvidence?.[assetKey]])),
+      confirmedCount: assetKeys.length,
+    });
   } catch (error) {
     return NextResponse.json({ error: error instanceof Error ? error.message : "确认补充素材失败" }, { status: 400 });
   }

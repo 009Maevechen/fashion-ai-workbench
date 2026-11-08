@@ -2,6 +2,7 @@
 
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { usePathname, useRouter } from "next/navigation";
+import {useDialogFocus} from "@/components/ui/StudioUI";
 
 type Guard = { dirty: boolean; save: () => Promise<void> };
 type Pending = { kind: "route"; href: string; scroll?: boolean } | { kind: "back" };
@@ -135,6 +136,7 @@ export default function ProductionNavigationGuard({ children }: { children: Reac
     setPending(null);
     setError("");
   }
+  const dialogRef=useDialogFocus(Boolean(pending),()=>{if(!saving)cancel()});
 
   useEffect(() => {
     if (!pending) return;
@@ -155,7 +157,7 @@ export default function ProductionNavigationGuard({ children }: { children: Reac
 
   return <Context.Provider value={{ register, navigate }}>
     {children}
-    {pending && <div className="production-leave-backdrop" role="presentation">
+    {pending && <div ref={dialogRef} tabIndex={-1} className="production-leave-backdrop" role="presentation">
       <section className="production-leave-dialog" role="alertdialog" aria-modal="true" aria-labelledby="production-leave-title" aria-describedby="production-leave-description">
         <span className="section-kicker">未保存的商品资料</span>
         <h2 id="production-leave-title">离开前是否保存？</h2>

@@ -47,7 +47,8 @@ function supportsWorkflow(provider: ApiProviderPublic, workflow: ModelWorkflowTy
   if (workflow === "research" || workflow === "assistant" || workflow === "correction" || workflow === "prompt-optimize")
     return ["syc-openai-compatible", "openai-compatible", "volcengine", "custom"].includes(provider.type);
   if (workflow === "tryon") return true;
-  return provider.type !== "bfl" && provider.type !== "fashn";
+  // FASHN 用 Edit 接口支持三姿势和复色；BFL 只有换装。
+  return provider.type !== "bfl";
 }
 
 export default function WorkflowModelAssignment({
@@ -65,10 +66,33 @@ export default function WorkflowModelAssignment({
     [error, setError] = useState(""),
     [expanded, setExpanded] = useState(true);
   useEffect(() => {
-    fetch("/api/settings/providers", { cache: "no-store" })
-      .then((response) => response.json())
-      .then((data) => setProviders(Array.isArray(data) ? data : []))
-      .catch(() => setError("模型列表读取失败"));
+    let active = true;
+    const refresh = async () => {
+      try {
+        const [providerResponse, assignmentResponse] = await Promise.all([
+          fetch("/api/settings/providers", { cache: "no-store" }),
+          fetch("/api/settings/workflow-models", { cache: "no-store" }),
+        ]);
+        const providerData = await providerResponse.json();
+        const assignmentData = await assignmentResponse.json();
+        if (!providerResponse.ok || !assignmentResponse.ok)
+          throw new Error(assignmentData?.error || "模型列表读取失败");
+        if (!active) return;
+        setProviders(Array.isArray(providerData) ? providerData : []);
+        setBindings(assignmentData.bindings);
+        setRuntime(assignmentData.runtime);
+        setError("");
+      } catch {
+        if (active) setError("模型列表读取失败");
+      }
+    };
+    const handleChange = () => void refresh();
+    void refresh();
+    window.addEventListener("workbench:model-settings-changed", handleChange);
+    return () => {
+      active = false;
+      window.removeEventListener("workbench:model-settings-changed", handleChange);
+    };
   }, []);
   const enabledProviders = useMemo(
     () => providers.filter((provider) => provider.enabled),

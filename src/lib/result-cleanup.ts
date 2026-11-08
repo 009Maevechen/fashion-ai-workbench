@@ -2,7 +2,7 @@ import type {Job,Project,StepStatus,TargetColor} from "./db";
 import type {WorkflowType} from "./ai/types";
 
 export function hasWorkflowResults(project:Project,jobs:Job[],workflow:WorkflowType){
-  if(jobs.some(job=>job.workflow===workflow&&job.outputImages.length>0))return true;
+  if(jobs.some(job=>job.workflow===workflow))return true;
   if(workflow==="tryon")return Boolean(project.confirmedTryonImage);
   if(workflow==="pose")return Boolean(project.confirmedPoseImages?.length);
   return Boolean(project.confirmedRecolorImages?.length||(project.targetColors||[]).some(color=>color.poseResults?.length));

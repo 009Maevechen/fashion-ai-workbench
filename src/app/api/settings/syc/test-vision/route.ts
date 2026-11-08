@@ -11,13 +11,16 @@ const schema = z.object({
 
 export async function POST(request: Request) {
   const started = Date.now();
+  const draft = schema.parse(await request.json());
   try {
-    const result = await testSycVision(schema.parse(await request.json()));
-    await updateSycTestResult("vision", "success", undefined, result.latencyMs).catch(() => {});
-    return NextResponse.json(result);
+    const result = await testSycVision(draft);
+    if (!draft.apiKey?.trim())
+      await updateSycTestResult("vision", "success", undefined, result.latencyMs).catch(() => {});
+    return NextResponse.json({ ...result, draftOnly: Boolean(draft.apiKey?.trim()) });
   } catch (error) {
     const message = error instanceof Error ? error.message : "视觉模型测试失败";
-    await updateSycTestResult("vision", "failed", message, Date.now() - started).catch(() => {});
+    if (!draft.apiKey?.trim())
+      await updateSycTestResult("vision", "failed", message, Date.now() - started).catch(() => {});
     return NextResponse.json({ error: message }, { status: 400 });
   }
 }

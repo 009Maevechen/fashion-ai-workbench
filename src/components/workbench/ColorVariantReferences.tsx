@@ -3,7 +3,9 @@
 import { useRef, useState } from "react";
 import type { TargetColor } from "@/lib/db";
 import { thumbnailUrl } from "@/lib/image-url";
+import {recolorColorName} from "@/lib/color-sets";
 import type { Runner } from "./types";
+import PartColorEditor from "./PartColorEditor";
 
 // 每个颜色款只启用一张当前参考图；旧图保留为历史记录但绝不参与分析或生成。
 export default function ColorVariantReferences({
@@ -13,6 +15,7 @@ export default function ColorVariantReferences({
   busy,
   run,
   refreshProject,
+  hasBasePose,
   onSelectColor,
   onRemoveColor,
   onPreview,
@@ -23,6 +26,7 @@ export default function ColorVariantReferences({
   busy: boolean;
   run: Runner;
   refreshProject: () => Promise<void>;
+  hasBasePose: boolean;
   onSelectColor: (id: string) => void;
   onRemoveColor: (id: string) => Promise<void>;
   onPreview: (url: string) => void;
@@ -192,7 +196,7 @@ export default function ColorVariantReferences({
                       {expanded ? "▼" : "▶"}
                     </span>
                     <span className="color-variant-name">
-                      {color.userConfirmedName || color.name || "未命名颜色"}
+                      {recolorColorName(color) || "未命名颜色"}
                     </span>
                     {color.referenceNeedsReview && (
                       <span className="badge failed">需人工确认</span>
@@ -225,6 +229,7 @@ export default function ColorVariantReferences({
                   </div>
                 </div>
                 {expanded && (
+                  <>
                   <div className="color-variant-refs">
                     {refs.map((img) => (
                       <div
@@ -285,6 +290,16 @@ export default function ColorVariantReferences({
                       ＋ 上传新的唯一参考图
                     </button>
                   </div>
+                  <PartColorEditor
+                      key={`${color.id}-${color.partRecolor?.detectedAt || ""}-${color.partRecolor?.enabled ? 1 : 0}-${color.partRecolor?.parts.length || 0}`}
+                      projectId={projectId}
+                      color={color}
+                      busy={busy}
+                      run={run}
+                      refreshProject={refreshProject}
+                      canDetect={hasBasePose && refs.length > 0}
+                    />
+                  </>
                 )}
               </div>
             );

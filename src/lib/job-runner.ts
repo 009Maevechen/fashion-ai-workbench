@@ -1,26 +1,33 @@
 import "server-only";
 import crypto from "node:crypto";
-import {addOperation,cancelWorkflowGeneration,getJob,getOperation,listOperations,markInterruptedJobs,markInterruptedOperations,patchOperation,reconcileGeneratingProjects,type Operation} from "./db";
+import {addOperation,cancelWorkflowGeneration,getJob,getOperation,getProject,listOperations,markInterruptedJobs,markInterruptedOperations,patchOperation,reconcileGeneratingProjects,type Operation} from "./db";
 import type {ModelSlot} from "./ai/provider-settings-types";
 import {executeInpaint,executePose,executeRecolor,executeTryon} from "./workflow";
 import {refineCorrectionRequest} from "./ai/correction-refine";
 import type {CorrectionCommandPlan} from "./correction-command";
 import {normalizeCorrectionCommandPlan} from "./correction-command";
 import type {WorkflowType} from "./ai/types";
-import {clearGenerationCancellation,isGenerationCancelled,markGenerationCancelled} from "./generation-cancel";
+import {isOperationCancelled,markOperationsCancelled,releaseOperationCancellation} from "./generation-cancel";
+import {usesCurrentWorkflowRuntime,withCurrentWorkflowRuntime} from "./workflow-runtime-version";
+import {explainWorkflowFailure} from "./generation-retry";
+import {refreshPoseReferencePayload} from "./pose-reference-refresh";
+import {usesPartRecolor} from "./part-recolor";
+import {runInOperation} from "./operation-context";
+import {findOperationForJob} from "./operation-lookup";
 
 type JobRuntimeGlobal=typeof globalThis&{
   __workbenchJobStateInitialization?:Promise<void>;
   __workbenchOperationQueue?:Operation[];
   __workbenchActiveOperationCount?:number;
+  __workbenchActiveOperations?:Map<string,WorkflowType>;
   __workbenchEnqueueTail?:Promise<void>;
 };
 const jobRuntime=globalThis as JobRuntimeGlobal;
 // 一次只展开一个完整工作流。单个工作流本身可能包含 2 至 4 张大图，
 // Windows 上再并行多个工作流会让 Node、Sharp 和 Electron 同时争抢内存。
-const MAX_CONCURRENT_GENERATIONS=1;
+const MAX_CONCURRENT_RECOLOR_OPERATIONS=2;
 function activeOperationScope(workflow:WorkflowType,payload:Record<string,unknown>){
-  if(workflow==="recolor")return `${workflow}:${String(payload.targetColorId||payload.colorName||"unscoped").trim().toLocaleLowerCase("zh-CN")}`;
+  if(workflow==="recolor")return `${workflow}:${String(payload.targetColorId||payload.colorName||"unscoped").trim().toLocaleLowerCase("zh-CN")}:slot-${String(payload.slot||"batch")}`;
   if(workflow==="inpaint")return `${workflow}:${String(payload.sourceImageId||payload.sourceImage||payload.maskImage||"unscoped")}`;
   // 换装和三姿势一次操作就是当前项目的一整组生成。跨标签页重复点击时
   // 必须复用正在运行的操作，不能再排一组相同的上游 API 调用。
@@ -33,15 +40,82 @@ export async function initializeJobState(){
   await jobRuntime.__workbenchJobStateInitialization;
 }
 async function execute(workflow:WorkflowType,payload:unknown){if(workflow==="tryon")return executeTryon(payload as Parameters<typeof executeTryon>[0]);if(workflow==="pose")return executePose(payload as Parameters<typeof executePose>[0]);if(workflow==="inpaint")return executeInpaint(payload as Parameters<typeof executeInpaint>[0]);return executeRecolor(payload as Parameters<typeof executeRecolor>[0])}
-async function run(operation:Operation){try{await patchOperation(operation.id,{status:"running"});const results=await execute(operation.workflow,operation.payload);if(isGenerationCancelled(operation.projectId,operation.workflow)){await patchOperation(operation.id,{status:"interrupted",error:"任务已被用户取消"});return}const jobIds=results.flatMap(result=>"id" in result&&typeof result.id==="string"?[result.id]:[]),errors=results.flatMap(result=>"error" in result&&result.error?[String(result.error)]:[]);await patchOperation(operation.id,{status:errors.length===results.length?"failed":"success",jobIds,error:errors.length?errors.join("；"):undefined})}catch(error){if(isGenerationCancelled(operation.projectId,operation.workflow)){await patchOperation(operation.id,{status:"interrupted",error:"任务已被用户取消"});return}await patchOperation(operation.id,{status:"failed",error:error instanceof Error?error.message:"后台任务执行失败"})}}
+async function run(operation: Operation) {
+  try {
+    // 排队期间被暂停的任务不再启动，也不会把“已中断”改回“运行中”。
+    if (isOperationCancelled(operation.id)) {
+      await patchOperation(operation.id, { status: "interrupted", error: "任务已被用户取消" });
+      return;
+    }
+    await patchOperation(operation.id, { status: "running" });
+    const results = await runInOperation(operation.id, () =>
+      execute(operation.workflow, operation.payload),
+    );
+    if (isOperationCancelled(operation.id)) {
+      await patchOperation(operation.id, {
+        status: "interrupted",
+        error: "任务已被用户取消",
+      });
+      return;
+    }
+    const jobIds = results.flatMap((result) =>
+        "id" in result && typeof result.id === "string" ? [result.id] : [],
+      ),
+      errors = results.flatMap((result) =>
+        "error" in result && result.error ? [String(result.error)] : [],
+      );
+    // 任务创建时已逐个挂上；这里合并而不是覆盖，防止丢掉中途已挂上的编号。
+    const linked = (await getOperation(operation.id))?.jobIds || [];
+    await patchOperation(operation.id, {
+      status: errors.length === results.length ? "failed" : "success",
+      jobIds: [...new Set([...linked, ...jobIds])],
+      error: errors.length ? errors.join("；") : undefined,
+    });
+  } catch (error) {
+    if (isOperationCancelled(operation.id)) {
+      await patchOperation(operation.id, {
+        status: "interrupted",
+        error: "任务已被用户取消",
+      });
+      return;
+    }
+    await patchOperation(operation.id, {
+      status: "failed",
+      error: explainWorkflowFailure(
+        error instanceof Error ? error.message : "后台任务执行失败",
+      ),
+    });
+  } finally {
+    releaseOperationCancellation(operation.id);
+    // 后台预检失败时可能还没有单张 Job；仍需把客户端先写入的“生成中”
+    // 对账为失败，避免页面永久停在生成状态。
+    await reconcileGeneratingProjects();
+  }
+}
 function drainOperationQueue(){
   const queue=jobRuntime.__workbenchOperationQueue??=[];
   jobRuntime.__workbenchOperationQueue=queue;
-  jobRuntime.__workbenchActiveOperationCount??=0;
-  while(jobRuntime.__workbenchActiveOperationCount<MAX_CONCURRENT_GENERATIONS&&queue.length){
-    const operation=queue.shift()!;
-    jobRuntime.__workbenchActiveOperationCount++;
-    void run(operation).finally(()=>{jobRuntime.__workbenchActiveOperationCount=Math.max(0,(jobRuntime.__workbenchActiveOperationCount||1)-1);drainOperationQueue()});
+  const active=jobRuntime.__workbenchActiveOperations??new Map<string,WorkflowType>();
+  jobRuntime.__workbenchActiveOperations=active;
+  jobRuntime.__workbenchActiveOperationCount=active.size;
+  while(queue.length){
+    const activeWorkflows=[...active.values()];
+    const index=queue.findIndex(operation=>
+      active.size===0||(
+        operation.workflow==="recolor"&&
+        activeWorkflows.every(workflow=>workflow==="recolor")&&
+        active.size<MAX_CONCURRENT_RECOLOR_OPERATIONS
+      )
+    );
+    if(index<0)break;
+    const [operation]=queue.splice(index,1);
+    active.set(operation.id,operation.workflow);
+    jobRuntime.__workbenchActiveOperationCount=active.size;
+    void run(operation).finally(()=>{
+      active.delete(operation.id);
+      jobRuntime.__workbenchActiveOperationCount=active.size;
+      drainOperationQueue();
+    });
   }
 }
 function schedule(operation:Operation){
@@ -51,25 +125,47 @@ function schedule(operation:Operation){
   drainOperationQueue();
 }
 async function serializeEnqueue<T>(work:()=>Promise<T>){const previous=jobRuntime.__workbenchEnqueueTail||Promise.resolve();let release!:()=>void;jobRuntime.__workbenchEnqueueTail=new Promise<void>(resolve=>{release=resolve});await previous.catch(()=>{});try{return await work()}finally{release()}}
-export async function enqueueWorkflow(workflow:WorkflowType,payload:{projectId:string},idempotencyKey?:string){await initializeJobState();return serializeEnqueue(async()=>{clearGenerationCancellation(payload.projectId,workflow);const now=new Date().toISOString();
+export async function enqueueWorkflow(workflow:WorkflowType,payload:{projectId:string},idempotencyKey?:string){await initializeJobState();return serializeEnqueue(async()=>{const now=new Date().toISOString();
+    const currentPayload=withCurrentWorkflowRuntime(payload);
     const existing=await listOperations(payload.projectId);
     // 第一层：显式幂等键可安全复用已成功请求。
-    if(idempotencyKey){const dup=existing.find(item=>item.workflow===workflow&&item.payload&&(item.payload as Record<string,unknown>).idempotencyKey===idempotencyKey&&["queued","running","success"].includes(item.status));if(dup)return dup}
+    if(idempotencyKey){const dup=existing.find(item=>item.workflow===workflow&&usesCurrentWorkflowRuntime(item.payload)&&item.payload&&(item.payload as Record<string,unknown>).idempotencyKey===idempotencyKey&&["queued","running","success"].includes(item.status));if(dup)return dup}
     // 第二层：浏览器多标签页、双击或网络重发没有共享前端 busy 状态，服务端仍要
     // 按项目+业务范围拦住重复活动操作。不同复色款仍保留各自独立范围。
-    const scope=activeOperationScope(workflow,payload as Record<string,unknown>),active=existing.find(item=>item.workflow===workflow&&["queued","running"].includes(item.status)&&activeOperationScope(workflow,(item.payload||{}) as Record<string,unknown>)===scope);
+    const scope=activeOperationScope(workflow,currentPayload),active=existing.find(item=>item.workflow===workflow&&usesCurrentWorkflowRuntime(item.payload)&&["queued","running"].includes(item.status)&&activeOperationScope(workflow,(item.payload||{}) as Record<string,unknown>)===scope);
     if(active)return active;
-    const operation:Operation={id:crypto.randomUUID(),projectId:payload.projectId,workflow,status:"queued",payload:{...payload,idempotencyKey:idempotencyKey||crypto.randomUUID()},jobIds:[],createdAt:now,updatedAt:now};await addOperation(operation);schedule(operation);return operation
+    const operation:Operation={id:crypto.randomUUID(),projectId:payload.projectId,workflow,status:"queued",payload:{...currentPayload,idempotencyKey:idempotencyKey||crypto.randomUUID()},jobIds:[],createdAt:now,updatedAt:now};await addOperation(operation);schedule(operation);return operation
   })}
 // 暂停某个项目工作流的生图：标记取消、中断未完成任务、从内存队列移除排队操作并对账项目状态。
-export async function cancelGeneration(projectId:string,workflow:WorkflowType){await initializeJobState();markGenerationCancelled(projectId,workflow);await cancelWorkflowGeneration(projectId,workflow);const queue=jobRuntime.__workbenchOperationQueue;if(queue){jobRuntime.__workbenchOperationQueue=queue.filter(operation=>!(operation.projectId===projectId&&operation.workflow===workflow))}return {cancelled:true}}
+// 暂停：这个项目、这个流程当前所有排队和正在运行的任务一起取消。正在跑的任务会在下一个检查点
+// （每张图开始前、提交服务商前、结果下载后、质检前）停下；已经交给服务商的请求无法收回。
+// 取消编号只记当时存在的任务，之后点“开始”会得到全新的一批，旧任务不会恢复。
+export async function cancelGeneration(projectId:string,workflow:WorkflowType){
+  await initializeJobState();
+  const queue=jobRuntime.__workbenchOperationQueue;
+  const queuedIds=(queue||[]).filter(operation=>operation.projectId===projectId&&operation.workflow===workflow).map(operation=>operation.id);
+  const storedIds=(await listOperations(projectId)).filter(operation=>operation.workflow===workflow&&(operation.status==="queued"||operation.status==="running")).map(operation=>operation.id);
+  markOperationsCancelled([...queuedIds,...storedIds]);
+  await cancelWorkflowGeneration(projectId,workflow);
+  const remaining=jobRuntime.__workbenchOperationQueue;
+  if(remaining)jobRuntime.__workbenchOperationQueue=remaining.filter(operation=>!(operation.projectId===projectId&&operation.workflow===workflow));
+  // 已从队列移除、永远不会 run 的任务在这里释放标记。
+  for(const id of queuedIds)releaseOperationCancellation(id);
+  return {cancelled:true}
+}
 export async function retryOperation(id:string){const operation=await getOperation(id);if(!operation)throw new Error("本地任务不存在");if(operation.status==="queued"||operation.status==="running")throw new Error("任务仍在执行中");return enqueueWorkflow(operation.workflow,operation.payload as {projectId:string})}
 export async function retryJob(id:string,modelPreference:ModelSlot="primary",correctionRequest?:string,confirmedPlan?:CorrectionCommandPlan){
   const job=await getJob(id);if(!job)throw new Error("生成任务不存在");
   if(job.phase&&!["success","failed","interrupted"].includes(job.phase))throw new Error("任务仍在执行中");
-  const operations=await listOperations(job.projectId),operation=operations.find(item=>item.jobIds.includes(id));
+  const operations=await listOperations(job.projectId),operation=findOperationForJob(job,operations);
   if(!operation)throw new Error("找不到该任务的原始请求，无法安全重试");
+  // 原始请求还在跑（例如整组图已出完、正在做生成后质检）时不能单张重试：
+  // 同范围的活动请求会被去重复用，点击后不会真的重新生成。
+  if(operation.status==="queued"||operation.status==="running")throw new Error("这组图片的原始任务还没结束（可能正在做生成后质检），请等它完成后再重新生成这一张");
   const payload:Record<string,unknown>={...(operation.payload as Record<string,unknown>),slot:job.slot,modelPreference};
+  if(job.workflow==="pose"){const current=await getProject(job.projectId);if(current)Object.assign(payload,refreshPoseReferencePayload(payload,current))}
+  // 局部换色的部位以颜色款当前保存的为准；用户改过部位后重试不能沿用冻结的旧部位。
+  if(job.workflow==="recolor"){const current=await getProject(job.projectId),color=current?.targetColors?.find(item=>item.id===job.targetColorId);if(current&&color){if(usesPartRecolor(color))payload.variantPartOverrides=color.partRecolor!.parts;else delete payload.variantPartOverrides}}
   payload.mode="quality";
   payload.correctionQualityBaseline=job.correctionQualityBaseline||job.outputImages[0]||job.inputImages[0];
   const correction=correctionRequest?.trim();
@@ -90,9 +186,16 @@ export async function retryJob(id:string,modelPreference:ModelSlot="primary",cor
     }else if(job.workflow==="pose"){
       payload.sourceImage=job.outputImages[0];
     }else{
-      // 复色纠正仍从同一张已确认姿势 master 独立生成，禁止把上一张
-      // 复色候选继续当源图，避免颜色和画质逐代累积偏移。
-      delete payload.sourceOverride;
+      // 咒语的语义是修改用户当前看到的结果。复色旧逻辑会退回姿势母图
+      // 重新生成，导致命令看似执行、实际却没有编辑当前复色图。保留同组
+      // 其他姿势作为索引，只把当前 slot 替换为已保存结果；画质仍由最早的
+      // correctionQualityBaseline 独立验收，避免连续编辑静默变糊。
+      const project=await getProject(job.projectId),slot=Math.max(1,job.slot||1),existing=Array.isArray(payload.poseImages)?payload.poseImages.filter((item):item is string=>typeof item==="string"&&Boolean(item)):(project?.confirmedPoseImages||[]),sources=existing.length>=2?[...existing]:Array.from({length:Math.max(2,slot)},()=>job.outputImages[0]);
+      while(sources.length<slot)sources.push(job.outputImages[0]);
+      sources[slot-1]=job.outputImages[0];
+      payload.poseImages=sources.slice(0,4);
+      payload.sourceMode="standalone";
+      payload.sourceOverride="correction";
     }
   }
   return enqueueWorkflow(job.workflow,payload as unknown as {projectId:string});

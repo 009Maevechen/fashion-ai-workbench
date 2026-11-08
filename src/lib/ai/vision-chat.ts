@@ -1,7 +1,9 @@
 import "server-only";
-import http from "node:http";
-import https from "node:https";
 import type { ProviderRuntimeConfig } from "./provider-settings-types";
+import { isSafePreRequestFailure } from "./provider-retry-policy";
+import { parseOpenAiChatStream } from "./openai-stream";
+import { freshVisionFetch, visionStreamEnabled, visionTimeoutMs, type VisionTransportTiming } from "./vision-transport";
+import { appendVisionDiagnostic, visionRequestTrace, type VisionRequestDiagnostic } from "./vision-request-diagnostics";
 
 export function visionChatEndpoint(baseUrl: string) {
   const url = new URL(baseUrl);
@@ -29,6 +31,16 @@ export function visionResponsesEndpoint(baseUrl: string) {
 
 type ApiError = { error?: { message?: string } | string; message?: string };
 
+/** 保留 HTTP 状态码，供调用方判断是否回退到 Responses API。 */
+class ChatCompletionsError extends Error {
+  readonly status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ChatCompletionsError";
+    this.status = status;
+  }
+}
+
 function errorChain(error: unknown) {
   const parts: string[] = [];
   let current: unknown = error;
@@ -46,76 +58,20 @@ function errorChain(error: unknown) {
 }
 
 function isConnectTimeout(error: unknown) {
-  return /UND_ERR_CONNECT_TIMEOUT|Connect Timeout Error|connect(?:ion)? timed? ?out/i.test(
+  return /VISION_CONNECT_TIMEOUT|UND_ERR_CONNECT_TIMEOUT|Connect Timeout Error|connect(?:ion)? timed? ?out/i.test(
     errorChain(error),
   );
 }
 
 /**
- * Node fetch/Undici 的默认 TCP 建连超时固定为 10 秒。在 Clash Fake-IP
- * 路由偶发握手较慢时，请求还没到模型就会失败。这里只在明确的建连超时后
- * 用独立、不可复用的原生 HTTP(S) 连接补一次，避免复用失效连接池。
+ * 只有能确认请求尚未到达服务商的故障才可以自动重试。socket hang up、
+ * ECONNRESET、响应超时等可能发生在服务商已经完成推理并计费之后，重试会
+ * 造成重复扣费，因此必须立即停止并把真实原因交给用户。
  */
-async function freshConnectionFetch(urlValue: string, init: RequestInit) {
-  const url = new URL(urlValue);
-  const transport = url.protocol === "https:" ? https : http;
-  if (!["https:", "http:"].includes(url.protocol))
-    throw new Error("模型服务只支持 HTTP 或 HTTPS 地址");
-  return new Promise<Response>((resolve, reject) => {
-    const request = transport.request(
-      url,
-      {
-        method: init.method || "GET",
-        headers: Object.fromEntries(new Headers(init.headers).entries()),
-        agent: false,
-      },
-      (response) => {
-        const chunks: Buffer[] = [];
-        response.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
-        response.on("error", reject);
-        response.on("end", () => {
-          const status = response.statusCode || 500;
-          const headers = new Headers();
-          for (const [name, value] of Object.entries(response.headers)) {
-            if (Array.isArray(value))
-              value.forEach((item) => headers.append(name, item));
-            else if (value !== undefined) headers.set(name, String(value));
-          }
-          resolve(
-            new Response(
-              status === 204 || status === 304 ? null : Buffer.concat(chunks),
-              { status, statusText: response.statusMessage, headers },
-            ),
-          );
-        });
-      },
-    );
-    const connectTimer = setTimeout(
-      () => request.destroy(new Error("模型服务建立连接超过 30 秒")),
-      30_000,
-    );
-    request.once("socket", (socket) => {
-      const connected = () => clearTimeout(connectTimer);
-      socket.once(
-        url.protocol === "https:" ? "secureConnect" : "connect",
-        connected,
-      );
-    });
-    request.setTimeout(180_000, () =>
-      request.destroy(new Error("模型服务响应超过 180 秒")),
-    );
-    request.once("error", (error) => {
-      clearTimeout(connectTimer);
-      reject(error);
-    });
-    const body = init.body;
-    if (typeof body === "string" || Buffer.isBuffer(body)) request.write(body);
-    else if (body) {
-      request.destroy(new Error("模型请求包含不支持的请求体格式"));
-      return;
-    }
-    request.end();
-  });
+function mayHaveBeenBilled(error: unknown) {
+  return /VISION_RESPONSE_TIMEOUT|TimeoutError|AbortError|ECONNRESET|socket hang up|other side closed|response.*(?:timeout|aborted)|UND_ERR_SOCKET|terminated/i.test(
+    errorChain(error),
+  );
 }
 
 async function providerFetch(
@@ -123,33 +79,49 @@ async function providerFetch(
   init: RequestInit,
   model: string,
   preferFreshConnection = false,
+  timeoutMs = 180_000,
+  timing?: VisionTransportTiming,
 ) {
   let lastError: unknown;
+  const deadline = Date.now() + timeoutMs;
   for (let attempt = 1; attempt <= 3; attempt += 1) {
     try {
       // A failed upstream connection can poison or abort its request signal.
       // Give every retry a fresh timeout signal and connection attempt.
-      if (preferFreshConnection) return await freshConnectionFetch(url, init);
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error("模型服务总等待超时；没有再次提交请求");
+      if (preferFreshConnection)
+        return await freshVisionFetch(url, init, { timeoutMs: remaining, timing });
       return await fetch(url, {
         ...init,
-        signal: AbortSignal.timeout(180_000),
+        signal: AbortSignal.timeout(remaining),
       });
     } catch (error) {
       lastError = error;
       if (isConnectTimeout(error)) {
         try {
-          return await freshConnectionFetch(url, init);
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) break;
+          return await freshVisionFetch(url, init, { timeoutMs: remaining, timing });
         } catch (fallbackError) {
           lastError = fallbackError;
+          if (!isSafePreRequestFailure(fallbackError)) break;
         }
+      } else if (!isSafePreRequestFailure(error)) {
+        break;
       }
       if (attempt < 3)
         await new Promise((resolve) => setTimeout(resolve, attempt * 800));
     }
   }
   const detail = errorChain(lastError);
+  if (mayHaveBeenBilled(lastError)) {
+    throw new Error(
+      `模型服务在提交请求后关闭了连接（${model}）：${detail}。本次可能已被服务商计费，工作台已停止自动重试，避免重复扣费；请到服务商记录核对后再决定是否手动重试`,
+    );
+  }
   throw new Error(
-    `无法连接模型服务（${model}）：${detail}。已自动重试 3 次，请检查 Base URL、本机网络或中转站状态`,
+    `无法连接模型服务（${model}）：${detail}。仅对确认尚未提交的连接故障重试，请检查 Base URL、本机网络或中转站状态`,
   );
 }
 
@@ -204,24 +176,86 @@ function textFromUnknown(value: unknown): string {
   return "";
 }
 
-async function requestChatText(
+async function requestProviderBody(
   runtime: ProviderRuntimeConfig,
-  messages: unknown[],
+  endpoint: "chat/completions" | "responses",
+  payload: object,
+  stream: boolean,
 ) {
-  const response = await providerFetch(visionChatEndpoint(runtime.baseUrl), {
-    method: "POST",
-    signal: AbortSignal.timeout((runtime.syc?.timeoutSeconds || 600) * 1000),
-    headers: {
-      Authorization: `Bearer ${runtime.apiKey}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ model: runtime.model, temperature: 0, messages }),
-  }, runtime.model, runtime.type === "syc-openai-compatible");
-  const data = (await response.json().catch(() => ({}))) as ApiError & {
-    choices?: Array<{ message?: { content?: unknown } }>;
+  const isSyc = runtime.type === "syc-openai-compatible";
+  const timeoutMs = visionTimeoutMs(runtime);
+  const queuedAt = Date.now();
+  const send = async () => {
+    const timing: VisionTransportTiming = { startedAt: Date.now() };
+    const diagnostic: VisionRequestDiagnostic = {
+      model: runtime.model, providerId: runtime.id, endpoint, stream,
+      timeoutMs, queuedAt, timing, outcome: "transport_error",
+    };
+    try {
+      const url = endpoint === "responses"
+        ? visionResponsesEndpoint(runtime.baseUrl) : visionChatEndpoint(runtime.baseUrl);
+      const response = await providerFetch(url, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${runtime.apiKey}`, "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      }, runtime.model, isSyc, timeoutMs, timing);
+      timing.headersAt ??= Date.now();
+      diagnostic.status = response.status;
+      diagnostic.requestId = response.headers.get("x-oneapi-request-id")
+        || response.headers.get("x-request-id") || response.headers.get("request-id") || undefined;
+      diagnostic.cache = response.headers.get("x-cache") || undefined;
+      diagnostic.contentLength = response.headers.get("content-length") || undefined;
+      // 持有 SYC 队列到响应体完整读完，再交给上层解析，避免下一张提前提交。
+      const reader = response.body?.getReader();
+      const decoder = new TextDecoder();
+      let raw = "";
+      if (reader) {
+        try {
+          while (true) {
+            const chunk = await reader.read();
+            if (chunk.done) break;
+            if (chunk.value.length) timing.firstByteAt ??= Date.now();
+            raw += decoder.decode(chunk.value, { stream: true });
+          }
+          raw += decoder.decode();
+        } finally { reader.releaseLock(); }
+      }
+      timing.completedAt ??= Date.now();
+      if (!response.ok) {
+        diagnostic.outcome = "http_error";
+        let data: ApiError = {};
+        try { data = JSON.parse(raw) as ApiError; } catch { /* 空/非 JSON 错误仍保留 HTTP 状态。 */ }
+        throw new ChatCompletionsError(
+          `${errorDetail(data, response.status)}（${visionRequestTrace(diagnostic)}）`, response.status,
+        );
+      }
+      diagnostic.outcome = "success";
+      return { response, raw };
+    } catch (error) {
+      timing.completedAt ??= Date.now();
+      if (error instanceof ChatCompletionsError) throw error;
+      throw new Error(`${errorChain(error)}（${visionRequestTrace(diagnostic)}）。请求可能已被受理；已停止，不会自动重复提交或切换模型，请先核对服务商调用记录`, { cause: error });
+    } finally { await appendVisionDiagnostic(diagnostic); }
   };
-  if (!response.ok) throw new Error(errorDetail(data, response.status));
-  const content = textFromUnknown(data.choices?.[0]?.message?.content);
+  // 看图请求不再进入 SYC 的串行队列：排队会让质检等在整组生图后面，复色一轮要多等几分钟。
+  // 队列只用于 SYC 生图；看图请求各自独立提交，失败也不自动重发。
+  return send();
+}
+
+async function requestChatText(runtime: ProviderRuntimeConfig, messages: unknown[]) {
+  const stream = visionStreamEnabled(runtime);
+  const { response, raw } = await requestProviderBody(runtime, "chat/completions", {
+    model: runtime.model, temperature: 0, messages, stream,
+  }, stream);
+  let data: ApiError & {
+    choices?: Array<{ message?: { content?: unknown } }>;
+  } = {};
+  try { data = JSON.parse(raw); } catch { /* SSE 由下面单独解析。 */ }
+  // 尊重请求开关，同时兼容中转站实际返回的 JSON/SSE，绝不为格式差异再次提交。
+  const eventStream = response.headers.get("content-type")?.includes("text/event-stream")
+    || /^\s*(?:data:|:)/.test(raw);
+  const content = eventStream ? parseOpenAiChatStream(raw)
+    : textFromUnknown(data.choices?.[0]?.message?.content);
   if (!content) throw new Error("模型没有返回可读取文字");
   return content;
 }
@@ -310,58 +344,42 @@ async function requestResponses(
   imageDataUrl: string,
   system: string,
   prompt: string,
-  retried = false,
 ) {
-  const response = await providerFetch(visionResponsesEndpoint(runtime.baseUrl), {
-    method: "POST",
-    signal: AbortSignal.timeout((runtime.syc?.timeoutSeconds || 600) * 1000),
-    headers: {
-      Authorization: `Bearer ${runtime.apiKey}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      model: runtime.model,
-      instructions: system,
-      input: [
-        {
-          role: "user",
-          content: [
-            { type: "input_text", text: prompt },
-            { type: "input_image", image_url: imageDataUrl },
-          ],
-        },
-      ],
-      text: { format: { type: "json_object" } },
-    }),
-  }, runtime.model, runtime.type === "syc-openai-compatible");
-  const data = (await response.json().catch(() => ({}))) as ApiError & {
-    output_text?: string;
-    output?: Array<{
-      content?: Array<{ text?: string; type?: string }>;
-    }>;
-  };
-  if (!response.ok) {
-    const detail = errorDetail(data, response.status);
+  let raw: string;
+  try {
+    ({ raw } = await requestProviderBody(runtime, "responses", {
+        model: runtime.model,
+        instructions: system,
+        input: [
+          {
+            role: "user",
+            content: [
+              { type: "input_text", text: prompt },
+              { type: "input_image", image_url: imageDataUrl },
+            ],
+          },
+        ],
+        text: { format: { type: "json_object" } },
+        stream: false,
+      }, false));
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
     if (/model.*not supported|unsupported model|does not support.*image/i.test(detail))
       throw new Error(
         `模型“${runtime.model}”不支持图片识别，请在“产品识别模型”中选择支持图片理解的模型`,
       );
-    throw new Error(detail);
+    throw error;
   }
+  let data: ApiError & { output_text?: string; output?: unknown } = {};
+  try { data = JSON.parse(raw); } catch { /* 下方报告不可读取内容，不再次提交。 */ }
   const content = data.output_text || textFromUnknown(data.output);
   if (!content) throw new Error("识别模型没有返回可读取内容");
   try {
     return parseJsonText(content);
   } catch (error) {
-    if (!retried)
-      return requestResponses(
-        runtime,
-        imageDataUrl,
-        `${system} 不得解释、不得使用 Markdown。`,
-        `${prompt}\n重要：只输出一个合法 JSON 对象，以 { 开始、以 } 结束，不能输出任何其他文字。`,
-        true,
-      );
-    throw error;
+    throw new Error(
+      `识别模型返回内容不是有效 JSON：${error instanceof Error ? error.message : "解析失败"}。本次识别可能已经计费，工作台没有自动重试；请检查模型兼容性后再手动重试。`,
+    );
   }
 }
 
@@ -370,54 +388,36 @@ export async function requestVisionJson(
   imageDataUrl: string,
   system: string,
   prompt: string,
-  retried = false,
 ) {
-  const response = await providerFetch(visionChatEndpoint(runtime.baseUrl), {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${runtime.apiKey}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      model: runtime.model,
-      temperature: 0,
-      response_format: { type: "json_object" },
-      messages: [
-        { role: "system", content: system },
-        {
-          role: "user",
-          content: [
-            { type: "text", text: prompt },
-            { type: "image_url", image_url: { url: imageDataUrl } },
-          ],
-        },
+  // 与 requestChatText 共用设置驱动的请求链路：不发送 response_format json_object，
+  // 避免 grok 等 OpenAI 兼容模型/中转站不支持该参数时直接重置连接（ECONNRESET）。
+  // JSON 由提示词约束 + parseJsonText 兜底解析，兼容 Markdown 代码块。
+  const messages = [
+    { role: "system", content: `${system} 只输出一个合法 JSON 对象，不要使用 Markdown。` },
+    {
+      role: "user",
+      content: [
+        { type: "text", text: prompt },
+        { type: "image_url", image_url: { url: imageDataUrl } },
       ],
-    }),
-  }, runtime.model, runtime.type === "syc-openai-compatible");
-  const data = (await response.json().catch(() => ({}))) as {
-    choices?: Array<{ message?: { content?: unknown } }>;
-    error?: { message?: string } | string;
-    message?: string;
-  };
-  if (!response.ok) {
-    const detail = errorDetail(data, response.status);
-    if (shouldTryResponses(response.status, detail))
+    },
+  ];
+  let content: string;
+  try {
+    content = await requestChatText(runtime, messages);
+  } catch (error) {
+    if (
+      error instanceof ChatCompletionsError &&
+      shouldTryResponses(error.status, error.message)
+    )
       return requestResponses(runtime, imageDataUrl, system, prompt);
-    throw new Error(detail);
+    throw error;
   }
-  const content = textFromUnknown(data.choices?.[0]?.message?.content);
-  if (!content) throw new Error("识别模型没有返回可读取内容");
   try {
     return parseJsonText(content);
   } catch (error) {
-    if (!retried)
-      return requestVisionJson(
-        runtime,
-        imageDataUrl,
-        `${system} 不得解释、不得使用 Markdown。`,
-        `${prompt}\n重要：只输出一个合法 JSON 对象，以 { 开始、以 } 结束，不能输出任何其他文字。`,
-        true,
-      );
-    throw error;
+    throw new Error(
+      `识别模型返回内容不是有效 JSON：${error instanceof Error ? error.message : "解析失败"}。本次识别可能已经计费，工作台没有自动重试；请检查模型兼容性后再手动重试。`,
+    );
   }
 }

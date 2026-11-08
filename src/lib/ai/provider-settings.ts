@@ -11,6 +11,7 @@ import type {
   ModelSlot,
   ModelWorkflowType,
   ProviderRuntimeConfig,
+  ProviderModelAccess,
   ProviderTestStatus,
   SycConfigInput,
   SycConfigPublic,
@@ -20,11 +21,26 @@ import type {
   WorkflowRuntimeModel,
   WorkflowRuntimeSummary,
 } from "./provider-settings-types";
+import {
+  blocksImageGeneration,
+  classifyProviderModelError,
+  modelAccessFailureMessage,
+  normalizeStoredProviderStatus,
+} from "./provider-model-status";
+import { listJobs } from "../db";
 import { EMPTY_WORKFLOW_BINDINGS } from "./provider-settings-types";
 import { normalizeSycBaseUrl, SYC_DEFAULT_BASE_URL } from "./providers/syc/config";
 import { runtimeDataDir } from "../runtime-paths";
-import { WORKFLOW_REQUIRED_CAPABILITIES, capabilitiesMatch, inferCapabilities, missingCapabilities, CAPABILITY_LABELS } from "./model-capabilities";
+import { requiredCapabilitiesForModel, capabilitiesMatch, inferCapabilities, missingCapabilities, CAPABILITY_LABELS } from "./model-capabilities";
 import {durableWriteJson} from "../durable-json";
+import { syncSycImageWorkflowBindings } from "./syc-model-binding";
+import { patchWorkflowBinding } from "./workflow-binding-patch";
+import {
+  decryptProviderSecret,
+  encryptProviderSecret,
+  migrateProviderSecret,
+  type ProviderEncryptionKey,
+} from "./provider-key-crypto";
 
 type SettingsStore = {
   version: 1;
@@ -65,7 +81,7 @@ const cleanBindings = (
   "prompt-optimize": { ...(value?.["prompt-optimize"] || {}) },
 });
 
-async function loadStore(): Promise<SettingsStore> {
+async function readStore(): Promise<SettingsStore> {
   try {
     const parsed = JSON.parse(
       await fs.readFile(settingsFile, "utf8"),
@@ -84,10 +100,47 @@ async function loadStore(): Promise<SettingsStore> {
   }
 }
 
+let migrationPromise: Promise<void> | undefined;
+async function ensureEncryptionMigration() {
+  if (!process.env.PROVIDER_SETTINGS_SECRET?.trim()) return;
+  if (!migrationPromise) {
+    migrationPromise = mutationQueue.then(async () => {
+      const store = await readStore();
+      const candidates = await encryptionKeys();
+      let changed = false;
+      for (const record of store.apiProviders) {
+        if (!record.encryptedApiKey) continue;
+        try {
+          const migrated = migrateProviderSecret(
+            record.encryptedApiKey,
+            candidates,
+          );
+          if (migrated.migrated) {
+            record.encryptedApiKey = migrated.payload;
+            changed = true;
+          }
+        } catch {
+          // Keep genuinely unreadable records unchanged so the UI can ask the
+          // user for that provider's key without damaging other providers.
+        }
+      }
+      if (changed) await durableWriteJson(settingsFile, store);
+    });
+    mutationQueue = migrationPromise.catch(() => undefined);
+  }
+  await migrationPromise;
+}
+
+async function loadStore() {
+  await ensureEncryptionMigration();
+  return readStore();
+}
+
 async function mutate<T>(fn: (store: SettingsStore) => T | Promise<T>) {
+  await ensureEncryptionMigration();
   let result!: T;
   mutationQueue = mutationQueue.then(async () => {
-    const store = await loadStore();
+    const store = await readStore();
     result = await fn(store);
     await fs.mkdir(dataDir, { recursive: true });
     await durableWriteJson(settingsFile,store);
@@ -96,48 +149,56 @@ async function mutate<T>(fn: (store: SettingsStore) => T | Promise<T>) {
   return result;
 }
 
-async function encryptionKey() {
+async function encryptionKeys(): Promise<ProviderEncryptionKey[]> {
   const configured = process.env.PROVIDER_SETTINGS_SECRET?.trim();
-  if (configured)
-    return crypto.createHash("sha256").update(configured).digest();
+  const primary = configured
+    ? crypto.createHash("sha256").update(configured).digest()
+    : undefined;
+  let stored: Buffer | undefined;
   try {
-    return Buffer.from((await fs.readFile(keyFile, "utf8")).trim(), "base64");
-  } catch {
-    const key = crypto.randomBytes(32);
-    await fs.mkdir(dataDir, { recursive: true });
-    await fs.writeFile(keyFile, key.toString("base64"), { mode: 0o600 });
-    return key;
+    stored = Buffer.from(
+      (await fs.readFile(keyFile, "utf8")).trim(),
+      "base64",
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
+  if (stored && stored.length !== 32) {
+    if (!primary) throw new Error("API Key 本地主密钥损坏，无法安全读取配置");
+    stored = undefined;
+  }
+  if (!primary) {
+    if (!stored) {
+      stored = crypto.randomBytes(32);
+      await fs.mkdir(dataDir, { recursive: true });
+      await fs.writeFile(keyFile, stored.toString("base64"), { mode: 0o600 });
+    }
+    return [{ key: stored, source: "primary" }];
+  }
+  return [
+    { key: primary, source: "primary" },
+    ...(stored && !stored.equals(primary)
+      ? ([{ key: stored, source: "legacy" }] as ProviderEncryptionKey[])
+      : []),
+  ];
 }
 
 async function encrypt(secret: string) {
-  const iv = crypto.randomBytes(12),
-    cipher = crypto.createCipheriv("aes-256-gcm", await encryptionKey(), iv),
-    body = Buffer.concat([cipher.update(secret, "utf8"), cipher.final()]);
-  return [
-    "v1",
-    iv.toString("base64"),
-    cipher.getAuthTag().toString("base64"),
-    body.toString("base64"),
-  ].join(".");
+  return encryptProviderSecret(secret, (await encryptionKeys())[0].key);
 }
-async function decrypt(payload: string) {
-  try {
-    const [version, iv, tag, body] = payload.split(".");
-    if (version !== "v1" || !iv || !tag || !body) throw new Error();
-    const decipher = crypto.createDecipheriv(
-      "aes-256-gcm",
-      await encryptionKey(),
-      Buffer.from(iv, "base64"),
-    );
-    decipher.setAuthTag(Buffer.from(tag, "base64"));
-    return Buffer.concat([
-      decipher.update(Buffer.from(body, "base64")),
-      decipher.final(),
-    ]).toString("utf8");
-  } catch {
-    throw new Error("API Key 无法解密，请重新编辑该提供商并填写密钥");
-  }
+async function decryptWithSource(payload: string) {
+  return decryptProviderSecret(payload, await encryptionKeys());
+}
+async function decryptRecord(record: ApiProviderSecretRecord) {
+  const encrypted = record.encryptedApiKey;
+  const result = await decryptWithSource(encrypted);
+  if (result.source === "legacy" && process.env.PROVIDER_SETTINGS_SECRET?.trim())
+    await mutate(async (store) => {
+      const current = store.apiProviders.find((item) => item.id === record.id);
+      if (current?.encryptedApiKey === encrypted)
+        current.encryptedApiKey = await encrypt(result.secret);
+    });
+  return result.secret;
 }
 function maskKey(key: string) {
   if (!key) return "未配置";
@@ -145,6 +206,12 @@ function maskKey(key: string) {
   return `${key.slice(0, 4)}••••••${key.slice(-4)}`;
 }
 function publicProvider(record: ApiProviderSecretRecord): ApiProviderPublic {
+  const modelStatuses=record.modelStatuses
+    ?Object.fromEntries(Object.entries(record.modelStatuses).map(([model,access])=>[
+      model,
+      {...access,status:normalizeStoredProviderStatus(access.status,access.error)},
+    ]))
+    :undefined;
   return {
     id: record.id,
     name: record.name,
@@ -168,7 +235,9 @@ function publicProvider(record: ApiProviderSecretRecord): ApiProviderPublic {
     returnBase64: record.returnBase64,
     codexCliCompatible: record.codexCliCompatible,
     timeoutSeconds: record.timeoutSeconds,
-    lastImageTestStatus: record.lastImageTestStatus,
+    lastImageTestStatus: record.lastImageTestStatus==="incomplete"
+      ?"incomplete"
+      :normalizeStoredProviderStatus(record.lastImageTestStatus,record.lastImageTestError),
     lastImageTestAt: record.lastImageTestAt,
     lastImageTestError: record.lastImageTestError,
     lastVisionTestStatus: record.lastVisionTestStatus,
@@ -176,6 +245,7 @@ function publicProvider(record: ApiProviderSecretRecord): ApiProviderPublic {
     lastVisionTestError: record.lastVisionTestError,
     lastVisionTestLatencyMs: record.lastVisionTestLatencyMs,
     lastTestLatencyMs: record.lastTestLatencyMs,
+    modelStatuses,
   };
 }
 function validateUrl(raw: string) {
@@ -211,6 +281,7 @@ function validateInput(input: ProviderInput, requireKey = true) {
 }
 
 export async function listApiProviders() {
+  await ensureHistoricalModelStatuses();
   return (await loadStore()).apiProviders.map(publicProvider);
 }
 export async function getApiProvider(id: string) {
@@ -250,6 +321,11 @@ export async function updateApiProvider(
   return mutate(async (store) => {
     const record = store.apiProviders.find((item) => item.id === id);
     if (!record) throw new Error("API 提供商不存在");
+    const accessIdentityChanged = Boolean(
+      input.apiKey?.trim() ||
+        (input.baseUrl && input.baseUrl !== record.baseUrl) ||
+        (input.type && input.type !== record.type),
+    );
     const merged = validateInput(
       {
         name: input.name ?? record.name,
@@ -290,6 +366,7 @@ export async function updateApiProvider(
     record.lastVisionTestAt = undefined;
     record.lastVisionTestError = undefined;
     record.lastVisionTestLatencyMs = undefined;
+    if (accessIdentityChanged) record.modelStatuses = {};
     return publicProvider(record);
   });
 }
@@ -325,6 +402,17 @@ export async function updateProviderTestResult(
       record.lastImageTestStatus = status;
       record.lastImageTestAt = now;
       record.lastImageTestError = error;
+      const model = record.imageModel || record.defaultModel;
+      if (model)
+        record.modelStatuses = {
+          ...record.modelStatuses,
+          [model]: {
+            status,
+            checkedAt: now,
+            error,
+            source: "image_test",
+          },
+        };
     } else {
       record.lastVisionTestStatus = status;
       record.lastVisionTestAt = now;
@@ -334,6 +422,89 @@ export async function updateProviderTestResult(
     record.updatedAt = now;
     return publicProvider(record);
   });
+}
+
+export async function updateProviderModelStatus(
+  id: string,
+  model: string,
+  status: ProviderTestStatus,
+  error?: string,
+  source: ProviderModelAccess["source"] = "generation",
+) {
+  if (!id || id.startsWith("environment:")) return;
+  return mutate((store) => {
+    const record = store.apiProviders.find((item) => item.id === id);
+    if (!record) return;
+    const now = new Date().toISOString();
+    record.modelStatuses = {
+      ...record.modelStatuses,
+      [model]: { status, checkedAt: now, error, source },
+    };
+    record.lastImageTestStatus = status;
+    record.lastImageTestAt = now;
+    record.lastImageTestError = error;
+    record.updatedAt = now;
+  });
+}
+
+let modelStatusBackfillPromise: Promise<void> | undefined;
+async function ensureHistoricalModelStatuses() {
+  if (!modelStatusBackfillPromise)
+    modelStatusBackfillPromise = (async () => {
+      const [store, jobs] = await Promise.all([loadStore(), listJobs()]);
+      const byId = new Map(store.apiProviders.map((item) => [item.id, item]));
+      const byName = new Map(store.apiProviders.map((item) => [item.name, item]));
+      const inferred = new Map<
+        string,
+        { model: string; access: ProviderModelAccess }
+      >();
+      for (const job of [...jobs].sort((left, right) =>
+        (left.finishedAt || left.startedAt).localeCompare(
+          right.finishedAt || right.startedAt,
+        ),
+      )) {
+        const provider =
+          (job.providerId && byId.get(job.providerId)) || byName.get(job.provider);
+        if (!provider || !job.model) continue;
+        const checkedAt = job.finishedAt || job.startedAt;
+        let status: ProviderTestStatus | undefined;
+        let error: string | undefined;
+        if (job.outputImages.length) status = "success";
+        else {
+          error = job.errorMessage || job.error;
+          if (error) {
+            const classified = classifyProviderModelError(error);
+            if (blocksImageGeneration(classified)) status = classified;
+          }
+        }
+        if (!status) continue;
+        inferred.set(`${provider.id}\u0000${job.model}`, {
+          model: job.model,
+          access: { status, checkedAt, error, source: "history" },
+        });
+      }
+      if (!inferred.size) return;
+      await mutate((current) => {
+        for (const [key, value] of inferred) {
+          const providerId = key.split("\u0000", 1)[0];
+          const record = current.apiProviders.find((item) => item.id === providerId);
+          if (!record) continue;
+          const existing = record.modelStatuses?.[value.model];
+          if (existing && existing.checkedAt >= value.access.checkedAt) continue;
+          record.modelStatuses = {
+            ...record.modelStatuses,
+            [value.model]: value.access,
+          };
+        }
+      });
+    })().catch((error) => {
+      modelStatusBackfillPromise = undefined;
+      console.error(
+        "历史模型状态整理失败：",
+        error instanceof Error ? error.message : "未知错误",
+      );
+    });
+  await modelStatusBackfillPromise;
 }
 
 export const SYC_DEFAULTS = {
@@ -359,6 +530,7 @@ function sycPublic(record?: ApiProviderSecretRecord): SycConfigPublic {
     providerType: "syc-openai-compatible",
     baseUrl: normalizeSycBaseUrl(record?.baseUrl || SYC_DEFAULTS.baseUrl),
     apiKeyConfigured: hasKey,
+    apiKeyUnreadable: false,
     apiKeyMask: record?.apiKeyMasked
       ? `••••••••${record.apiKeyMasked.slice(-4)}`
       : "",
@@ -390,11 +562,23 @@ function sycPublic(record?: ApiProviderSecretRecord): SycConfigPublic {
 }
 
 export async function getSycConfig() {
-  return sycPublic(
-    (await loadStore()).apiProviders.find(
-      (item) => item.type === "syc-openai-compatible",
-    ),
+  const record = (await loadStore()).apiProviders.find(
+    (item) => item.type === "syc-openai-compatible",
   );
+  const result = sycPublic(record);
+  if (!record?.encryptedApiKey) return result;
+  try {
+    await decryptRecord(record);
+    return result;
+  } catch {
+    return {
+      ...result,
+      apiKeyUnreadable: true,
+      lastTestStatus: "failed" as const,
+      lastError:
+        "已保存的 SYC API Key 无法解密。请重新填写密钥并点击“保存配置”；只测试连接不会修复已保存配置。",
+    };
+  }
 }
 
 function validateSycInput(input: SycConfigInput, requireKey: boolean) {
@@ -422,7 +606,20 @@ export async function saveSycConfig(input: SycConfigInput) {
     let record = store.apiProviders.find(
       (item) => item.type === "syc-openai-compatible",
     );
-    const value = validateSycInput(input, !record?.encryptedApiKey);
+    let storedKeyReadable = false;
+    let storedKey: Awaited<ReturnType<typeof decryptWithSource>> | undefined;
+    if (record?.encryptedApiKey) {
+      try {
+        storedKey = await decryptWithSource(record.encryptedApiKey);
+        storedKeyReadable = Boolean(storedKey.secret);
+      } catch {
+        storedKeyReadable = false;
+      }
+    }
+    const value = validateSycInput(input, !storedKeyReadable);
+    if (!storedKeyReadable && !value.apiKey) {
+      throw new Error("已保存的 SYC API Key 无法解密，请重新填写 API Key 后保存；临时连接测试不会替代保存");
+    }
     const now = new Date().toISOString(),
       keyChanged = Boolean(value.apiKey),
       connectionChanged =
@@ -460,6 +657,8 @@ export async function saveSycConfig(input: SycConfigInput) {
       if (value.apiKey) {
         record.encryptedApiKey = await encrypt(value.apiKey);
         record.apiKeyMasked = maskKey(value.apiKey);
+      } else if (storedKey?.source === "legacy") {
+        record.encryptedApiKey = await encrypt(storedKey.secret);
       }
       record.updatedAt = now;
     }
@@ -471,6 +670,14 @@ export async function saveSycConfig(input: SycConfigInput) {
     record.returnBase64 = value.returnBase64;
     record.codexCliCompatible = value.codexCliCompatible;
     record.timeoutSeconds = value.timeoutSeconds;
+
+    // SYC 弹窗定义的是该提供商当前图片模型；凡是已经明确绑定到这个
+    // SYC 配置的图片工作流都应跟随保存值，不能继续悄悄调用旧模型。
+    syncSycImageWorkflowBindings(
+      store.workflowModelBindings,
+      record.id,
+      value.imageModel,
+    );
 
     // “图片识别模型”保存后立即成为商品视觉识别的真实运行配置，避免
     // 页面显示已保存、后端却继续回退到 VISION_* 环境变量。
@@ -497,6 +704,7 @@ export async function saveSycConfig(input: SycConfigInput) {
       record.lastImageTestAt = undefined;
       record.lastImageTestError = undefined;
       record.lastTestLatencyMs = undefined;
+      record.modelStatuses = {};
     }
     if (visionChanged) {
       record.lastVisionTestStatus = "untested";
@@ -540,7 +748,7 @@ export async function getSycRuntime(draft?: {
   );
   const apiKey =
     draft?.apiKey?.trim() ||
-    (record?.encryptedApiKey ? await decrypt(record.encryptedApiKey) : "");
+    (record?.encryptedApiKey ? await decryptRecord(record) : "");
   if (!apiKey) throw new Error("SYC 授权码 / API Key 尚未配置");
   return {
     id: record?.id || "syc-default",
@@ -578,7 +786,7 @@ export async function getSycVisionRuntime(draft?: {
   );
   const apiKey =
     draft?.apiKey?.trim() ||
-    (record?.encryptedApiKey ? await decrypt(record.encryptedApiKey) : "");
+    (record?.encryptedApiKey ? await decryptRecord(record) : "");
   const model = draft?.visionModel?.trim() || record?.visionModel?.trim() || "";
   if (!baseUrl) throw new Error("视觉模型 Base URL 尚未配置");
   if (!apiKey) throw new Error("视觉模型 API Key 尚未配置");
@@ -607,7 +815,7 @@ export async function getSycChatRuntime() {
   );
   if (!record?.enabled) throw new Error("请先启用 SYC 中转站配置");
   const apiKey = record.encryptedApiKey
-    ? await decrypt(record.encryptedApiKey)
+    ? await decryptRecord(record)
     : "";
   if (!apiKey) throw new Error("SYC 授权码 / API Key 尚未配置");
   const model = record.chatModel?.trim();
@@ -642,6 +850,17 @@ export async function updateSycTestResult(
       record.lastImageTestStatus = status;
       record.lastImageTestAt = now;
       record.lastImageTestError = error;
+      const model = record.imageModel || record.defaultModel;
+      if (model)
+        record.modelStatuses = {
+          ...record.modelStatuses,
+          [model]: {
+            status: status === "incomplete" ? "failed" : status,
+            checkedAt: now,
+            error,
+            source: "image_test",
+          },
+        };
     } else {
       record.lastVisionTestStatus = status;
       record.lastVisionTestAt = now;
@@ -722,7 +941,11 @@ export async function saveWorkflowModelBindings(
         const provider = providers.find((item) => item.id === selection.providerId);
         if (provider) {
           const capabilities = inferCapabilities(provider.type, selection.model);
-          const required = WORKFLOW_REQUIRED_CAPABILITIES[workflow];
+          const required = requiredCapabilitiesForModel(
+            workflow,
+            provider.type,
+            selection.model,
+          );
           if (required.length && !capabilitiesMatch(capabilities, required)) {
             const missing = missingCapabilities(capabilities, required)
               .map((capability) => CAPABILITY_LABELS[capability])
@@ -735,6 +958,51 @@ export async function saveWorkflowModelBindings(
         next[workflow][slot] = selection;
       }
     }
+    store.workflowModelBindings = next;
+    return cleanBindings(next);
+  });
+}
+
+export async function patchWorkflowModelBinding(
+  workflow: ModelWorkflowType,
+  slot: ModelSlot,
+  input?: WorkflowModelSelection,
+) {
+  return mutate((store) => {
+    const providers = store.apiProviders.filter((item) => item.enabled);
+    const selection = validSelection(input);
+    if (input && !selection) throw new Error("模型提供商和模型名称不能为空");
+    if (selection) {
+      const provider = providers.find((item) => item.id === selection.providerId);
+      if (!provider)
+        throw new Error(
+          `${workflow} 的${slot === "primary" ? "主" : "备用"}提供商不存在或未启用`,
+        );
+      if (
+        workflow === "product" &&
+        slot === "primary" &&
+        looksLikeImageGenerationModel(selection.model)
+      )
+        throw new Error(
+          `产品识别模型“${selection.model}”是图片生成模型，请填写支持图片输入和文字输出的视觉理解模型 ID`,
+        );
+      const capabilities = inferCapabilities(provider.type, selection.model);
+      const required = requiredCapabilitiesForModel(
+        workflow,
+        provider.type,
+        selection.model,
+      );
+      if (required.length && !capabilitiesMatch(capabilities, required)) {
+        const missing = missingCapabilities(capabilities, required)
+          .map((capability) => CAPABILITY_LABELS[capability])
+          .join("、");
+        throw new Error(
+          `模型“${selection.model}”缺少当前工作流所需能力：${missing}，不能用于${slot === "primary" ? "主" : "备用"}模型`,
+        );
+      }
+    }
+    const current = cleanBindings(store.workflowModelBindings);
+    const next = patchWorkflowBinding(current, workflow, slot, selection);
     store.workflowModelBindings = next;
     return cleanBindings(next);
   });
@@ -761,7 +1029,7 @@ export async function getProviderRuntime(
     name: record.name,
     type: record.type,
     baseUrl: record.type === "syc-openai-compatible" ? normalizeSycBaseUrl(record.baseUrl) : record.baseUrl,
-    apiKey: await decrypt(record.encryptedApiKey),
+    apiKey: await decryptRecord(record),
     model: selectedModel,
     source: "stored",
     ...(record.type === "syc-openai-compatible"
@@ -776,6 +1044,24 @@ export async function getProviderRuntime(
         }
       : {}),
   };
+}
+
+async function modelAccessForRuntime(runtime: ProviderRuntimeConfig) {
+  if (runtime.source !== "stored") return undefined;
+  const record = (await loadStore()).apiProviders.find(
+    (item) => item.id === runtime.id,
+  );
+  const access=record?.modelStatuses?.[runtime.model];
+  return access?{...access,status:normalizeStoredProviderStatus(access.status,access.error)}:undefined;
+}
+
+async function assertKnownModelAccess(runtime: ProviderRuntimeConfig) {
+  const access = await modelAccessForRuntime(runtime);
+  if (access && blocksImageGeneration(access.status))
+    throw new Error(
+      modelAccessFailureMessage(runtime.name, runtime.model, access),
+    );
+  return access;
 }
 
 function environmentRuntime(
@@ -831,19 +1117,86 @@ function environmentRuntime(
     source: "environment",
   };
 }
+
+async function storedGenerationRuntime(
+  workflow: GenerationWorkflow,
+): Promise<ProviderRuntimeConfig | null> {
+  const compatible = (await loadStore()).apiProviders
+    .filter((record) => {
+      if (
+        !record.enabled ||
+        !record.baseUrl?.trim() ||
+        !record.encryptedApiKey ||
+        !record.defaultModel?.trim()
+      )
+        return false;
+      const capabilities = inferCapabilities(record.type, record.defaultModel);
+      return capabilitiesMatch(
+        capabilities,
+        requiredCapabilitiesForModel(
+          workflow,
+          record.type,
+          record.defaultModel,
+        ),
+      );
+    })
+    .sort((left, right) => {
+      const tested = (record: ApiProviderSecretRecord) =>
+        record.lastImageTestStatus === "success" ? 1 : 0;
+      return (
+        tested(right) - tested(left) ||
+        Date.parse(right.updatedAt) - Date.parse(left.updatedAt)
+      );
+    });
+  const selected = compatible[0];
+  return selected
+    ? getProviderRuntime(selected.id, selected.defaultModel)
+    : null;
+}
+
 export async function resolveWorkflowModel(
   workflow: GenerationWorkflow,
   mode: GenerationMode,
   slot: ModelSlot = "primary",
+  allowKnownUnavailable = false,
 ) {
+  await ensureHistoricalModelStatuses();
   const bindings = await getWorkflowModelBindings(),
     selection = bindings[workflow][slot];
-  if (selection)
-    return getProviderRuntime(selection.providerId, selection.model);
+  if (selection) {
+    const runtime = await getProviderRuntime(
+      selection.providerId,
+      selection.model,
+    );
+    const capabilities = inferCapabilities(runtime.type, runtime.model);
+    const required = requiredCapabilitiesForModel(
+      workflow,
+      runtime.type,
+      runtime.model,
+    );
+    if (!capabilitiesMatch(capabilities, required)) {
+      const missing = missingCapabilities(capabilities, required)
+        .map((capability) => CAPABILITY_LABELS[capability])
+        .join("、");
+      throw new Error(
+        `当前${workflow === "tryon" ? "服装换装" : workflow === "pose" ? "三种姿势" : "服装复色"}模型“${runtime.model}”缺少：${missing}。严格换装不能使用通用多图生图模型，请配置 BFL FLUX Virtual Try-On、FASHN Try-On 或名称明确包含 tryon / vto 的专用模型`,
+      );
+    }
+    if (!allowKnownUnavailable) await assertKnownModelAccess(runtime);
+    return runtime;
+  }
   if (slot === "fallback")
     throw new Error(
       `${workflow === "tryon" ? "服装换装" : workflow === "pose" ? "三种姿势" : "服装复色"}尚未配置备用模型`,
     );
+  // 用户已在页面保存并启用的 API 应直接参与生成。显式工作流
+  // 绑定仍优先；只在未绑定时自动选择已通过图片测试、能力匹配的
+  // 最新页面配置，环境变量作为最后兼容兜底。
+  const stored = await storedGenerationRuntime(workflow);
+  if (stored) {
+    if (!allowKnownUnavailable) await assertKnownModelAccess(stored);
+    return stored;
+  }
   return environmentRuntime(workflow, mode);
 }
 
@@ -969,6 +1322,8 @@ async function runtimeSummary(
         providerType: "",
         model: "",
         source: "none",
+        accessStatus: "untested",
+        usable: false,
       };
     const runtime =
       workflow === "product"
@@ -981,7 +1336,8 @@ async function runtimeSummary(
               ? await resolvePromptOptimizeModel(slot)
               : workflow === "research" || workflow === "assistant"
                 ? await resolveTextModel(workflow, slot)
-                : await resolveWorkflowModel(workflow, "standard", slot);
+                : await resolveWorkflowModel(workflow, "standard", slot, true);
+    const access = await modelAccessForRuntime(runtime);
     return {
       slot,
       configured: true,
@@ -990,6 +1346,10 @@ async function runtimeSummary(
       providerType: runtime.type,
       model: runtime.model,
       source: runtime.source,
+      accessStatus: access?.status || "untested",
+      accessCheckedAt: access?.checkedAt,
+      accessError: access?.error,
+      usable: !access || !blocksImageGeneration(access.status),
     };
   } catch (error) {
     return {
@@ -1000,10 +1360,14 @@ async function runtimeSummary(
       model: "",
       source: "none",
       error: error instanceof Error ? error.message : "模型配置不可用",
+      accessStatus: "failed",
+      accessError: error instanceof Error ? error.message : "模型配置不可用",
+      usable: false,
     };
   }
 }
 export async function getWorkflowRuntimeSummary(): Promise<WorkflowRuntimeSummary> {
+  await ensureHistoricalModelStatuses();
   const entries = await Promise.all(
     (["product", "tryon", "pose", "recolor", "qc", "research", "assistant", "correction", "prompt-optimize"] as const).map(
       async (workflow) =>

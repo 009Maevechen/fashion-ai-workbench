@@ -1,11 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  buildRecolorColorRetryInstruction,
   resolveRecolorColorMatch,
   resolveRecolorGroupColorConsistency,
   RECOLOR_COLOR_DISTANCE_THRESHOLD,
-  shouldAutoRetryRecolorColor,
 } from "../src/lib/recolor-color-check";
 import { colorDistance } from "../src/lib/color-palette";
 
@@ -21,41 +19,16 @@ test("参考主色与输出候选全部相差过大时判失败", () => {
   assert.ok(result.distance > RECOLOR_COLOR_DISTANCE_THRESHOLD);
 });
 
-test("明确目标色未通过时只允许自动重做一次", () => {
-  const check = {
-    passed: false,
-    referenceHex: "#C9A882",
-    outputHex: "#938677",
-    distance: 21,
-    issues: ["偏色"],
-  };
-  assert.equal(shouldAutoRetryRecolorColor(check, 0), true);
-  assert.equal(shouldAutoRetryRecolorColor(check, 1), false);
-  assert.match(buildRecolorColorRetryInstruction(check), /#C9A882/);
-  assert.match(buildRecolorColorRetryInstruction(check), /不得以上一候选为底图/);
+test("精准复色收紧主色与跨姿势色差门槛", () => {
+  assert.equal(RECOLOR_COLOR_DISTANCE_THRESHOLD, 10);
+  assert.equal(resolveRecolorColorMatch("#722B3A", ["#8E4E56"]).passed, false);
 });
 
-test("没有明确目标色或已通过时不自动重做", () => {
-  assert.equal(
-    shouldAutoRetryRecolorColor(
-      { passed: false, distance: 20, issues: ["偏色"] },
-      0,
-    ),
-    false,
-  );
-  assert.equal(
-    shouldAutoRetryRecolorColor(
-      {
-        passed: true,
-        referenceHex: "#C9A882",
-        outputHex: "#C7A781",
-        distance: 2,
-        issues: [],
-      },
-      0,
-    ),
-    false,
-  );
+test("姿势色差校验可使用更严格阈值并只返回失败结果", () => {
+  const normal = resolveRecolorColorMatch("#722B3A", ["#7E3947"]);
+  const strict = resolveRecolorColorMatch("#722B3A", ["#7E3947"], 3);
+  assert.ok(normal.distance === strict.distance);
+  assert.equal(strict.passed, false);
 });
 
 test("缺少参考主色时判失败", () => {

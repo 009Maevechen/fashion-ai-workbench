@@ -15,6 +15,13 @@ test("生成图下载只接受公共HTTPS地址",()=>{
 test("识别本机代理的公共域名 Fake-IP",()=>{
   assert.equal(isProxySyntheticAddress("198.18.1.2"),true);
   assert.equal(isProxySyntheticAddress("198.19.255.254"),true);
+  assert.equal(isProxySyntheticAddress("fdfe:dcba:9876::41"),true);
+  assert.equal(isProxySyntheticAddress("fdfe:dcba:9876:ffff::1"),true);
   assert.equal(isProxySyntheticAddress("198.20.0.1"),false);
   assert.equal(isProxySyntheticAddress("192.168.1.2"),false);
+  assert.equal(isProxySyntheticAddress("fd00::1"),false);
+  assert.equal(isProxySyntheticAddress("::1"),false);
+  // 只允许公共域名的 DNS 结果识别为 Fake-IP；原始 URL 直接填该
+  // IPv6 仍由通用安全校验拦截。
+  assert.throws(()=>validateRemoteImageUrl("https://[fdfe:dcba:9876::41]/image.jpg"),/本机或内网/);
 });

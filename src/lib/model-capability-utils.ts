@@ -88,6 +88,43 @@ export function inferCapabilities(
   return [...capabilities];
 }
 
+/** 通用图片服务商：模型 ID 没有统一命名，不能靠名字判断它会不会图片编辑。 */
+const GENERIC_IMAGE_PROVIDER_TYPES: ApiProviderType[] = [
+  "syc-openai-compatible",
+  "openai-compatible",
+  "custom",
+  "volcengine",
+  "flux",
+];
+const NON_IMAGE_CAPABILITIES: ModelCapability[] = [
+  "text",
+  "reasoning",
+  "vision",
+  "embedding",
+  "ocr",
+  "upscale",
+  "prompt-optimization",
+];
+
+/**
+ * 换装、三姿势、复色在通用图片服务商上的能力要求。模型名不再是放行条件：
+ * 名字没见过的模型（如 grok-imagine-image、gpt-image-2.5-sunburst）也能被选用；
+ * 只有名字明确表明它是纯文字/识别/向量/OCR/放大模型、不会生成或编辑图片时才拦截。
+ * 返回 undefined 表示这个服务商不适用本规则，沿用工作流默认要求。
+ */
+export function genericImageWorkflowRequirement(
+  type: ApiProviderType,
+  model: string,
+): ModelCapability[] | undefined {
+  if (!GENERIC_IMAGE_PROVIDER_TYPES.includes(type)) return undefined;
+  const known = inferCapabilities(type, model);
+  const producesImages =
+    known.includes("image-generation") || known.includes("image-editing");
+  const knownNonImage =
+    !producesImages && known.some((item) => NON_IMAGE_CAPABILITIES.includes(item));
+  return knownNonImage ? ["image-editing"] : [];
+}
+
 export function capabilitiesMatch(
   modelCapabilities: ModelCapability[],
   required: ModelCapability[],

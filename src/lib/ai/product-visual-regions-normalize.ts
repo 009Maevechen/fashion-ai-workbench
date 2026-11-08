@@ -22,37 +22,111 @@ const REGION_TYPES = [
 ] as const;
 
 const regionTypeSchema = z.enum(REGION_TYPES);
-const boxSchema = z.object({
+
+function finiteNumber(value: unknown) {
+  if (typeof value === "number") return Number.isFinite(value) ? value : undefined;
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  const parsed = Number.parseFloat(trimmed.replace(/%$/, ""));
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+/**
+ * 视觉模型常把同一裁剪框写成 0~1、百分比、0~1000 或 x1/y1/x2/y2。
+ * 这里只转换可无歧义验证的四元组；缺字段、负尺寸或越界框仍交给 Zod 拒绝，
+ * 避免为了兼容格式而保存不可靠的细节位置。
+ */
+function normalizeBox(value: unknown) {
+  if (!value || typeof value !== "object") return value;
+  const record = value as Record<string, unknown>;
+  const array = Array.isArray(value) ? value : undefined;
+  let x = finiteNumber(array?.[0] ?? record.x ?? record.left ?? record.x1 ?? record.x_min ?? record.xmin);
+  let y = finiteNumber(array?.[1] ?? record.y ?? record.top ?? record.y1 ?? record.y_min ?? record.ymin);
+  let width = finiteNumber(array?.[2] ?? record.width ?? record.w);
+  let height = finiteNumber(array?.[3] ?? record.height ?? record.h);
+  const x2 = finiteNumber(record.x2 ?? record.right ?? record.x_max ?? record.xmax);
+  const y2 = finiteNumber(record.y2 ?? record.bottom ?? record.y_max ?? record.ymax);
+  if (width === undefined && x !== undefined && x2 !== undefined) width = x2 - x;
+  if (height === undefined && y !== undefined && y2 !== undefined) height = y2 - y;
+  if ([x, y, width, height].some((item) => item === undefined)) return value;
+
+  const sourceValues = [x!, y!, width!, height!];
+  const hasPercent = Object.values(record).some(
+    (item) => typeof item === "string" && item.trim().endsWith("%"),
+  );
+  const max = Math.max(...sourceValues.map(Math.abs));
+  const scale = hasPercent || max > 1 && max <= 100 ? 100 : max > 100 && max <= 1000 ? 1000 : 1;
+  x = x! / scale;
+  y = y! / scale;
+  width = width! / scale;
+  height = height! / scale;
+  return { x, y, width, height };
+}
+
+const boxSchema = z.preprocess(normalizeBox, z.object({
   x: z.number().min(0).max(1),
   y: z.number().min(0).max(1),
   width: z.number().min(0.01).max(1),
   height: z.number().min(0.01).max(1),
-});
+}).refine((box) => box.x + box.width <= 1.001 && box.y + box.height <= 1.001, {
+  message: "裁剪框超出图片边界",
+}));
 
 // 模型偶尔会返回长句；截断可读文字，而不是让整次细节识别失败。
 const shortLabel = z.string().trim().min(1).max(400).transform((value) => value.slice(0, 40));
 const shortReason = z.string().trim().min(1).max(1000).transform((value) => value.slice(0, 200));
 
+function booleanValue(value: unknown, fallback: boolean) {
+  if (typeof value === "boolean") return value;
+  if (value === 1 || value === "1" || value === "true") return true;
+  if (value === 0 || value === "0" || value === "false") return false;
+  return fallback;
+}
+
+function normalizeRegion(value: unknown) {
+  if (!value || typeof value !== "object") return value;
+  const record = value as Record<string, unknown>;
+  const type = record.type ?? record.regionType ?? record.region_type;
+  return {
+    ...record,
+    type,
+    label: record.label ?? record.name ?? (typeof type === "string" ? type : "未命名细节"),
+    confidence: record.confidence ?? record.score ?? 0,
+    boundingBox: record.boundingBox ?? record.bounding_box ?? record.bbox ?? record.box ?? record.coordinates,
+    needsReview: booleanValue(record.needsReview ?? record.needs_review, true),
+    reason: record.reason ?? record.description ?? "模型未提供判断说明",
+    usableForGeneration: booleanValue(record.usableForGeneration ?? record.usable_for_generation, false),
+    visibleEvidence: record.visibleEvidence ?? record.visible_evidence ?? record.evidence ?? "模型未提供可见依据",
+    viewDirection: record.viewDirection ?? record.view_direction ?? "unknown",
+    targetCoverage: record.targetCoverage ?? record.target_coverage ?? record.coverage ?? 0,
+  };
+}
+
+const regionSchema = z.preprocess(normalizeRegion, z.object({
+  type: regionTypeSchema,
+  label: shortLabel,
+  confidence: z.coerce.number().min(0).max(1),
+  boundingBox: boxSchema,
+  needsReview: z.boolean().default(false),
+  reason: shortReason,
+  usableForGeneration: z.boolean().default(false),
+  visibleEvidence: shortReason.default("未说明可见依据"),
+  viewDirection: z.enum(["front", "back", "side", "detail", "unknown"]).default("unknown"),
+  targetCoverage: z.coerce.number().min(0).max(1).default(0),
+}));
+
+const missingSchema = z.object({
+  type: regionTypeSchema,
+  label: shortLabel,
+  reason: shortReason,
+});
+
 const detectionSchema = z.object({
   // 不在原始模型输出上设置 16 条硬上限。多色拼图很容易被模型重复标注，
   // 解析后再按类型去重，最终自然收敛到工作台可用的 12 类素材。
-  regions: z.array(z.object({
-    type: regionTypeSchema,
-    label: shortLabel,
-    confidence: z.coerce.number().min(0).max(1),
-    boundingBox: boxSchema,
-    needsReview: z.boolean().default(false),
-    reason: shortReason,
-    usableForGeneration: z.boolean().default(false),
-    visibleEvidence: shortReason.default("未说明可见依据"),
-    viewDirection: z.enum(["front", "back", "side", "detail", "unknown"]).default("unknown"),
-    targetCoverage: z.coerce.number().min(0).max(1).default(0),
-  })).default([]),
-  missing: z.array(z.object({
-    type: regionTypeSchema,
-    label: shortLabel,
-    reason: shortReason,
-  })).default([]),
+  regions: z.array(z.unknown()).default([]),
+  missing: z.array(z.unknown()).default([]),
 });
 
 export type NormalizedProductVisualDetection = {
@@ -71,16 +145,24 @@ export type NormalizedProductVisualDetection = {
   missing: ProductMissingDetail[];
 };
 
-function regionQuality(region: z.infer<typeof detectionSchema>["regions"][number]) {
+function regionQuality(region: z.infer<typeof regionSchema>) {
   const area = region.boundingBox.width * region.boundingBox.height;
   return region.confidence * 100 + (region.needsReview ? 0 : 5) + Math.min(area, 1) * 2;
 }
 
 export function parseProductVisualDetection(value: unknown): NormalizedProductVisualDetection {
   const parsed = detectionSchema.parse(value);
-  const bestByType = new Map<(typeof REGION_TYPES)[number], (typeof parsed.regions)[number]>();
+  const validRegions = parsed.regions.flatMap((item) => {
+    const result = regionSchema.safeParse(item);
+    return result.success ? [result.data] : [];
+  });
+  const validMissing = parsed.missing.flatMap((item) => {
+    const result = missingSchema.safeParse(item);
+    return result.success ? [result.data] : [];
+  });
+  const bestByType = new Map<(typeof REGION_TYPES)[number], (typeof validRegions)[number]>();
 
-  for (const region of parsed.regions) {
+  for (const region of validRegions) {
     const existing = bestByType.get(region.type);
     if (!existing || regionQuality(region) > regionQuality(existing)) {
       bestByType.set(region.type, region);
@@ -105,7 +187,7 @@ export function parseProductVisualDetection(value: unknown): NormalizedProductVi
 
   const detectedTypes = new Set(regions.map((region) => region.type));
   const missingByType = new Map<(typeof REGION_TYPES)[number], ProductMissingDetail>();
-  for (const item of parsed.missing) {
+  for (const item of validMissing) {
     if (!detectedTypes.has(item.type) && !missingByType.has(item.type)) {
       missingByType.set(item.type, item);
     }
@@ -123,6 +205,63 @@ export function parseProductVisualDetection(value: unknown): NormalizedProductVi
 const DETAIL_TYPES = new Set<ProductDetailRegionType>([
   "detail", "print", "buttons", "pockets", "neckline", "sleeve", "hem", "stitching", "fabric",
 ]);
+const DETAIL_SPECIFICITY: Partial<Record<ProductDetailRegionType, number>> = {
+  detail: 0,
+  fabric: 1,
+  stitching: 2,
+  print: 3,
+  buttons: 4,
+  pockets: 4,
+  neckline: 4,
+  sleeve: 4,
+  hem: 4,
+};
+
+function overlapAgainstSmaller(
+  first: NormalizedProductVisualDetection["regions"][number],
+  second: NormalizedProductVisualDetection["regions"][number],
+) {
+  const a = first.boundingBox;
+  const b = second.boundingBox;
+  const left = Math.max(a.x, b.x);
+  const top = Math.max(a.y, b.y);
+  const right = Math.min(a.x + a.width, b.x + b.width);
+  const bottom = Math.min(a.y + a.height, b.y + b.height);
+  const intersection = Math.max(0, right - left) * Math.max(0, bottom - top);
+  const smaller = Math.min(a.width * a.height, b.width * b.height);
+  return smaller > 0 ? intersection / smaller : 0;
+}
+
+function removeNearDuplicateSemanticCrops(
+  regions: NormalizedProductVisualDetection["regions"],
+) {
+  const ranked = [...regions].sort((a, b) => {
+    const aScore = a.confidence * 100 + a.targetCoverage * 10 + (DETAIL_SPECIFICITY[a.type] || 0);
+    const bScore = b.confidence * 100 + b.targetCoverage * 10 + (DETAIL_SPECIFICITY[b.type] || 0);
+    return bScore - aScore;
+  });
+  const kept: typeof regions = [];
+  const rejected: ProductMissingDetail[] = [];
+  for (const region of ranked) {
+    const duplicate = kept.find((candidate) =>
+      candidate.type !== region.type
+      && DETAIL_TYPES.has(candidate.type)
+      && DETAIL_TYPES.has(region.type)
+      && overlapAgainstSmaller(candidate, region) >= 0.92,
+    );
+    if (duplicate) {
+      rejected.push({
+        type: region.type,
+        label: region.label,
+        reason: `自动质量审核未通过：该裁片与“${duplicate.label}”几乎完全重叠，不能把同一块普通画面同时冒充多个不同细节。`,
+      });
+    } else kept.push(region);
+  }
+  const order = new Map<ProductDetailRegionType, number>();
+  REGION_TYPES.forEach((type, index) => order.set(type, index));
+  kept.sort((a, b) => (order.get(a.type) || 0) - (order.get(b.type) || 0));
+  return { kept, rejected };
+}
 
 function rejectionReason(region: NormalizedProductVisualDetection["regions"][number]) {
   const { width, height } = region.boundingBox;
@@ -160,12 +299,13 @@ export function filterValuableProductVisualDetection(
     });
   }
 
-  const acceptedTypes = new Set(accepted.map((region) => region.type));
+  const deduplicated = removeNearDuplicateSemanticCrops(accepted);
+  const acceptedTypes = new Set(deduplicated.kept.map((region) => region.type));
   const missing = new Map<ProductDetailRegionType, ProductMissingDetail>();
-  for (const item of [...detection.missing, ...rejected]) {
+  for (const item of [...detection.missing, ...rejected, ...deduplicated.rejected]) {
     if (!acceptedTypes.has(item.type) && !missing.has(item.type)) missing.set(item.type, item);
   }
-  return { regions: accepted, missing: [...missing.values()] };
+  return { regions: deduplicated.kept, missing: [...missing.values()] };
 }
 
 const ABSENCE_RULES: Array<{

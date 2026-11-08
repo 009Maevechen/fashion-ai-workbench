@@ -48,6 +48,7 @@ export async function POST(
     const needsReview = referenceNeedsReview(colorProfile);
     colors[index] = {
       ...color,
+      colorSelectionMode: "reference_regions",
       colorProfile,
       colorMap,
       referenceNeedsReview: needsReview,
@@ -60,7 +61,10 @@ export async function POST(
       hex: colorProfile.primaryHex || color.hex,
       baseHex: colorProfile.primaryHex || color.baseHex,
       userConfirmedHex: undefined,
-      name: color.name || colorProfile.primaryColor || "",
+      userConfirmedName: undefined,
+      outputName: undefined,
+      colorAdjustment: undefined,
+      name: colorProfile.primaryColor || color.name || "",
     };
     const updated = await updateProject(id, { targetColors: colors });
     return NextResponse.json({

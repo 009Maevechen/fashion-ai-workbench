@@ -9,6 +9,8 @@ import {FluxProvider} from "./providers/flux";
 import {CustomProvider} from "./providers/custom";
 import {OpenAiCompatibleProvider} from "./providers/openai-compatible";
 import {SycImageProvider} from "./providers/syc/image-provider";
+import {classifyProviderModelError} from "./provider-model-status";
+import {updateProviderModelStatus} from "./provider-settings";
 
 export async function generateImage(input:GenerateInput,runtime?:ProviderRuntimeConfig){
   const legacy=input.provider&&input.model?{provider:input.provider,model:input.model}:getModel(input.workflow,input.options.mode);
@@ -22,5 +24,15 @@ export async function generateImage(input:GenerateInput,runtime?:ProviderRuntime
   else if(type==="flux")provider=new FluxProvider(runtime);
   else if(type==="custom")provider=runtime?new OpenAiCompatibleProvider(runtime):new CustomProvider();
   else throw new Error(`不支持的 Provider：${type}`);
-  return provider.generate(input,model);
+  try{
+    const result=await provider.generate(input,model);
+    if(runtime?.source==="stored")await updateProviderModelStatus(runtime.id,model,"success").catch(()=>{});
+    return result;
+  }catch(error){
+    if(runtime?.source==="stored"){
+      const cause=error instanceof Error?error:new Error("图片模型调用失败");
+      await updateProviderModelStatus(runtime.id,model,classifyProviderModelError(cause),cause.message).catch(()=>{});
+    }
+    throw error;
+  }
 }

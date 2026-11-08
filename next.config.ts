@@ -5,6 +5,24 @@ const nextConfig: NextConfig = {
   distDir: process.env.NEXT_DIST_DIR || ".next",
   output: "standalone",
   outputFileTracingRoot: process.cwd(),
+  // 运行时通过绝对路径读图会让 Next.js 过度追踪工作区。
+  // 历史构建、备份和业务图片都不是服务器源码，不应被递归拷贝进 standalone。
+  outputFileTracingExcludes: {
+    "*": [
+      ".backups/**",
+      ".next/**",
+      ".next-dev/**",
+      ".next-stability/**",
+      "data/**",
+      "desktop-runtime/**",
+      "logs/**",
+      "out/**",
+      "outputs/**",
+      "release/**",
+      "temp/**",
+      "uploads/**",
+    ],
+  },
   // Keep image codecs as complete runtime dependencies. Bundling their native
   // binaries/WASM into split server chunks can leave Windows desktop builds
   // unable to decode uploads even though the same files work in development.

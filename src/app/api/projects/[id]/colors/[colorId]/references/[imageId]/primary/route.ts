@@ -23,6 +23,7 @@ export async function POST(
     }));
     colors[index] = {
       ...color,
+      colorSelectionMode: "reference_regions",
       referenceImages,
       primaryReferenceId: imageId,
       colorProfile: undefined,
@@ -32,6 +33,9 @@ export async function POST(
       referenceNeedsReview: undefined,
       referenceAnalysisSignature: undefined,
       userConfirmedHex: undefined,
+      userConfirmedName: undefined,
+      outputName: undefined,
+      colorAdjustment: undefined,
     };
     const updated = await updateProject(id, { targetColors: colors });
     return NextResponse.json({ color: (updated.targetColors || []).find((c) => c.id === colorId) });

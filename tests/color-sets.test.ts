@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {colorResultCount,colorSetIssue,duplicateColorNames,isColorSetComplete,mergeAnalyzedColorDetails,recolorColorName,recolorGenerationTrim} from "../src/lib/color-sets";
+import {canAutoAcceptPartialColorReference,colorReferenceReviewMessage,colorResultCount,colorSetIssue,duplicateColorNames,isColorSetComplete,mergeAnalyzedColorDetails,recolorColorName,recolorGenerationTrim,userSelectedMainColorPatch} from "../src/lib/color-sets";
 import type {TargetColor} from "../src/lib/db";
 
 const complete=(name:string):TargetColor=>({id:name,name,hex:"#111111",status:"confirmed",poseResults:["/1.jpg","/2.jpg","/3.jpg"]});
@@ -27,6 +27,30 @@ test("颜色名称忽略大小写检查重复",()=>{
 test("色差板基础色可作为当前颜色的有效色值",()=>{
   const color={...complete("米杏色"),hex:undefined,baseHex:"#C8A06A",status:"success" as const};
   assert.equal(colorSetIssue(color),"等待确认");
+});
+
+test("人工取色整体替换当前色款：和旧主色同色的部位跟着换，本来就是另一种颜色的部位保持",()=>{
+  const patch=userSelectedMainColorPatch(
+    {colorMap:{mainBody:"#111111",刺绣:"#F4E9D3",下摆条纹:"#7A2E3A"}},
+    {name:"墨绿色",baseHex:"#24543A",hex:"#234B36",colorAdjustment:{hue:-2,saturation:4,lightness:-1}},
+  );
+  assert.equal(patch.name,"墨绿色");
+  assert.equal(patch.userConfirmedName,"墨绿色");
+  assert.equal(patch.outputName,"墨绿色");
+  assert.equal(patch.baseHex,"#24543A");
+  assert.equal(patch.hex,"#234B36");
+  assert.equal(patch.userConfirmedHex,"#234B36");
+  assert.equal(patch.colorSelectionMode,"uniform_override");
+  // 旧主色 #111111 是黑色；“下摆条纹”红色、“刺绣”奶油色本来就是另一种颜色，不跟着变。
+  assert.deepEqual(patch.colorMap,{mainBody:"#234B36",刺绣:"#F4E9D3",下摆条纹:"#7A2E3A"});
+  assert.deepEqual(patch.colorRegions,[]);
+  assert.equal(patch.trimColorName,undefined);
+  assert.equal(patch.trimHex,undefined);
+  assert.equal(patch.isUniformColor,true);
+  assert.equal(patch.uniformColorConfidence,1);
+  assert.equal(patch.colorProfile?.primaryColor,"墨绿色");
+  assert.equal(patch.colorProfile?.primaryHex,"#234B36");
+  assert.deepEqual(patch.colorProfile?.secondaryColors,[]);
 });
 
 test("两张已确认姿势可以组成两张复色套装",()=>{
@@ -108,4 +132,101 @@ test("自动识别默认写入同款结构，人工确认的结构规则不会�
   );
   assert.equal(manual.colors[0].structureMode,"explicit_variant");
   assert.deepEqual(manual.colors[0].structureDifferences,["包边宽度不同"]);
+});
+
+test("高置信度普通同款的轻微挂拍遮挡无需逐款人工确认",()=>{
+  assert.equal(canAutoAcceptPartialColorReference({
+    cropImage:"/api/files/pink.jpg",
+    designConfidence:0.842,
+    occlusion:"partial",
+    structureMode:"same_style",
+    structureDifferences:[],
+    colorRegions:[],
+  }),true);
+});
+
+test("复杂配色、重度遮挡或低置信度仍必须人工确认",()=>{
+  const base={cropImage:"/api/files/pink.jpg",designConfidence:0.9,occlusion:"partial" as const,structureMode:"same_style" as const,structureDifferences:[]};
+  assert.equal(canAutoAcceptPartialColorReference({...base,colorRegions:[{part:"包边",colorName:"黑色",confidence:0.9}]}),false);
+  assert.equal(canAutoAcceptPartialColorReference({...base,occlusion:"heavy"}),false);
+  assert.equal(canAutoAcceptPartialColorReference({...base,designConfidence:0.7}),false);
+});
+
+test("没有辅色名称和色值的包边条纹残留标签不算复杂配色",()=>{
+  assert.equal(canAutoAcceptPartialColorReference({
+    cropImage:"/api/files/pink.jpg",
+    designConfidence:0.842,
+    occlusion:"partial",
+    structureMode:"same_style",
+    structureDifferences:[],
+    trimPart:"包边",
+    trimColorName:"",
+    trimHex:"",
+    colorRegions:[],
+  }),true);
+});
+
+test("待确认提示会点名颜色款并显示具体原因",()=>{
+  assert.equal(colorReferenceReviewMessage({
+    name:"驼棕色",
+    designReviewReason:"视觉判断与框内像素色差较大",
+    designConfidence:0.794,
+  }),"驼棕色：视觉判断与框内像素色差较大");
+  assert.equal(colorReferenceReviewMessage({
+    name:"纯黑色",
+    designConfidence:0.882,
+  }),"纯黑色：参考规则尚未人工确认");
+});
+
+import {unifyColorMapToMainColor,unifyRegionsToMainColor} from "../src/lib/color-sets";
+
+test("酒红色条纹款：主色 #6A1022 时，条纹/领口/袖口/下摆的旧识别色 #8B2F3A 一起换成主色，白色条纹不变",()=>{
+  const regions=[
+    {part:"条纹1",colorName:"酒红色",hex:"#8B2F3A",confidence:0.95},
+    {part:"条纹2",colorName:"白色",hex:"#F5F5F0",confidence:0.95},
+    {part:"领口",colorName:"酒红色",hex:"#8B2F3A",confidence:0.95},
+    {part:"袖口",colorName:"酒红色",hex:"#8B2F3A",confidence:0.9},
+    {part:"下摆",colorName:"酒红色",hex:"#8B2F3A",confidence:0.9},
+  ];
+  const out=unifyRegionsToMainColor(regions,"酒红色","#6A1022","#6A1022");
+  assert.deepEqual(out.map(r=>r.hex),["#6A1022","#F5F5F0","#6A1022","#6A1022","#6A1022"]);
+  assert.deepEqual(out.map(r=>r.part),["条纹1","条纹2","领口","袖口","下摆"]);
+  assert.equal(out[1].colorName,"白色","白色条纹保持原名");
+  assert.deepEqual(new Set(out.filter(r=>r.colorName==="酒红色").map(r=>r.hex)),new Set(["#6A1022"]),"所有酒红色部位只剩一个色值");
+  assert.deepEqual(unifyColorMapToMainColor({mainBody:"#6A1022","条纹1":"#8B2F3A","条纹2":"#F5F5F0","领口":"#8B2F3A"},"#6A1022","#6A1022"),{mainBody:"#6A1022","条纹1":"#6A1022","条纹2":"#F5F5F0","领口":"#6A1022"});
+});
+
+test("换成别的颜色（蓝色）时，原来的红色条纹部位全部跟着变蓝；黑色包边、扣子这类对比色不变",()=>{
+  const regions=[
+    {part:"条纹1",colorName:"酒红色",hex:"#8B2F3A",confidence:0.9},
+    {part:"领口",colorName:"酒红色",hex:"#8B2F3A",confidence:0.9},
+    {part:"包边",colorName:"黑色",hex:"#101010",confidence:0.9},
+  ];
+  const out=unifyRegionsToMainColor(regions,"藏青色","#1E2638","#8B2F3A");
+  assert.deepEqual(out.map(r=>r.hex),["#1E2638","#1E2638","#101010"]);
+  assert.equal(out[0].colorName,"藏青色");
+  assert.equal(out[2].colorName,"黑色");
+  const patch=userSelectedMainColorPatch({colorMap:{mainBody:"#8B2F3A"},colorRegions:regions,hex:"#8B2F3A"},{name:"藏青色",baseHex:"#1E2638",hex:"#1E2638",colorAdjustment:{hue:0,saturation:0,lightness:0}});
+  assert.deepEqual(patch.colorRegions?.map(r=>r.hex),["#1E2638","#1E2638","#101010"]);
+});
+
+test("没有局部配色、色值无效时原样返回，不报错",()=>{
+  assert.deepEqual(unifyRegionsToMainColor(undefined,"酒红色","#6A1022"),[]);
+  const regions=[{part:"条纹",colorName:"红",hex:"#8B2F3A"}];
+  assert.deepEqual(unifyRegionsToMainColor(regions,"酒红色","无效色值"),regions);
+  assert.deepEqual(unifyColorMapToMainColor(undefined,"#6A1022"),{mainBody:"#6A1022"});
+});
+
+test("主色是灰色时，同样是灰色的领口/袖口/下摆跟着主色，白色条纹和黑色包边保持不变",()=>{
+  const regions=[
+    {part:"条纹1",colorName:"灰色",hex:"#5A5A5A"},{part:"条纹2",colorName:"白色",hex:"#F5F5F0"},
+    {part:"领口",colorName:"灰色",hex:"#5A5A5A"},{part:"包边",colorName:"黑色",hex:"#101010"},
+  ];
+  const out=unifyRegionsToMainColor(regions,"中灰色","#898B94","#898B94");
+  assert.deepEqual(out.map(r=>r.hex),["#898B94","#F5F5F0","#898B94","#101010"]);
+});
+
+test("主色是有彩色时，灰色部位不会被误当成同色而改掉",()=>{
+  const regions=[{part:"条纹2",colorName:"灰色",hex:"#8A8A8A"},{part:"条纹1",colorName:"酒红色",hex:"#8B2F3A"}];
+  assert.deepEqual(unifyRegionsToMainColor(regions,"酒红色","#6A1022").map(r=>r.hex),["#8A8A8A","#6A1022"]);
 });

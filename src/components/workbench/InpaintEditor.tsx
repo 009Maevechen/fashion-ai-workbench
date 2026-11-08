@@ -1,11 +1,20 @@
 "use client";
-import {useEffect,useRef,useState} from "react";
+import {useEffect,useMemo,useRef,useState} from "react";
 
 export type InpaintMask = { blob: Blob | null; hasMask: boolean };
+
+type Point = { x: number; y: number };
+const mid = (a: Point, b: Point): Point => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
 
 /**
  * 局部重绘编辑器：在图片上用手绘涂抹出需要修改的区域，输出蒙版 PNG。
  * 蒙版中白色（不透明）为选中区域，其余为透明。
+ *
+ * 实现要点：
+ * - 蒙版画布始终以不透明红绘制，半透明观感由画布 opacity 提供。
+ *   这样重叠笔迹不会叠加出更深/更粗的色块，导出的 alpha 也始终是干净的 255。
+ * - 笔迹用二次贝塞尔中点插值，避免指针采样稀疏导致的折线锯齿。
+ * - 画笔大小按「屏幕像素」换算，缩放后涂抹精度随之提高。
  */
 export default function InpaintEditor({
   src,
@@ -22,13 +31,107 @@ export default function InpaintEditor({
   const [mode, setMode] = useState<"brush" | "eraser">("brush");
   const [scale, setScale] = useState(1);
   const drawing = useRef(false);
-  const lastPoint = useRef<{ x: number; y: number } | null>(null);
+  const points = useRef<Point[]>([]);
   const hasMask = useRef(false);
+  // 撤销/重做：每笔开始前压一份 ImageData 快照，擦错了可以退回去。
+  const undoStack = useRef<ImageData[]>([]);
+  const redoStack = useRef<ImageData[]>([]);
+  const [historyVersion, setHistoryVersion] = useState(0);
+  // 撤销/重做按钮的可用状态由 historyVersion 触发重渲染后重新读取栈长度。
+  void historyVersion;
+
+  /** 记录当前画布状态，供撤销使用。 */
+  function pushHistory() {
+    const canvas = canvasRef.current;
+    const ctx = canvas?.getContext("2d", { willReadFrequently: true });
+    if (!canvas || !ctx) return;
+    undoStack.current.push(ctx.getImageData(0, 0, canvas.width, canvas.height));
+    if (undoStack.current.length > 40) undoStack.current.shift();
+    redoStack.current = [];
+    setHistoryVersion((version) => version + 1);
+  }
+
+  function restore(snapshot: ImageData) {
+    const canvas = canvasRef.current;
+    const ctx = canvas?.getContext("2d");
+    if (!canvas || !ctx) return;
+    ctx.putImageData(snapshot, 0, 0);
+    emit();
+  }
+
+  function undo() {
+    if (drawing.current) return;
+    const canvas = canvasRef.current;
+    const ctx = canvas?.getContext("2d", { willReadFrequently: true });
+    const snapshot = undoStack.current.pop();
+    if (!canvas || !ctx || !snapshot) return;
+    redoStack.current.push(ctx.getImageData(0, 0, canvas.width, canvas.height));
+    restore(snapshot);
+    setHistoryVersion((version) => version + 1);
+  }
+
+  function redo() {
+    if (drawing.current) return;
+    const canvas = canvasRef.current;
+    const ctx = canvas?.getContext("2d", { willReadFrequently: true });
+    const snapshot = redoStack.current.pop();
+    if (!canvas || !ctx || !snapshot) return;
+    undoStack.current.push(ctx.getImageData(0, 0, canvas.width, canvas.height));
+    restore(snapshot);
+    setHistoryVersion((version) => version + 1);
+  }
+
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      if (!(event.metaKey || event.ctrlKey)) return;
+      const key = event.key.toLowerCase();
+      if (key !== "z") return;
+      const target = event.target as HTMLElement | null;
+      // 在咒语输入框里撤销，要交给浏览器原生行为
+      if (target && /^(INPUT|TEXTAREA)$/.test(target.tagName)) return;
+      event.preventDefault();
+      if (event.shiftKey) redo();
+      else undo();
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  /** 画笔在画布坐标下的宽度：滑块按屏幕像素显示，缩放越大画得越细。 */
+  function brushWidth() {
+    const canvas = canvasRef.current;
+    if (!canvas) return brushSize;
+    const rect = canvas.getBoundingClientRect();
+    const ratio = rect.width > 0 ? canvas.width / rect.width : 1;
+    return Math.max(1, brushSize * ratio);
+  }
+
+  /** 采样画布 alpha，判断选区是否仍然存在（擦干净后要能正确回退）。 */
+  function computeHasMask() {
+    const canvas = canvasRef.current;
+    if (!canvas) return hasMask.current;
+    const probe = document.createElement("canvas");
+    probe.width = 256;
+    probe.height = 256;
+    const ctx = probe.getContext("2d");
+    if (!ctx) return hasMask.current;
+    ctx.drawImage(canvas, 0, 0, probe.width, probe.height);
+    const data = ctx.getImageData(0, 0, probe.width, probe.height).data;
+    for (let i = 3; i < data.length; i += 4) if (data[i] > 24) return true;
+    return false;
+  }
 
   function emit() {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    canvas.toBlob(blob=>onChange({blob,hasMask:hasMask.current}),"image/png");
+    const present = computeHasMask();
+    hasMask.current = present;
+    if (!present) {
+      onChange({ blob: null, hasMask: false });
+      return;
+    }
+    canvas.toBlob((blob) => onChange({ blob, hasMask: true }), "image/png");
   }
 
   useEffect(() => {
@@ -52,11 +155,14 @@ export default function InpaintEditor({
         maskImage.src = initialMask;
       } else {
         hasMask.current = false;
-        onChange({blob:null,hasMask:false});
+        onChange({ blob: null, hasMask: false });
       }
     };
     image.src = src;
-    return()=>{image.src="";imageRef.current=null};
+    return () => {
+      image.src = "";
+      imageRef.current = null;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [src]);
 
@@ -70,47 +176,90 @@ export default function InpaintEditor({
     };
   }
 
-  function stroke(from: { x: number; y: number }, to: { x: number; y: number }) {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    ctx.save();
-    ctx.lineWidth = brushSize;
+  function applyBrush(ctx: CanvasRenderingContext2D) {
+    ctx.lineWidth = brushWidth();
     ctx.lineCap = "round";
     ctx.lineJoin = "round";
     if (mode === "brush") {
-      ctx.globalAlpha = 0.68;
+      ctx.globalCompositeOperation = "source-over";
       ctx.strokeStyle = "#e23c3c";
+      ctx.fillStyle = "#e23c3c";
     } else {
       ctx.globalCompositeOperation = "destination-out";
-      ctx.strokeStyle = "rgba(0,0,0,1)";
+      ctx.strokeStyle = "#000";
+      ctx.fillStyle = "#000";
     }
+  }
+
+  /** 落笔的圆点，避免快速点击漏点。 */
+  function dot(at: Point) {
+    const ctx = canvasRef.current?.getContext("2d");
+    if (!ctx) return;
+    ctx.save();
+    applyBrush(ctx);
     ctx.beginPath();
-    ctx.moveTo(from.x, from.y);
-    ctx.lineTo(to.x, to.y);
+    ctx.arc(at.x, at.y, brushWidth() / 2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  /** 中点插值的二次曲线段，消除采样抖动造成的折线感。 */
+  function smoothSegment(a: Point, b: Point, c: Point) {
+    const ctx = canvasRef.current?.getContext("2d");
+    if (!ctx) return;
+    ctx.save();
+    applyBrush(ctx);
+    const start = mid(a, b);
+    const end = mid(b, c);
+    ctx.beginPath();
+    ctx.moveTo(start.x, start.y);
+    ctx.quadraticCurveTo(b.x, b.y, end.x, end.y);
     ctx.stroke();
     ctx.restore();
   }
 
   function onPointerDown(e: React.PointerEvent) {
     e.currentTarget.setPointerCapture(e.pointerId);
+    pushHistory();
     drawing.current = true;
     const p = canvasPoint(e);
-    lastPoint.current = p;
-    stroke(p, p);
-    if(mode==="brush")hasMask.current=true;
+    points.current = [p];
+    dot(p);
   }
+
   function onPointerMove(e: React.PointerEvent) {
     if (!drawing.current) return;
     const p = canvasPoint(e);
-    if (lastPoint.current) stroke(lastPoint.current, p);
-    lastPoint.current = p;
+    const list = points.current;
+    const last = list[list.length - 1];
+    // 忽略亚像素抖动，避免无意义的重绘
+    if (last && Math.hypot(p.x - last.x, p.y - last.y) < 0.6) return;
+    list.push(p);
+    if (list.length >= 3) smoothSegment(list[list.length - 3], list[list.length - 2], list[list.length - 1]);
   }
+
   function onPointerUp() {
+    if (!drawing.current) return;
     drawing.current = false;
-    lastPoint.current = null;
+    const list = points.current;
+    if (list.length > 1) {
+      // 补齐最后半段，让笔迹跟随到抬笔位置
+      const ctx = canvasRef.current?.getContext("2d");
+      const last = list[list.length - 1];
+      const prev = list[list.length - 2];
+      if (ctx) {
+        ctx.save();
+        applyBrush(ctx);
+        ctx.beginPath();
+        ctx.moveTo(mid(prev, last).x, mid(prev, last).y);
+        ctx.lineTo(last.x, last.y);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+    points.current = [];
     emit();
+    setHistoryVersion((version) => version + 1);
   }
 
   function clearMask() {
@@ -118,10 +267,20 @@ export default function InpaintEditor({
     if (!canvas || !imageRef.current) return;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
+    if (hasMask.current) pushHistory();
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     hasMask.current = false;
-    onChange({blob:null,hasMask:false});
+    onChange({ blob: null, hasMask: false });
   }
+
+  const cursor = useMemo(() => {
+    const size = Math.max(8, brushSize);
+    const r = size / 2;
+    const stroke = mode === "brush" ? "%23e23c3c" : "%23ffffff";
+    const inner = mode === "brush" ? "none" : "%23e23c3c";
+    const svg = `<svg xmlns='http://www.w3.org/2000/svg' width='${size}' height='${size}'><circle cx='${r}' cy='${r}' r='${Math.max(1, r - 1)}' fill='${inner}' fill-opacity='${mode === "brush" ? 0 : 0.25}' stroke='${stroke}' stroke-width='1.4'/></svg>`;
+    return `url("data:image/svg+xml;utf8,${svg}") ${Math.round(r)} ${Math.round(r)}, crosshair`;
+  }, [brushSize, mode]);
 
   return (
     <div className="inpaint-editor">
@@ -129,21 +288,33 @@ export default function InpaintEditor({
         <button type="button" className={mode === "brush" ? "active" : ""} onClick={() => setMode("brush")}>🖌 画笔</button>
         <button type="button" className={mode === "eraser" ? "active" : ""} onClick={() => setMode("eraser")}>⌫ 橡皮擦</button>
         <label className="inpaint-brush-size">画笔大小<input type="range" min={6} max={120} value={brushSize} onChange={(e) => setBrushSize(Number(e.target.value))} /><span>{brushSize}px</span></label>
+        <button type="button" disabled={!undoStack.current.length} onClick={undo} title="撤销上一笔（⌘/Ctrl+Z）">↶ 撤销</button>
+        <button type="button" disabled={!redoStack.current.length} onClick={redo} title="重做（⇧⌘/Ctrl+Z）">↷ 重做</button>
         <button type="button" onClick={clearMask}>清空选区</button>
         <label className="inpaint-zoom">缩放<input type="range" min={0.5} max={2.5} step={0.1} value={scale} onChange={(e) => setScale(Number(e.target.value))} /><span>{Math.round(scale * 100)}%</span></label>
       </div>
       <div className="inpaint-canvas-wrap" style={{ maxHeight: "62vh", overflow: "auto" }}>
-        <canvas
-          ref={canvasRef}
-          className="inpaint-canvas"
-          style={{ width: `${scale * 100}%`, maxWidth: "100%", cursor: "crosshair", touchAction: "none", backgroundImage:`url(${src})`, backgroundSize:"100% 100%", backgroundRepeat:"no-repeat" }}
-          onPointerDown={onPointerDown}
-          onPointerMove={onPointerMove}
-          onPointerUp={onPointerUp}
-          onPointerCancel={onPointerUp}
-        />
+        <div
+          className="inpaint-canvas-frame"
+          style={{
+            width: `${scale * 100}%`,
+            maxWidth: scale > 1 ? "none" : "100%",
+            backgroundImage: `url(${src})`,
+          }}
+        >
+          <canvas
+            ref={canvasRef}
+            className="inpaint-canvas"
+            style={{ cursor, touchAction: "none" }}
+            onPointerDown={onPointerDown}
+            onPointerMove={onPointerMove}
+            onPointerUp={onPointerUp}
+            onPointerCancel={onPointerUp}
+            onPointerLeave={onPointerUp}
+          />
+        </div>
       </div>
-      <p className="inpaint-hint">用画笔涂抹出需要修改的区域（红色为已选区），再用橡皮擦修正；然后输入修改咒语并生成。</p>
+      <p className="inpaint-hint">用画笔涂抹出需要修改的区域（红色为已选区），用橡皮擦抹掉涂错的部分，⌘/Ctrl+Z 撤销；然后输入修改咒语并生成。</p>
     </div>
   );
 }

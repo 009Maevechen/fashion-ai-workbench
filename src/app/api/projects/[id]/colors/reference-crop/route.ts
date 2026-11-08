@@ -10,9 +10,11 @@ export async function POST(request:Request,{params}:{params:Promise<{id:string}>
     const id=(await params).id;
     const {region}=await request.json() as {region:Region};
     const project=await getProject(id);
-    if(!project?.assets.colorReferenceImage)throw new Error("请先上传颜色参考图");
+    // 与界面和颜色识别接口保持一致：没单独上传颜色参考图时，自动使用产品主图。
+    const source=project?.assets.colorReferenceImage||project?.assets.garmentImage;
+    if(!source)throw new Error("请先上传颜色参考图或产品主图");
     if(!region||region.width<.01||region.height<.01)throw new Error("请框选需要识别的服装区域");
-    const input=await localImage(project.assets.colorReferenceImage);
+    const input=await localImage(source);
     const {width,height}=await rotatedDimensions(input);
     const left=Math.max(0,Math.min(width-1,Math.round(region.x*width)));
     const top=Math.max(0,Math.min(height-1,Math.round(region.y*height)));

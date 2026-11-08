@@ -1,5 +1,5 @@
 const packageRoot=process.cwd().replace(/\\/g,"/");
-const allowedApplicationRoots=new Set(["electron","package.json"]);
+const allowedApplicationRoots=new Set(["electron","package.json","release.json"]);
 function ignoreProjectArtifact(filePath){
   const normalized=String(filePath).replace(/\\/g,"/");
   const relative=normalized.startsWith(`${packageRoot}/`)
@@ -15,7 +15,9 @@ module.exports={
     asar:true,
     appBundleId:"com.ai-fashion-workbench.desktop",
     executableName:"ai-fashion-workbench",
-    icon:"build/icons/icon",
+    ...(process.env.ELECTRON_ZIP_DIR?{electronZipDir:process.env.ELECTRON_ZIP_DIR}:{}),
+    // Keep the silver Electron atom icon used by the current production workbench.
+    // Omitting a custom icon makes Electron Packager retain that native icon on macOS.
     extendInfo:{CFBundleDisplayName:"AI服装工作台",CFBundleName:"AI服装工作台"},
     win32metadata:{CompanyName:"AI Fashion Workbench",FileDescription:"AI服装图片生产工作台",InternalName:"AI Fashion Workbench",OriginalFilename:"ai-fashion-workbench.exe",ProductName:"AI服装工作台"},
     extraResource:["desktop-runtime","scripts/volcengine-seedream.py"],

@@ -20,12 +20,39 @@ test("buildColorMap 从识别结果生成部位颜色映射", () => {
     trimColors: [{ part: "包边", colorName: "黑色", hex: "#000000" }],
     secondaryColors: [{ part: "侧条纹", colorName: "白色", hex: "#FFFFFF" }],
     buttonColors: [{ part: "扣子", colorName: "黑色", hex: "#000000" }],
+    printColors: [
+      { part: "白色波点", colorName: "奶白色", hex: "#F7F2E8" },
+    ],
   };
   const map = buildColorMap(profile);
   assert.equal(map.mainBody, "#2F5B43");
   assert.equal(map["包边"], "#000000");
   assert.equal(map["侧条纹"], "#FFFFFF");
   assert.equal(map.buttons, "#000000");
+  assert.equal(map["白色波点"], "#F7F2E8");
+});
+
+test("不同颜色款的局部配色档案互相隔离", () => {
+  const brown = buildColorMap({
+    primaryHex: "#4A2B26",
+    printColors: [{ part: "波点", colorName: "奶白", hex: "#F5EFE2" }],
+    trimColors: [{ part: "领口", colorName: "深棕", hex: "#2F1917" }],
+  });
+  const black = buildColorMap({
+    primaryHex: "#171717",
+    printColors: [{ part: "波点", colorName: "纯白", hex: "#FFFFFF" }],
+    trimColors: [{ part: "领口", colorName: "黑色", hex: "#171717" }],
+  });
+  assert.deepEqual(brown, {
+    mainBody: "#4A2B26",
+    领口: "#2F1917",
+    波点: "#F5EFE2",
+  });
+  assert.deepEqual(black, {
+    mainBody: "#171717",
+    领口: "#171717",
+    波点: "#FFFFFF",
+  });
 });
 
 test("buildColorMap 无主色 HEX 时回退到颜色名称", () => {
@@ -180,6 +207,24 @@ test("只确认裁图和同款结构不得把 AI HEX 冒充成人工选色", () 
   assert.equal(evidence.promptHex, "#C9A882");
 });
 
+test("共享参考款人工改主体色后仍保留已确认的局部配色", () => {
+  const evidence = resolveRecolorReferenceEvidence({
+    id: "green",
+    name: "墨绿色",
+    userConfirmedName: "墨绿色",
+    userConfirmedHex: "#234B36",
+    hex: "#234B36",
+    cropImage: "/api/files/green-crop.jpg",
+    colorMap: { mainBody: "#456B52", 刺绣: "#F4E9D3" },
+    status: "ready",
+  });
+  assert.equal(evidence.mainColorAuthority, "selected");
+  assert.deepEqual(evidence.colorMap, {
+    mainBody: "#234B36",
+    刺绣: "#F4E9D3",
+  });
+});
+
 test("AI 观察到的疑似设计差异不能自动解除同款结构锁", () => {
   const referenceImages = [
     {
@@ -243,7 +288,7 @@ test("旧版错误颜色分析不得进入新的复色生成", () => {
   assert.deepEqual(evidence.designDetails, []);
 });
 
-test("新独立参考图覆盖旧人工基本色并成为唯一颜色标准", () => {
+test("人工取色覆盖独立参考图旧主体色并保留局部配色", () => {
   const referenceImages = [
     {
       id: "primary",
@@ -258,6 +303,7 @@ test("新独立参考图覆盖旧人工基本色并成为唯一颜色标准", ()
     id: "black",
     name: "纯黑色",
     userConfirmedName: "纯黑色",
+    userConfirmedHex: "#1A1A1A",
     baseHex: "#1A1A1A",
     hex: "#1A1A1A",
     status: "ready",
@@ -276,11 +322,46 @@ test("新独立参考图覆盖旧人工基本色并成为唯一颜色标准", ()
       下摆条纹: "#7A2E3A",
     },
   });
-  assert.equal(evidence.mainColorAuthority, "reference");
-  assert.equal(evidence.promptColorName, "深炭灰色");
-  assert.equal(evidence.promptHex, "#3A3A3A");
-  assert.equal(evidence.colorMap.mainBody, "#3A3A3A");
+  assert.equal(evidence.mainColorAuthority, "selected");
+  assert.equal(evidence.promptColorName, "纯黑色");
+  assert.equal(evidence.promptHex, "#1A1A1A");
+  assert.equal(evidence.colorMap.mainBody, "#1A1A1A");
   assert.equal(evidence.colorMap["下摆条纹"], "#7A2E3A");
+});
+
+test("整体取色模式完全忽略旧参考图和旧局部配色", () => {
+  const evidence = resolveRecolorReferenceEvidence({
+    id: "ivory",
+    name: "象牙白",
+    userConfirmedName: "象牙白",
+    userConfirmedHex: "#F3F0E7",
+    baseHex: "#F3F0E7",
+    hex: "#F3F0E7",
+    colorSelectionMode: "uniform_override",
+    status: "ready",
+    cropImage: "/api/files/old-black-crop.jpg",
+    referenceImages: [
+      {
+        id: "old-black",
+        path: "/api/files/old-black.jpg",
+        hash: "old-black",
+        role: "primary",
+        isPrimary: true,
+        uploadedAt: "2026-09-15T00:00:00.000Z",
+      },
+    ],
+    colorMap: { mainBody: "#F3F0E7" },
+    colorRegions: [],
+    isUniformColor: true,
+  });
+  assert.equal(evidence.mode, "selected");
+  assert.deepEqual(evidence.images, []);
+  assert.equal(evidence.primaryImage, undefined);
+  assert.equal(evidence.promptColorName, "象牙白");
+  assert.equal(evidence.promptHex, "#F3F0E7");
+  assert.deepEqual(evidence.colorMap, { mainBody: "#F3F0E7" });
+  assert.equal(evidence.mainColorAuthority, "selected");
+  assert.equal(evidence.requiresImageReference, false);
 });
 
 test("primaryReferenceId 决定唯一生效图，其他图只保留历史", () => {

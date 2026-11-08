@@ -21,3 +21,10 @@ test("相对OUTPUTS_DIR只作为旧数据只读搜索源，不再成为业务写
   assert.equal(runtimeProjectProcessSearchDirs().includes(path.resolve("outputs")),true);
   if(old===undefined)delete process.env.OUTPUTS_DIR;else process.env.OUTPUTS_DIR=old;
 });
+
+test("切换保存位置后仍会搜索系统旧版商品流程目录",()=>{
+  const old=process.env.AI_STUDIO_OUTPUTS_DIR;
+  process.env.AI_STUDIO_OUTPUTS_DIR=path.join(process.cwd(),"tmp-current-outputs");
+  assert.equal(runtimeProjectProcessSearchDirs().some(item=>item.endsWith(path.join("AI服装工作台","product-process"))),true);
+  if(old===undefined)delete process.env.AI_STUDIO_OUTPUTS_DIR;else process.env.AI_STUDIO_OUTPUTS_DIR=old;
+});

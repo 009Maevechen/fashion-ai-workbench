@@ -1,12 +1,15 @@
 import { NextResponse } from "next/server";
 import { enqueueWorkflow } from "@/lib/job-runner";
-import { getProject } from "@/lib/db";
-import { recolorColorName } from "@/lib/color-sets";
+import { getProject, listJobs } from "@/lib/db";
+import { recolorColorName, unifyRegionsToMainColor } from "@/lib/color-sets";
 import { z } from "zod";
 import { assertFormalImageSource } from "@/lib/image-sources";
-import { recolorAreaForProductType } from "@/lib/recolor-scope";
+import { resolveRecolorArea } from "@/lib/recolor-scope";
 import { normalizeTryonDetailRequirements } from "@/lib/tryon-detail-requirements";
 import { resolveRecolorReferenceEvidence } from "@/lib/recolor-reference-source";
+import { explainPreSubmissionError } from "@/lib/generation-retry";
+import { resolveWorkflowModel } from "@/lib/ai/provider-settings";
+import { unconfirmedPartOverrides, usesPartRecolor } from "@/lib/part-recolor";
 const image = z.string().startsWith("/api/files/");
 const optionalHex = z
   .string()
@@ -25,7 +28,7 @@ const schema = z.object({
   hexColor: optionalHex,
   trimColorName: z.string().trim().max(30).optional().default(""),
   trimHex: optionalHex.optional().default(""),
-  garmentArea: z.enum(["上衣", "裤子", "裙子", "整套服装"]),
+  garmentArea: z.enum(["上衣", "裤子", "裙子", "下装", "整套服装"]),
   protectedAreas: z.array(z.string()).max(20),
   extraRequirements: z
     .string()
@@ -36,6 +39,8 @@ const schema = z.object({
   sourceMode: z.enum(["confirmed", "standalone"]).optional(),
   poseImages: z.array(image).min(2).max(4).optional(),
   withModelImage: z.boolean().optional(),
+  excludedPoseImages: z.array(image).max(5).optional(),
+  approvedResultImage: image.optional(),
   recolorMode: z.enum(["uniform", "perVariant"]).optional(),
   slot: z.number().int().min(1).max(4).optional(),
   modelPreference: z.enum(["primary", "fallback"]).optional(),
@@ -46,6 +51,13 @@ export async function POST(request: Request) {
     const input = schema.parse(await request.json()),
       project = await getProject(input.projectId);
     if (!project) throw new Error("项目不存在");
+    // 在创建后台操作前完成无费用的本地模型状态检查。这样已知欠费、额度
+    // 不足或权限失效会直接返回给按钮，而不是先显示“已提交”再留下空卡片。
+    await resolveWorkflowModel(
+      "recolor",
+      input.mode,
+      input.modelPreference || "primary",
+    );
     const normalized = input.colorName.toLocaleLowerCase("zh-CN"),
       duplicated = (project.targetColors || []).some(
         (color) =>
@@ -61,12 +73,29 @@ export async function POST(request: Request) {
       targetColor,
       input.colorReferenceCrop,
     );
-    if (evidence.requiresImageReference)
+    const partMode = usesPartRecolor(targetColor);
+    if (partMode) {
+      const pending = unconfirmedPartOverrides(targetColor);
+      if (pending.length)
+        throw new Error(
+          `局部换色有 ${pending.length} 个部位的识别置信度偏低，请先在“只改部分颜色”里逐项确认或修改后再生成，系统不会带着不确定的部位继续复色`,
+        );
+    }
+    if (!partMode && evidence.requiresImageReference)
       throw new Error(
         `颜色款“${input.colorName}”包含条纹、拼接、包边或其他复杂配色，但当前没有可用的颜色参考图；请单独上传该色款参考图，或先从共享颜色参考图框选该色款，系统不会只凭名称猜测局部颜色`,
       );
+    if (
+      !partMode &&
+      targetColor?.referenceNeedsReview &&
+      !targetColor.manualReviewConfirmed
+    )
+      throw new Error(
+        `颜色款“${input.colorName}”的主体色或局部配色证据存在冲突、置信度不足；请先重新分析颜色并确认当前色款，系统不会带着不确定颜色继续复色`,
+      );
     // 旧共享大图的待确认状态不得拦截用户后来单独上传的当前色款参考图。
     if (
+      !partMode &&
       evidence.mode === "shared" &&
       targetColor?.designNeedsReview &&
       !targetColor.manualReviewConfirmed
@@ -75,11 +104,20 @@ export async function POST(request: Request) {
         `颜色款“${input.colorName}”存在遮挡或低置信度信息，请先人工确认参考图规则`,
       );
     if (
+      !partMode &&
       !evidence.images.length &&
       !(evidence.promptColorName || evidence.promptHex)
     )
       throw new Error(
         "当前颜色款缺少颜色依据：请单独上传该颜色款参考图，或为简单款选择明确的基本色",
+      );
+    if (
+      !partMode &&
+      evidence.images.length &&
+      !/^#[0-9A-Fa-f]{6}$/.test(evidence.promptHex)
+    )
+      throw new Error(
+        `颜色款“${input.colorName}”尚未取得可靠的主体色值；请先对当前颜色款执行颜色分析或重新分析，确认主体色后再复色`,
       );
     evidence.images.forEach((url) =>
       assertFormalImageSource(url, "复色颜色参考"),
@@ -91,6 +129,19 @@ export async function POST(request: Request) {
     poseImages?.forEach((url, index) =>
       assertFormalImageSource(url, `复色姿势${index + 1}源图`),
     );
+    // “以这张为准”：基准图必须是本项目同一颜色款已经生成并保存的复色结果，
+    // 不能把任意地址当作服装依据。
+    if (input.approvedResultImage) {
+      const ownJobs = await listJobs({ projectId: input.projectId, workflow: "recolor" });
+      const owned = ownJobs.some(
+        (job) =>
+          job.targetColorId === input.targetColorId &&
+          job.outputImages.includes(input.approvedResultImage!),
+      );
+      if (!owned)
+        throw new Error("所选基准图不是当前颜色款已生成的复色结果，请重新选择");
+      assertFormalImageSource(input.approvedResultImage, "复色基准结果");
+    }
     const isIndependent = evidence.mode === "independent";
     const isShared = evidence.mode === "shared";
     const scopedInput = {
@@ -112,10 +163,22 @@ export async function POST(request: Request) {
       variantColorMap: evidence.colorMap,
       poseImages,
       recolorMode: "perVariant" as const,
-      garmentArea: recolorAreaForProductType(project.productType),
+      // 用户可选上半身/下半身/全身；未选择时按商品类型给默认区域。
+      garmentArea: resolveRecolorArea(project.productType, input.garmentArea),
       variantDesignDetails: evidence.designDetails,
       variantMaterialFeatures: evidence.materialFeatures,
-      variantColorRegions: isIndependent ? [] : targetColor?.colorRegions || [],
+      // 衣服上和主体同一种颜色的部位（条纹、领口、袖口、下摆）必须用同一个色值：
+      // 已保存的局部配色可能还留着识别时测到的另一个深浅，这里统一成用户选定的主色。
+      variantColorRegions: isIndependent
+        ? []
+        : evidence.mainColorAuthority === "selected"
+          ? unifyRegionsToMainColor(
+              targetColor?.colorRegions,
+              evidence.promptColorName,
+              evidence.promptHex,
+              targetColor?.baseHex || targetColor?.hex,
+            )
+          : targetColor?.colorRegions || [],
       variantUniformColor: isIndependent
         ? false
         : targetColor?.isUniformColor || false,
@@ -136,6 +199,7 @@ export async function POST(request: Request) {
       variantStructureDifferenceConfidence:
         evidence.structureDifferenceConfidence,
       variantMainColorAuthority: evidence.mainColorAuthority,
+      ...(partMode ? { variantPartOverrides: targetColor!.partRecolor!.parts } : {}),
     };
     const operation = await enqueueWorkflow(
       "recolor",
@@ -148,7 +212,7 @@ export async function POST(request: Request) {
     );
   } catch (error) {
     return NextResponse.json(
-      { error: error instanceof Error ? error.message : "复色失败" },
+      { error: explainPreSubmissionError(error instanceof Error ? error.message : "复色失败") },
       { status: 400 },
     );
   }

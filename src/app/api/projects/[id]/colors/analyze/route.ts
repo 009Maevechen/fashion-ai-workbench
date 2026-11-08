@@ -1,10 +1,12 @@
 import { NextResponse } from "next/server";
 import { getProject } from "@/lib/db";
 import { analyzeGarmentColors } from "@/lib/ai/color-analysis";
+import { colorAnalysisSummary } from "@/lib/color-analysis-summary";
 import { localImage, saveOutput } from "@/lib/ai/storage";
 import { safeSegment } from "@/lib/ai/validators";
 import { colorDistance } from "@/lib/color-palette";
 import { rotatedDimensions, rotateAndExtract } from "@/lib/image-limits";
+import {stripeVariantName} from "@/lib/color-shared-base";
 
 type Region = { x: number; y: number; width: number; height: number };
 
@@ -39,8 +41,14 @@ export async function POST(
     const source = await localImage(reference);
     const metadata = await rotatedDimensions(source);
     const baseRegion = reference === project.assets.colorReferenceCropImage ? project.assets.colorReferenceCropRegion : undefined;
+    const usedReferences=new Set<string>();
     const colors = await Promise.all(result.colors.map(async (color, index) => {
-      const manualReference = (project.targetColors || []).find(existing => existing.cropImage && existing.hex && colorDistance(existing.hex, color.hex) < 12);
+      // 同底色条纹款不能仅按衣身 HEX 匹配，否则五款会共用第一款黑条纹裁图。
+      const manualReference = (project.targetColors || []).find(existing =>
+        existing.manualReviewConfirmed && !usedReferences.has(existing.id) &&
+        existing.cropImage && existing.hex && colorDistance(existing.hex, color.hex) < 12 &&
+        stripeVariantName(existing) === stripeVariantName(color));
+      if(manualReference)usedReferences.add(manualReference.id);
       if (manualReference?.cropImage) return {
         ...color,
         cropImage: manualReference.cropImage,
@@ -77,13 +85,30 @@ export async function POST(
       return { ...color, cropImage, cropRegion: sourceRegion };
     }));
     const missingDesignReferences = colors.filter(color => !("cropImage" in color && color.cropImage)).length;
+    const needsReview = result.needsReview || missingDesignReferences > 0;
+    const reviewReason = missingDesignReferences > 0 ? `${missingDesignReferences} 个颜色款未可靠定位，请手动框选整件服装` : result.reviewReason;
+    const analysisDurationMs = Date.now() - startedAt;
+    // 不再向界面提供“置信度”百分比：它不是识别正确的概率。界面显示的是下面这些可以核对的事实。
+    const { confidence: _unusedConfidence, ...rest } = result;
+    void _unusedConfidence;
     return NextResponse.json({
-      ...result,
+      ...rest,
       colors,
-      needsReview: result.needsReview || missingDesignReferences > 0,
-      reviewReason: missingDesignReferences > 0 ? `${missingDesignReferences} 个颜色款未可靠定位，请手动框选整件服装` : result.reviewReason,
+      needsReview,
+      reviewReason,
       analyzedAt: new Date().toISOString(),
-      analysisDurationMs: Date.now() - startedAt,
+      analysisDurationMs,
+      summary: colorAnalysisSummary({
+        source: result.analysisSource || "vision",
+        total: colors.length,
+        located: colors.length - missingDesignReferences,
+        needsReview: colors.filter(color => color.needsReview).length,
+        failureReason: result.failureReason,
+        durationMs: result.analysisSource === "cache" ? undefined : analysisDurationMs,
+        // “未定位 N 个”已由 summary 自己说明，这里只带入模型给出的其他原因，避免重复。
+        reviewReason: missingDesignReferences > 0 || result.countCheck?.problem ? undefined : result.reviewReason,
+        countCheck: result.countCheck,
+      }),
     });
   } catch (error) {
     return NextResponse.json(

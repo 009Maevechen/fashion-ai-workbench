@@ -1,3 +1,4 @@
+import { POSE_INSTRUCTION_MAX_LENGTH } from "@/lib/pose-analysis-version";
 import crypto from "node:crypto";
 import {NextResponse} from "next/server";
 import {z} from "zod";
@@ -5,7 +6,7 @@ import {getProject,updateProject} from "@/lib/db";
 import {moveFileToTrash} from "@/lib/ai/storage";
 import {invalidateForAssetChange} from "@/lib/workflow";
 
-const reference=z.object({poseIndex:z.number().int().min(1).max(3),imagePath:z.string().startsWith("/api/files/"),description:z.string().max(500).optional()});
+const reference=z.object({poseIndex:z.number().int().min(1).max(3),imagePath:z.string().startsWith("/api/files/"),description:z.string().max(POSE_INSTRUCTION_MAX_LENGTH).optional()});
 const schema=z.object({references:z.array(reference).length(3)});
 
 export async function PUT(request:Request,{params}:{params:Promise<{id:string}>}){

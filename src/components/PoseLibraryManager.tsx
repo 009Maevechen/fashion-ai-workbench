@@ -1,9 +1,10 @@
 "use client";
 
-import { useMemo, useRef, useState, type ClipboardEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type ClipboardEvent } from "react";
 import { useRouter } from "next/navigation";
 import type { PoseFaceMode, PoseShotType, PoseTemplateGroup, ProductType, Project } from "@/lib/db";
 import ImagePreviewDialog from "./workbench/ImagePreviewDialog";
+import SheinPoseSkill from "@/components/SheinPoseSkill";
 
 const PRODUCT_TYPES: ProductType[] = ["上衣", "裤装", "连衣裙", "半身裙", "套装"];
 const SHOTS: { value: PoseShotType; label: string }[] = [
@@ -66,6 +67,13 @@ export default function PoseLibraryManager({ initialGroups, projects }: { initia
   const filtered = useMemo(() => groups.filter((group) => (showArchived || !group.archived) && (!favoriteOnly || group.favorite) && (!productType || group.productTypes.includes(productType as ProductType)) && (!shot || group.shotType === shot) && (!face || group.faceMode === face) && `${group.name} ${group.description || ""} ${group.styleTags.join(" ")} ${group.displayFocus.join(" ")}`.toLowerCase().includes(query.toLowerCase())), [groups, query, productType, shot, face, favoriteOnly, showArchived]);
   const inputs = useRef<(HTMLInputElement | null)[]>([]);
   const [dropIndex, setDropIndex] = useState<number | null>(null);
+  useEffect(() => {
+    const handler = (event: Event) => {
+      if ((event as CustomEvent<{ target?: string }>).detail?.target === "pose") void refresh();
+    };
+    window.addEventListener("shein-reference:archived", handler);
+    return () => window.removeEventListener("shein-reference:archived", handler);
+  }, []);
   async function refresh() {
     const data = await fetch("/api/pose-library", { cache: "no-store" }).then((response) => response.json());
     setGroups(data);
@@ -176,6 +184,7 @@ export default function PoseLibraryManager({ initialGroups, projects }: { initia
 
   return (
     <section className="pose-library-page">
+      <SheinPoseSkill surface="pose" />
       <div className="pose-library-toolbar card">
         <div className="pose-library-filters">
           <input placeholder="搜索名称、标签、展示重点" value={query} onChange={(event) => setQuery(event.target.value)} />

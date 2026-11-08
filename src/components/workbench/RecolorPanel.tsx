@@ -1,7 +1,14 @@
 "use client";
 
+import { resolveConfirmedRecolorSources } from "@/lib/recolor-sources";
+import { colorwaySwatchHex, mergeSharedBaseColors, stripeColorPatch, stripeVariantReviewDecision, stripeVariantName, updateSharedStripeBase } from "@/lib/color-shared-base";
 import { canManuallyConfirmJob } from "@/lib/tryon-confirmation";
-import { confirmedColorResults } from "@/lib/recolor-collection";
+import {
+  canManuallyConfirmRecolorJob,
+  confirmableRecolorImagesForColor,
+  confirmedColorResults,
+  displayRecolorResultForSlot,
+} from "@/lib/recolor-collection";
 import {
   useEffect,
   useMemo,
@@ -23,6 +30,7 @@ import ClearAssetsButton from "./ClearAssetsButton";
 import ClearResultsButton from "./ClearResultsButton";
 import ColorAdjustmentPanel from "./ColorAdjustmentPanel";
 import ReferenceColorSampler from "./ReferenceColorSampler";
+import StripeColorPicker from "./StripeColorPicker";
 import { useProjectDraftAutosave } from "./useProjectDraftAutosave";
 import { hasClearableSourceAssets } from "@/lib/asset-cleanup";
 import { previewUrl, thumbnailUrl } from "@/lib/image-url";
@@ -30,8 +38,11 @@ import GenerationControls from "./GenerationControls";
 import LazyThumbnail from "./LazyThumbnail";
 import ColorVariantReferences from "./ColorVariantReferences";
 import { hasWorkflowResults } from "@/lib/result-cleanup";
+import { modelAccessLabel } from "@/lib/ai/provider-model-status";
 import {
   analyzedColorName,
+  canAutoAcceptPartialColorReference,
+  colorReferenceReviewMessage,
   colorResultCount,
   colorSetIssue,
   duplicateColorNames,
@@ -40,9 +51,15 @@ import {
   normalizedColorName,
   recolorColorName,
   recolorGenerationTrim,
+  userSelectedMainColorPatch,
 } from "@/lib/color-sets";
-import { colorDistance } from "@/lib/color-palette";
-import { recolorAreaForProductType } from "@/lib/recolor-scope";
+import { colorDistance, readableColorName } from "@/lib/color-palette";
+import { DEFAULT_COLOR_ADJUSTMENT } from "@/lib/color-adjustment";
+import {
+  resolveRecolorArea,
+  RECOLOR_SCOPES,
+  recolorScopeAreaForDisplay,
+} from "@/lib/recolor-scope";
 import { parseColorName } from "@/lib/color-name-semantics";
 
 const PROTECTED = [
@@ -81,15 +98,19 @@ export default function RecolorPanel({
   clearWorkflowErrors,
   saveProject,
   post,
+  enqueue,
 }: PanelProps & { historyJobs: Job[] }) {
   const saved = p.settings.recolor;
-  const lockedArea = recolorAreaForProductType(p.productType);
   const [sourceMode, setSourceMode] = useState<"confirmed" | "standalone">(
     saved?.sourceMode ||
       ((p.confirmedPoseImages?.length || 0) >= 2 ? "confirmed" : "standalone"),
   );
   const [withModelImage, setWithModelImage] = useState(
     saved?.withModelImage ?? false,
+  );
+  // 已确认姿势里被取消选择的图：不参与复色，随项目草稿保存。
+  const [excludedPoseImages, setExcludedPoseImages] = useState<string[]>(
+    saved?.excludedPoseImages ?? [],
   );
   const [manual, setManual] = useState<LocalAsset[]>(
     (p.assets.standaloneRecolorPoseImages || []).map((url, i) => ({
@@ -119,6 +140,8 @@ export default function RecolorPanel({
     p.assets.colorReferenceImage || p.assets.garmentImage || "",
   );
   const [referenceCropOpen, setReferenceCropOpen] = useState(false);
+  // 条纹吸色框：记录当前为哪个色款取条纹色。
+  const [stripePickerFor, setStripePickerFor] = useState<string | null>(null);
   const [referenceCropDraft, setReferenceCropDraft] = useState<
     CropRegion | undefined
   >(p.assets.colorReferenceCropRegion);
@@ -131,7 +154,10 @@ export default function RecolorPanel({
   );
   const recolorMode = "perVariant" as const;
   const [face] = useState(saved?.face ?? false);
-  const [area, setArea] = useState<string>(lockedArea);
+  // 所有类型都可由用户选上半身/下半身/全身并随草稿保存；未选择时按商品类型给默认区域。
+  const [area, setArea] = useState<string>(
+    resolveRecolorArea(p.productType, saved?.garmentArea),
+  );
   const [protectedAreas, setProtected] = useState(
     saved?.protectedAreas?.length ? saved.protectedAreas : PROTECTED,
   );
@@ -157,6 +183,7 @@ export default function RecolorPanel({
     offsetY: number;
   } | null>(null);
   const [retrySlots, setRetrySlots] = useState<number[]>([]);
+  const [confirmingJobIds, setConfirmingJobIds] = useState<string[]>([]);
   const [preview, setPreview] = useState<
     Omit<ImagePreviewDialogProps, "onClose"> | null
   >(null);
@@ -171,7 +198,10 @@ export default function RecolorPanel({
       return added.length ? [...kept, ...added] : kept;
     });
   }, [p.targetColors]);
-  useEffect(() => setArea(lockedArea), [lockedArea]);
+  useEffect(
+    () => setArea((current) => resolveRecolorArea(p.productType, current)),
+    [p.productType],
+  );
   useEffect(() => setRetrySlots([]), [activeId]);
   const generatingKey = colors
     .filter((color) => color.status === "generating")
@@ -185,6 +215,7 @@ export default function RecolorPanel({
     return () => window.clearInterval(timer);
   }, [generatingKey, refreshProject]);
   const active = colors.find((c) => c.id === activeId);
+  const activeStripe=Boolean(active?.sharedBase&&stripeVariantName(active));
   // 框选该颜色款颜色参考时，优先显示/使用该颜色款独立上传的参考图（主参考图优先）。
   const activePrimaryRef =
     (active?.referenceImages || []).find((img) => img.isPrimary) ||
@@ -192,7 +223,7 @@ export default function RecolorPanel({
   const cropSource =
     activePrimaryRef?.path || referenceSourceUrl || reference.url;
   const duplicateNames = duplicateColorNames(colors),
-    activeName = active ? normalizedColorName(active) : "",
+    activeName = active ? recolorColorName(active) : "",
     activeNameDuplicate = Boolean(
       activeName && duplicateNames.has(activeName.toLocaleLowerCase()),
     );
@@ -210,19 +241,35 @@ export default function RecolorPanel({
               color.baseHex ||
               normalizedColorName(color)))),
     );
+  // 已确认姿势模式下的全部候选图（含被取消选择的），画廊据此显示并允许恢复。
+  const confirmedCandidates = resolveConfirmedRecolorSources({
+    confirmedPoseImages: p.confirmedPoseImages,
+    confirmedTryonImage: p.confirmedTryonImage,
+    withModelImage,
+  });
   const sources =
     sourceMode === "confirmed"
-      ? [
-          ...(p.confirmedPoseImages || []),
-          ...(withModelImage && p.confirmedTryonImage
-            ? [p.confirmedTryonImage]
-            : []),
-        ]
+      ? resolveConfirmedRecolorSources({
+          confirmedPoseImages: p.confirmedPoseImages,
+          confirmedTryonImage: p.confirmedTryonImage,
+          withModelImage,
+          excludedPoseImages,
+        })
       : (manual.map((x) => x.url).filter(Boolean) as string[]);
   const modelImageSlot =
-    sourceMode === "confirmed" && withModelImage && p.confirmedTryonImage
+    sourceMode === "confirmed" &&
+    withModelImage &&
+    p.confirmedTryonImage &&
+    !excludedPoseImages.includes(p.confirmedTryonImage)
       ? sources.length
       : 0;
+  function toggleSourceImage(url: string) {
+    setExcludedPoseImages((current) =>
+      current.includes(url)
+        ? current.filter((item) => item !== url)
+        : [...current, url],
+    );
+  }
   const expectedCount =
     active?.sourceCount && active.sourceCount >= 2 && active.sourceCount <= 4
       ? active.sourceCount
@@ -235,12 +282,18 @@ export default function RecolorPanel({
       (!active?.generationStartedAt ||
         j.startedAt >= active.generationStartedAt),
   );
+  const activeGeneratedImages = Array.from(
+    { length: expectedCount },
+    (_, index) => active
+      ? displayRecolorResultForSlot(active,jobs,index+1).url
+      : "",
+  ).filter(Boolean);
   const historyItems = historyJobs.filter((job) => canManuallyConfirmJob(job)),
     historyJob = historyItems.find((job) => job.id === historyJobId);
   const route = modelRouting.recolor,
     routed = route.primary.source === "stored";
   const configured = routed
-    ? route.primary.configured
+    ? (route.primary.usable ?? route.primary.configured)
     : health.recolorProvider === "custom"
       ? health.custom
       : health.recolorProvider === "volcengine"
@@ -248,6 +301,21 @@ export default function RecolorPanel({
         : mode === "quality"
           ? health.fluxPro
           : health.volcengine;
+  function assertRecolorModelReady(
+    modelPreference: "primary" | "fallback" = "primary",
+  ) {
+    const runtime = route[modelPreference];
+    if (!runtime.configured)
+      throw new Error(
+        modelPreference === "fallback"
+          ? "服装复色尚未配置备用模型"
+          : "当前复色模型尚未配置",
+      );
+    if (!runtime.usable)
+      throw new Error(
+        `${runtime.providerName} / ${runtime.model} 当前不可用：${runtime.accessError || runtime.error || "请先到“API与模型设置”检查余额、权限并重新测试"}`,
+      );
+  }
   const draftSettings = useMemo(
     () => ({
       settings: {
@@ -262,6 +330,7 @@ export default function RecolorPanel({
           face,
           colorsLocked,
           withModelImage,
+          excludedPoseImages,
           recolorMode,
           selectedBatchColorIds: batchColorIds,
         },
@@ -280,6 +349,7 @@ export default function RecolorPanel({
       recolorMode,
       sourceMode,
       withModelImage,
+      excludedPoseImages,
     ],
   );
   useProjectDraftAutosave(p.id, draftSettings);
@@ -334,6 +404,7 @@ export default function RecolorPanel({
           face,
           colorsLocked: nextLocked,
           withModelImage,
+          excludedPoseImages,
           recolorMode,
         },
       },
@@ -415,19 +486,53 @@ export default function RecolorPanel({
           }>;
           needsReview?: boolean;
           reviewReason?: string;
-          confidence?: number;
           analysisDurationMs?: number;
+          summary?: string;
           error?: string;
         };
       if (!response.ok || !data.colors)
         throw new Error(data.error || "颜色分析失败");
       // 重新识别颜色时清空旧的颜色任务队列，从零重新计算，不再与旧色卡合并。
-      const next = data.colors.map((color) => ({
+      // 同款不同色：底色一致时只归并一次，不再逐款取色、逐款确认底色。
+      const sharedBases = new Map(
+        mergeSharedBaseColors(
+          data.colors.map((color, index) => ({ id: String(index), name: color.name, hex: color.hex })),
+        ).map((result) => [result.id, result]),
+      );
+      const next = data.colors.map((color, colorIndex) => {
+        const shared = sharedBases.get(String(colorIndex));
+        const sameNameCount = data.colors!.filter((other) => other.name.trim() === color.name.trim()).length;
+        const baseShared = Boolean(shared && sameNameCount > 1);
+        const baseHex = baseShared && shared ? shared.hex : color.hex;
+        const candidate={
+          ...color,
+          hex: baseHex,
+          designConfidence:color.confidence,
+          structureMode:color.structureMode||("same_style" as const),
+        };
+        const stripeDecision = stripeVariantReviewDecision(
+          {
+            cropImage: color.cropImage,
+            occlusion: color.occlusion,
+            structureMode: candidate.structureMode,
+            structureDifferences: color.structureDifferences,
+            trimColorName: color.trimColorName,
+            trimHex: color.trimHex,
+            colorRegions: color.colorRegions,
+          },
+          baseShared,
+        );
+        const acceptedByStripe = stripeDecision.accept && !color.manualReviewConfirmed;
+        const safePartialReference=canAutoAcceptPartialColorReference(candidate) || acceptedByStripe;
+        return ({
         id: crypto.randomUUID(),
         name: color.name,
-        outputName: analyzedColorName(color),
-        baseHex: color.hex,
-        hex: color.hex,
+        outputName: (baseShared ? stripeVariantName(color) : undefined) || analyzedColorName(color),
+        baseHex,
+        hex: baseHex,
+        sharedBase: baseShared && shared
+          ? { hex: shared.hex, originalHex: shared.originalHex, merged: shared.merged, acceptedByStripe }
+          : undefined,
         trimColorName: color.trimColorName,
         trimHex: color.trimHex,
         trimPart: color.trimPart,
@@ -437,14 +542,18 @@ export default function RecolorPanel({
         isUniformColor: color.isUniformColor,
         uniformColorConfidence: color.uniformColorConfidence,
         occlusion: color.occlusion,
-        occlusionPolicy: color.occlusionPolicy,
+        occlusionPolicy: safePartialReference
+          ? ("extend_uniform" as const)
+          : color.occlusionPolicy,
         occlusionReason: color.occlusionReason,
         styleRelation: color.styleRelation || ("same" as const),
         structureMode: color.structureMode || ("same_style" as const),
         structureDifferenceConfidence: color.structureDifferenceConfidence ?? 0,
         structureDifferences: color.structureDifferences || [],
         designConfidence: color.confidence,
-        designNeedsReview: color.manualReviewConfirmed
+        // 条纹色可靠、底色已归并放行的，底色遮挡/平铺的旧提示不再成立，不带进色卡。
+        designReviewReason: acceptedByStripe ? undefined : color.reviewReason,
+        designNeedsReview: color.manualReviewConfirmed || safePartialReference
           ? false
           : Boolean(
               color.needsReview ||
@@ -455,7 +564,8 @@ export default function RecolorPanel({
         cropImage: color.cropImage,
         cropRegion: color.cropRegion,
         status: color.cropImage ? ("ready" as const) : ("draft" as const),
-      }));
+        });
+      });
       if (!next.length)
         throw new Error("没有从参考图中识别到有效颜色，请更换清晰的产品平铺图");
       const nextActive = next[0].id;
@@ -463,19 +573,8 @@ export default function RecolorPanel({
       setBatchColorIds(next.map((color) => color.id));
       setActiveId(nextActive);
       await persistColors(next, nextActive, false);
-      const durationText =
-        data.analysisDurationMs !== undefined
-          ? `，用时 ${(data.analysisDurationMs / 1000).toFixed(1)} 秒`
-          : "";
-      if (data.needsReview)
-        setAnalysisNotice(
-          `颜色识别置信度 ${data.confidence ?? "?"}%${durationText}：${data.reviewReason || "部分颜色需要人工确认"}，请检查并修改后再锁定。`,
-        );
-      else if (data.confidence !== undefined)
-        setAnalysisNotice(
-          `颜色识别完成（置信度 ${data.confidence}%${durationText}），请检查后锁定。`,
-        );
-      else setAnalysisNotice("");
+      // 说明由服务端按真实情况生成：来源（视觉模型/仅本地像素/沿用缓存）、色款数、已定位数、待确认数。
+      setAnalysisNotice(data.summary || "");
     } finally {
       setAnalyzing(false);
     }
@@ -501,7 +600,7 @@ export default function RecolorPanel({
       )
     )
       throw new Error("这个色块与已有色卡非常接近，请点击另一件衣服的主体区域");
-    const color: TargetColor = {
+    const colorBase: TargetColor = {
         id: crypto.randomUUID(),
         name: sample.name,
         baseHex: sample.hex,
@@ -510,24 +609,48 @@ export default function RecolorPanel({
         styleRelation: "same",
         status: "ready",
       },
+      color: TargetColor = {
+        ...colorBase,
+        ...userSelectedMainColorPatch(colorBase, {
+          name: sample.name,
+          baseHex: sample.hex,
+          hex: sample.hex,
+          colorAdjustment: DEFAULT_COLOR_ADJUSTMENT,
+        }),
+      },
       next = [...colors, color];
     setActiveId(color.id);
     setBatchColorIds((ids) => [...ids, color.id]);
     await persistColors(next, color.id);
   }
-  async function applyColorAdjustment(
-    patch: Pick<TargetColor, "baseHex" | "hex" | "colorAdjustment">,
+  async function saveSelectedMainColor(
+    colorId: string,
+    selection: Pick<
+      TargetColor,
+      "name" | "baseHex" | "hex" | "colorAdjustment"
+    >,
   ) {
-    if (!active || colorsLocked) return;
-    const changed = active.hex !== patch.hex,
-      hasOldResults = Boolean(active.poseResults?.length),
-      stale = changed && hasOldResults;
-    const next = colors.map((color) =>
-      color.id === active.id
+    if (colorsLocked)
+      throw new Error("请先解除颜色锁定，再修改当前色款的主体颜色");
+    const target = colors.find((color) => color.id === colorId);
+    if (!target) throw new Error("没有找到当前色款，请重新选择后再试");
+    const sharedUpdate=updateSharedStripeBase(colors,colorId,selection);
+    if(sharedUpdate&&!sharedUpdate.changed)return;
+    const selectedPatch = userSelectedMainColorPatch(target, selection);
+    const changed = sharedUpdate ? sharedUpdate.changed :
+        target.hex !== selectedPatch.hex ||
+        normalizedColorName(target) !== selectedPatch.userConfirmedName ||
+        target.colorSelectionMode !== "uniform_override" ||
+        isComplexColorway(target),
+      hasOldResults = Boolean(
+        target.poseResults?.length || target.confirmedPoseResults?.some(Boolean),
+      ),
+      stale = sharedUpdate ? sharedUpdate.stale : changed && hasOldResults;
+    const next = sharedUpdate?.colors || colors.map((color) =>
+      color.id === colorId
         ? {
             ...color,
-            ...patch,
-            userConfirmedHex: patch.hex,
+            ...selectedPatch,
             status: stale
               ? ("stale" as const)
               : hasOldResults
@@ -537,6 +660,8 @@ export default function RecolorPanel({
         : color,
     );
     setColors(next);
+    // 页面顶部那条识别说明是针对旧识别结果写的，颜色一改就不再成立。
+    if (changed) setAnalysisNotice("");
     await saveProject({
       targetColors: next,
       settings: {
@@ -546,11 +671,12 @@ export default function RecolorPanel({
           garmentArea: area,
           protectedAreas,
           extraRequirements: extra,
-          activeColorId: active.id,
+          activeColorId: colorId,
           sourceMode,
           face,
           colorsLocked,
           withModelImage,
+          excludedPoseImages,
           recolorMode,
         },
       },
@@ -562,6 +688,143 @@ export default function RecolorPanel({
           }
         : {}),
     });
+  }
+  async function applySampledColorToCurrent(sample: {
+    name: string;
+    hex: string;
+  }) {
+    if (!active) throw new Error("请先选择要修改的颜色款");
+    if(activeStripe)return saveStripeColor(active,{name:sample.name,hex:sample.hex,baseHex:sample.hex,colorAdjustment:DEFAULT_COLOR_ADJUSTMENT});
+    await saveSelectedMainColor(active.id, {
+      name: sample.name,
+      baseHex: sample.hex,
+      hex: sample.hex,
+      colorAdjustment: DEFAULT_COLOR_ADJUSTMENT,
+    });
+  }
+  /** 框选吸到的条纹色：同底色条纹款只改条纹，其余款写局部条纹色，衣身主色都不动。 */
+  async function applyPickedStripe(
+    color: TargetColor,
+    sample: { name: string; hex: string },
+  ) {
+    if (colorsLocked) throw new Error("请先解除颜色锁定，再修改条纹颜色");
+    if (color.sharedBase && stripeVariantName(color))
+      return saveStripeColor(color, {
+        name: sample.name,
+        hex: sample.hex,
+        baseHex: sample.hex,
+        colorAdjustment: DEFAULT_COLOR_ADJUSTMENT,
+      });
+    await bulkApplyStripe(color, sample);
+  }
+  /** 普通复杂款（非“共同底色+条纹款”）：只写局部条纹色，衣身主色保持不变。 */
+  async function bulkApplyStripe(
+    color: TargetColor,
+    sample: { name: string; hex: string },
+  ) {
+    if (colorsLocked) throw new Error("请先解除颜色锁定，再修改条纹颜色");
+    const hex = sample.hex.trim().toUpperCase(),
+      name = sample.name.trim();
+    if (!/^#[0-9A-F]{6}$/.test(hex)) throw new Error("读取到的条纹颜色无效，请重新框选");
+    if (!name) throw new Error("请填写条纹颜色名称");
+    const isStripePart = (part: string) => /条纹|stripe/i.test(part || "");
+    const colorRegions = (color.colorRegions || []).map((region) =>
+      isStripePart(region.part)
+        ? { ...region, colorName: name, hex, confidence: 1 }
+        : region,
+    );
+    const colorMap = Object.fromEntries(
+      Object.entries(color.colorMap || {}).map(([part, value]) => [
+        part,
+        isStripePart(part) ? hex : value,
+      ]),
+    );
+    for (const region of colorRegions)
+      if (isStripePart(region.part)) colorMap[region.part] = region.hex || region.colorName;
+    await updateColorById(color.id, {
+      trimColorName: name,
+      trimHex: hex,
+      trimPart: color.trimPart || "条纹",
+      colorRegions,
+      colorMap,
+      colorSelectionMode: "reference_regions",
+      isUniformColor: false,
+      status:
+        color.poseResults?.some(Boolean) ||
+        color.confirmedPoseResults?.some(Boolean)
+          ? "stale"
+          : color.status,
+    });
+  }
+  async function renameCurrentMainColor(color: TargetColor, name: string) {
+    const hex = color.userConfirmedHex || color.hex || color.baseHex;
+    if (!hex || !VALID_HEX.test(hex)) {
+      await updateColorById(color.id, {
+        name,
+        userConfirmedName: name || undefined,
+        outputName: name || undefined,
+      });
+      return;
+    }
+    await saveSelectedMainColor(color.id, {
+      name,
+      baseHex: color.baseHex || hex,
+      hex,
+      colorAdjustment: color.colorAdjustment,
+    });
+  }
+  async function applyHexToCurrentColor(color: TargetColor, value: string) {
+    const hex = value.trim().toUpperCase();
+    if (!VALID_HEX.test(hex))
+      throw new Error("请输入 # 开头的 6 位 HEX 颜色，例如 #234B36");
+    await saveSelectedMainColor(color.id, {
+      name: readableColorName(
+        hex,
+        (color.sharedBase&&stripeVariantName(color)?[]:colors)
+          .filter((candidate) => candidate.id !== color.id)
+          .map(normalizedColorName),
+      ),
+      baseHex: hex,
+      hex,
+      colorAdjustment: DEFAULT_COLOR_ADJUSTMENT,
+    });
+  }
+  async function applyColorAdjustment(
+    patch: Pick<TargetColor, "baseHex" | "hex" | "colorAdjustment">,
+  ) {
+    if (!active) throw new Error("请先选择要修改的颜色款");
+    if(activeStripe)return saveStripeColor(active,{
+      name:patch.hex?.toUpperCase()===colorwaySwatchHex(active)
+        ?active.trimColorName||stripeVariantName(active)!.replace(/条纹$/u,"")
+        :readableColorName(patch.hex||"#000000",[]),
+      ...patch,
+    });
+    // 色值没变就沿用当前名字：吸色时已经命名，应用微调板不能再按色值重新起名（还会加“（2）”）。
+    const currentName = normalizedColorName(active);
+    const sameColor =
+      Boolean(currentName) &&
+      (patch.hex || "").toUpperCase() === (active.hex || "").toUpperCase();
+    await saveSelectedMainColor(active.id, {
+      name: sameColor
+        ? currentName
+        : readableColorName(
+            patch.hex || "#000000",
+            (active.sharedBase&&stripeVariantName(active)?[]:colors)
+              .filter((color) => color.id !== active.id)
+              .map(normalizedColorName),
+          ),
+      ...patch,
+    });
+  }
+  async function saveStripeColor(color:TargetColor,selection:Pick<TargetColor,"name"|"hex"|"baseHex"|"colorAdjustment">){
+    if(colorsLocked)throw new Error("请先解除颜色锁定，再修改条纹颜色");
+    const patch=stripeColorPatch(color,selection);
+    const next=colors.map(item=>item.id===color.id?{...item,...patch}:item);
+    setColors(next);
+    await saveProject({targetColors:next,...(patch.status==="stale"?{
+      status:"需要重新审核" as const,dependencyStatus:"needs_review" as const,
+      stepStatuses:{...p.stepStatuses,"4":"stale" as const,"5":"stale" as const},
+    }:{})});
   }
   async function crop(region: CropRegion) {
     if (!active) return;
@@ -599,7 +862,9 @@ export default function RecolorPanel({
     target: TargetColor,
     slot?: number,
     modelPreference: "primary" | "fallback" = "primary",
+    approvedResultImage?: string,
   ) {
+    assertRecolorModelReady(modelPreference);
     const colorName = recolorColorName(target);
     const trim = recolorGenerationTrim(target);
     if (!colorName)
@@ -612,7 +877,7 @@ export default function RecolorPanel({
       throw new Error(
         `“${colorName}”缺少该颜色款的整件服装设计参考，请先完整框选该色款`,
       );
-    await post("/api/recolor", {
+    await enqueue("/api/recolor", {
       projectId: p.id,
       ...(reference.url ? { colorReferenceImage: reference.url } : {}),
       ...(target.cropImage ? { colorReferenceCrop: target.cropImage } : {}),
@@ -628,12 +893,15 @@ export default function RecolorPanel({
       sourceMode,
       poseImages: sources,
       withModelImage: withModelImage && sourceMode === "confirmed",
+      excludedPoseImages: sourceMode === "confirmed" ? excludedPoseImages : undefined,
       recolorMode,
       modelPreference,
+      ...(approvedResultImage ? { approvedResultImage } : {}),
       ...(slot ? { slot } : {}),
     });
   }
   async function enqueueColor(target: TargetColor) {
+    assertRecolorModelReady("primary");
     const colorName = recolorColorName(target);
     const trim = recolorGenerationTrim(target);
     if (!colorName)
@@ -665,6 +933,7 @@ export default function RecolorPanel({
         sourceMode,
         poseImages: sources,
         withModelImage: withModelImage && sourceMode === "confirmed",
+      excludedPoseImages: sourceMode === "confirmed" ? excludedPoseImages : undefined,
         recolorMode,
         modelPreference: "primary",
       }),
@@ -679,7 +948,25 @@ export default function RecolorPanel({
     slot?: number,
     modelPreference: "primary" | "fallback" = "primary",
   ) {
+    // 必须先校验模型，再把项目写成“生成中”；已知欠费或权限错误不能制造
+    // 一个看似正在生成、实际没有任何服务商请求的空任务。
+    assertRecolorModelReady(modelPreference);
+    const generationStartedAt = new Date().toISOString();
+    const nextColors = colors.map((color) =>
+      color.id === target.id
+        ? {
+            ...color,
+            status: "generating" as const,
+            generationStartedAt,
+            sourceCount: sources.length,
+          }
+        : color,
+    );
+    setColors(nextColors);
     await saveProject({
+      status: "生成中",
+      stepStatuses: { ...p.stepStatuses, "4": "generating" },
+      targetColors: nextColors,
       settings: {
         ...p.settings,
         recolor: {
@@ -692,10 +979,10 @@ export default function RecolorPanel({
           face,
           colorsLocked,
           withModelImage,
+          excludedPoseImages,
           recolorMode,
         },
       },
-      targetColors: colors,
     });
     await submitColor(target, slot, modelPreference);
   }
@@ -707,10 +994,74 @@ export default function RecolorPanel({
     await startColor(active, slot, modelPreference);
   }
   async function retrySelected() {
+    assertRecolorModelReady("primary");
     if (!active || !retrySlots.length)
       throw new Error("请先勾选需要重新生成的图片");
-    const slots = [...retrySlots].sort((a, b) => a - b),
-      results = await Promise.allSettled(slots.map((slot) => start(slot)));
+    const slots = [...retrySlots].sort((a, b) => a - b);
+    const generationStartedAt = new Date().toISOString();
+    // 重试只替换其中几张，网格张数必须沿用这套颜色原本的张数；
+    // 若改写为当前勾选的输入图数量，页面格子会跟着变少，已生成的那张就“消失”了。
+    const expectedCount = expectedColorResultCount(active);
+    const nextColors = colors.map((color) =>
+      color.id === active.id
+        ? {
+            ...color,
+            status: "generating" as const,
+            generationStartedAt,
+            sourceCount: expectedCount,
+          }
+        : color,
+    );
+    setColors(nextColors);
+    await saveProject({
+      status: "生成中",
+      stepStatuses: { ...p.stepStatuses, "4": "generating" },
+      targetColors: nextColors,
+    });
+    // 只负责把选中姿势快速送入后台队列；不在按钮事件里等待生图和质检结束。
+    const results = await Promise.allSettled(
+      slots.map((slot) => submitColor(active, slot)),
+    );
+    const failed = results.flatMap((result, index) =>
+      result.status === "rejected"
+        ? [
+            `姿势${slots[index]}：${result.reason instanceof Error ? result.reason.message : "提交失败"}`,
+          ]
+        : [],
+    );
+    setRetrySlots([]);
+    if (failed.length)
+      throw new Error(`部分图片重新生成提交失败：${failed.join("；")}`);
+  }
+  // 某一张复色已经准确时，以它为服装依据重做同色款的其余姿势。
+  async function regenerateOthersFrom(approvedSlot: number, approvedUrl: string) {
+    assertRecolorModelReady("primary");
+    if (!active) throw new Error("请先添加一个目标颜色");
+    const slots = Array.from({ length: sources.length }, (_, index) => index + 1)
+      .filter((slot) => slot !== approvedSlot);
+    if (!slots.length) throw new Error("没有其他姿势需要重做");
+    const generationStartedAt = new Date().toISOString();
+    // 同上：重做其余姿势时也不能改动这套颜色原本的张数。
+    const expectedCount = expectedColorResultCount(active);
+    const nextColors = colors.map((color) =>
+      color.id === active.id
+        ? {
+            ...color,
+            status: "generating" as const,
+            generationStartedAt,
+            sourceCount: expectedCount,
+          }
+        : color,
+    );
+    setColors(nextColors);
+    await saveProject({
+      status: "生成中",
+      stepStatuses: { ...p.stepStatuses, "4": "generating" },
+      targetColors: nextColors,
+    });
+    const results = await Promise.allSettled(
+      slots.map((slot) => submitColor(active, slot, "primary", approvedUrl)),
+    );
     const failed = results.flatMap((result, index) =>
       result.status === "rejected"
         ? [
@@ -723,13 +1074,54 @@ export default function RecolorPanel({
       throw new Error(`部分图片重新生成提交失败：${failed.join("；")}`);
   }
   async function confirmOne(job: Job, url: string) {
+    if (confirmingJobIds.includes(job.id)) return;
+    setConfirmingJobIds((ids) => [...ids, job.id]);
+    try {
+      await post(`/api/projects/${p.id}/confirm`, {
+        workflow: "recolor",
+        images: [url],
+      });
+      setHistoryJobId("");
+      // 单张确认不应等待整套质检或页面上的其他长任务结束；提交成功后
+      // 立即读取服务端真值，让按钮及时切换为“已确认”。
+      await refreshProject();
+    } finally {
+      setConfirmingJobIds((ids) => ids.filter((id) => id !== job.id));
+    }
+  }
+  async function confirmCurrentColor(color: TargetColor) {
+    const images = confirmableRecolorImagesForColor(color, historyJobs);
+    if (!images.length) throw new Error("当前颜色没有新的可确认图片");
     await post(`/api/projects/${p.id}/confirm`, {
       workflow: "recolor",
-      images: [url],
+      images,
     });
     setHistoryJobId("");
   }
+  async function confirmAllColors() {
+    const plans = colors
+      .map((color) => ({
+        color,
+        images: confirmableRecolorImagesForColor(color, historyJobs),
+      }))
+      .filter((plan) => plan.images.length);
+    if (!plans.length) throw new Error("所有已生成图片均已确认，或暂时没有可确认图片");
+    for (const plan of plans) {
+      try {
+        await post(`/api/projects/${p.id}/confirm`, {
+          workflow: "recolor",
+          images: plan.images,
+        });
+      } catch (error) {
+        throw new Error(
+          `${normalizedColorName(plan.color) || "未命名颜色"}确认失败：${error instanceof Error ? error.message : "未知错误"}`,
+        );
+      }
+    }
+    setHistoryJobId("");
+  }
   async function startBatch() {
+    assertRecolorModelReady("primary");
     const targets = colors.filter((color) => batchColorIds.includes(color.id));
     if (!targets.length) throw new Error("请至少勾选一款需要复色的颜色");
     if (!colorsLocked)
@@ -769,6 +1161,7 @@ export default function RecolorPanel({
           face,
           colorsLocked,
           withModelImage,
+          excludedPoseImages,
           recolorMode,
         },
       },
@@ -811,15 +1204,28 @@ export default function RecolorPanel({
         throw new Error(
           "存在未填写明确设计差异的颜色款；没有差异时请改回“同款结构锁定”",
         );
-      const pendingReview = colors.filter(
+      const reviewedColors=colors.map(color=>
+        canAutoAcceptPartialColorReference(color)
+          ? {...color,designNeedsReview:false,occlusionPolicy:"extend_uniform" as const}
+          : color,
+      );
+      const pendingReview = reviewedColors.filter(
         (color) => color.designNeedsReview && !color.manualReviewConfirmed,
       );
       if (pendingReview.length)
         throw new Error(
-          `还有 ${pendingReview.length} 个颜色款存在遮挡或低置信度信息，请逐款点击“人工确认参考规则”`,
+          `以下 ${pendingReview.length} 个颜色款需要确认：${pendingReview
+            .map(colorReferenceReviewMessage)
+            .join("；")}。请在对应色卡点击“人工确认参考规则”`,
         );
     }
     const next = !colorsLocked;
+    const savedColors=next
+      ? colors.map(color=>canAutoAcceptPartialColorReference(color)
+          ? {...color,designNeedsReview:false,occlusionPolicy:"extend_uniform" as const}
+          : color)
+      : colors;
+    setColors(savedColors);
     setColorsLocked(next);
     await saveProject({
       settings: {
@@ -834,10 +1240,11 @@ export default function RecolorPanel({
           face,
           colorsLocked: next,
           withModelImage,
+          excludedPoseImages,
           recolorMode,
         },
       },
-      targetColors: colors,
+      targetColors: savedColors,
     });
   }
   async function removeManual(index: number) {
@@ -1004,9 +1411,10 @@ export default function RecolorPanel({
       {active && paletteVisible ? (
         <>
           <ColorAdjustmentPanel
-            key={active.id}
-            baseHex={active.baseHex || active.hex}
-            adjustment={active.colorAdjustment}
+            key={`${active.id}:${activeStripe?"stripe":"body"}`}
+            baseHex={activeStripe ? active.stripeBaseHex || colorwaySwatchHex(active) : active.baseHex || active.hex}
+            adjustment={activeStripe ? active.stripeColorAdjustment : active.colorAdjustment}
+            stripeColor={activeStripe}
             disabled={busy}
             onApply={applyColorAdjustment}
           />
@@ -1093,18 +1501,6 @@ export default function RecolorPanel({
       )}
       <details className="recolor-advanced-details">
         <summary>高级生成设置</summary>
-        <label className="field">
-          复色区域
-          <select
-            value={area}
-            onChange={(event) => setArea(event.target.value)}
-          >
-            <option>上衣</option>
-            <option>裤子</option>
-            <option>裙子</option>
-            <option>整套服装</option>
-          </select>
-        </label>
         <div className="notice recolor-face-lock-notice">
           人物露脸状态跟随上一流程已确认图片（有脸保留脸部，无脸不补脸），此设置不可覆盖输入图。
         </div>
@@ -1147,10 +1543,17 @@ export default function RecolorPanel({
                   : "Seedream 5.0"}
           </span>
           <span className={`badge ${configured ? "success" : "failed"}`}>
-            {configured ? "可用" : "未配置"}
+            {routed
+              ? modelAccessLabel(route.primary)
+              : configured
+                ? "可用"
+                : "未配置"}
           </span>
         </div>
         <small>提供商：{route.primary.providerName}</small>
+        {routed && !route.primary.usable && route.primary.accessError && (
+          <small>{route.primary.accessError}</small>
+        )}
         <small>
           备用模型：
           {route.fallback.configured
@@ -1170,7 +1573,7 @@ export default function RecolorPanel({
             sources.length > 4 ||
             !hasTargetColor(active) ||
             !configured ||
-            Boolean(active?.designNeedsReview && !active.manualReviewConfirmed)
+            Boolean(active?.designNeedsReview && !active.manualReviewConfirmed && !canAutoAcceptPartialColorReference(active))
           }
           onClick={() => run(() => start())}
         >
@@ -1302,6 +1705,7 @@ export default function RecolorPanel({
               busy={busy}
               run={run}
               refreshProject={refreshProject}
+              hasBasePose={Boolean(p.confirmedPoseImages?.some(Boolean) || p.assets.standaloneRecolorPoseImages?.some(Boolean))}
               onSelectColor={(id) => {
                 setHistoryJobId("");
                 setActiveId(id);
@@ -1350,28 +1754,52 @@ export default function RecolorPanel({
             )}
             {sourceMode === "confirmed" ? (
               <div className="recolor-source-gallery">
-                {sources.map((url, index) => {
+                {confirmedCandidates.map((url, index) => {
                   const isModel =
-                    sourceMode === "confirmed" &&
                     withModelImage &&
-                    index === sources.length - 1;
+                    Boolean(p.confirmedTryonImage) &&
+                    index === confirmedCandidates.length - 1;
+                  const excluded = excludedPoseImages.includes(url);
+                  const previewIndex = sources.indexOf(url);
                   return (
-                    <button
-                      className="recolor-source-tile"
-                      type="button"
+                    <div
+                      className={`recolor-source-item${excluded ? " excluded" : ""}`}
                       key={url}
-                      onClick={() => setPreview({ images: sources, index })}
                     >
-                      <span>复色专用</span>
-                      <LazyThumbnail
-                        src={thumbnailUrl(url, 480)}
-                        alt={`模特原图${index + 1}`}
-                      />
-                      <small>
-                        {isModel ? "商品模特图" : `姿势 ${index + 1}`} ·
-                        查看大图
-                      </small>
-                    </button>
+                      <button
+                        className="recolor-source-tile"
+                        type="button"
+                        disabled={excluded}
+                        onClick={() =>
+                          setPreview({ images: sources, index: previewIndex })
+                        }
+                      >
+                        <span>{excluded ? "已取消" : "复色专用"}</span>
+                        <LazyThumbnail
+                          src={thumbnailUrl(url, 480)}
+                          alt={`模特原图${index + 1}`}
+                        />
+                        <small>
+                          {isModel ? "商品模特图" : `姿势 ${index + 1}`} ·
+                          {excluded ? " 不参与复色" : " 查看大图"}
+                        </small>
+                      </button>
+                      <button
+                        type="button"
+                        className="secondary recolor-source-toggle"
+                        disabled={
+                          busy || (!excluded && sources.length <= 2)
+                        }
+                        title={
+                          !excluded && sources.length <= 2
+                            ? "复色至少需要保留两张图"
+                            : undefined
+                        }
+                        onClick={() => toggleSourceImage(url)}
+                      >
+                        {excluded ? "恢复选择" : "取消选择"}
+                      </button>
+                    </div>
                   );
                 })}
               </div>
@@ -1451,15 +1879,51 @@ export default function RecolorPanel({
             </section>
           </div>
         )}
+        {stripePickerFor && reference.url && (() => {
+          const picking = colors.find((color) => color.id === stripePickerFor);
+          if (!picking) return null;
+          return (
+            <StripeColorPicker
+              src={previewUrl(reference.url, 1280)}
+              colorName={recolorColorName(picking)}
+              existingNames={colors
+                .filter((color) => color.id !== picking.id)
+                .map((color) => color.name)}
+              hasStripe={
+                Boolean(picking.sharedBase && stripeVariantName(picking)) ||
+                Boolean(
+                  (picking.colorRegions || []).some((region) =>
+                    /条纹|stripe/i.test(region.part || ""),
+                  ),
+                )
+              }
+              onApplyStripe={(sample) => applyPickedStripe(picking, sample)}
+              onApplyBody={(sample) =>
+                saveSelectedMainColor(picking.id, {
+                  name: sample.name,
+                  baseHex: sample.hex,
+                  hex: sample.hex,
+                  colorAdjustment: DEFAULT_COLOR_ADJUSTMENT,
+                })
+              }
+              onClose={() => setStripePickerFor(null)}
+            />
+          );
+        })()}
         {reference.url && (
           <div className="recolor-sampler-settings-grid">
             <div className="recolor-sampler-left">
               <ReferenceColorSampler
                 src={previewUrl(reference.url, 960)}
-                existingNames={colors.map((color) => color.name)}
-                disabled={busy}
+                existingNames={colors
+                  .filter((color) => color.id !== active?.id)
+                  .map((color) => color.name)}
+                activeColorName={active ? normalizedColorName(active) : ""}
+                disabled={busy || colorsLocked}
                 extracting={analyzing}
+                autoApplyCurrent
                 onExtractAll={() => run(() => analyzeReference())}
+                onApplyCurrent={applySampledColorToCurrent}
                 onAdd={addSampledColor}
               />
               <section className="card recolor-analysis-card">
@@ -1512,7 +1976,19 @@ export default function RecolorPanel({
                           : colorSetIssue(color, duplicateNames),
                         required = expectedColorResultCount(color),
                         checked = batchColorIds.includes(color.id),
-                        complexColorway = isComplexColorway(color);
+                        complexColorway = isComplexColorway(color),
+                        sharedStripe = Boolean(color.sharedBase && stripeVariantName(color)),
+                        profileRegions = Object.entries(color.colorMap || {})
+                          .filter(([part]) => part !== "mainBody")
+                          .map(([part, value]) => `${part}=${value}`),
+                        variantDesignDetails =
+                          color.colorProfile?.designDifferences ||
+                          color.designDetails ||
+                          [],
+                        variantMaterial =
+                          color.colorProfile?.fabricAppearance ||
+                          color.materialFeatures ||
+                          "";
                       return (
                         <div
                           className={`recolor-color-editor ${color.id === activeId ? "active" : ""}`}
@@ -1534,67 +2010,70 @@ export default function RecolorPanel({
                           <button
                             className="recolor-swatch-input"
                             type="button"
+                            disabled={colorsLocked}
+                            title={sharedStripe ? "只调整当前款条纹颜色，底色保持不变" : undefined}
                             style={{
-                              background: VALID_HEX.test(color.hex || "")
-                                ? color.hex
+                              background: VALID_HEX.test(colorwaySwatchHex(color) || "")
+                                ? colorwaySwatchHex(color)
                                 : "#C8A06A",
                             }}
-                            aria-label={`调整${color.name || `颜色${index + 1}`}`}
+                            aria-label={`调整${recolorColorName(color) || `颜色${index + 1}`}`}
                             onClick={() => {
                               setActiveId(color.id);
                               setPaletteVisible(true);
                             }}
                           />
                           <div className="recolor-color-fields">
+                            {sharedStripe && <b className="recolor-colorway-name">{recolorColorName(color)}</b>}
                             <label>
-                              基本色（主体强制）
+                              {sharedStripe ? "共同底色" : "基本色（主体强制）"}
                               <input
+                                key={`${color.id}-name-${color.name}-${color.userConfirmedName || ""}`}
                                 disabled={colorsLocked}
                                 defaultValue={color.name}
                                 placeholder={`颜色 ${index + 1}`}
                                 onBlur={(event) =>
                                   run(() =>
-                                    updateColorById(color.id, {
-                                      name: event.target.value,
-                                      userConfirmedName:
-                                        event.target.value.trim() || undefined,
-                                    }),
+                                    renameCurrentMainColor(
+                                      color,
+                                      event.target.value.trim(),
+                                    ),
                                   )
                                 }
                               />
                             </label>
                             <label>
-                              基本色 HEX（主体强制）
+                              {sharedStripe ? "共同底色 HEX" : "基本色 HEX（主体强制）"}
                               <input
+                                key={`${color.id}-hex-${color.hex || ""}-${color.userConfirmedHex || ""}`}
                                 disabled={colorsLocked}
                                 defaultValue={color.hex || ""}
                                 placeholder="#C8A06A"
                                 onBlur={(event) =>
                                   run(() =>
-                                    updateColorById(color.id, {
-                                      baseHex: event.target.value.toUpperCase(),
-                                      hex: event.target.value.toUpperCase(),
-                                      userConfirmedHex:
-                                        event.target.value.toUpperCase(),
-                                    }),
+                                    applyHexToCurrentColor(
+                                      color,
+                                      event.target.value,
+                                    ),
                                   )
                                 }
                               />
                             </label>
                             <small className="recolor-main-color-lock">
-                              你选择的基本色优先于照片色差；参考图只补充局部配色与位置。
+                              {sharedStripe ? "色块代表本款条纹色；点击仅调整条纹，底色保持一致。" : "你选择的基本色优先于照片色差；参考图只补充局部配色与位置。"}
                             </small>
                             {complexColorway && (
                               <>
                                 <label>
-                                  复杂款局部颜色
+                                  {sharedStripe ? "条纹颜色" : "复杂款局部颜色"}
                                   <input
+                                    key={`${color.id}-stripe-name-${color.trimColorName||""}`}
                                     disabled={colorsLocked}
                                     defaultValue={color.trimColorName || ""}
                                     placeholder="例如：白色条纹 / 黑色包边"
                                     onBlur={(event) =>
                                       run(() =>
-                                        updateColorById(color.id, {
+                                        sharedStripe ? saveStripeColor(color,{name:event.target.value,hex:colorwaySwatchHex(color),baseHex:colorwaySwatchHex(color),colorAdjustment:DEFAULT_COLOR_ADJUSTMENT}) : updateColorById(color.id, {
                                           trimColorName: event.target.value,
                                           outputName: undefined,
                                         }),
@@ -1603,20 +2082,37 @@ export default function RecolorPanel({
                                   />
                                 </label>
                                 <label>
-                                  局部颜色 HEX
+                                  {sharedStripe ? "条纹颜色 HEX" : "局部颜色 HEX"}
                                   <input
+                                    key={`${color.id}-stripe-hex-${color.trimHex||""}`}
                                     disabled={colorsLocked}
                                     defaultValue={color.trimHex || ""}
                                     placeholder="可选"
                                     onBlur={(event) =>
                                       run(() =>
-                                        updateColorById(color.id, {
+                                        sharedStripe ? saveStripeColor(color,{name:event.target.value.trim().toUpperCase()===colorwaySwatchHex(color)?color.trimColorName||"条纹色":readableColorName(event.target.value,[]),hex:event.target.value,baseHex:event.target.value,colorAdjustment:DEFAULT_COLOR_ADJUSTMENT}) : updateColorById(color.id, {
                                           trimHex:
                                             event.target.value.toUpperCase(),
                                         }),
                                       )
                                     }
                                   />
+                                  <button
+                                    type="button"
+                                    className="stripe-pick-trigger"
+                                    disabled={colorsLocked || !reference.url}
+                                    title={
+                                      reference.url
+                                        ? "在颜色参考图上框选条纹，单独读出条纹颜色"
+                                        : "请先上传颜色参考图"
+                                    }
+                                    onClick={() => {
+                                      setActiveId(color.id);
+                                      setStripePickerFor(color.id);
+                                    }}
+                                  >
+                                    🎯 框选条纹吸色
+                                  </button>
                                 </label>
                               </>
                             )}
@@ -1628,7 +2124,7 @@ export default function RecolorPanel({
                                 defaultValue={recolorColorName(color)}
                                 placeholder={
                                   complexColorway
-                                    ? "例如：黑色白条纹"
+                                    ? sharedStripe ? "例如：深蓝色条纹" : "例如：黑色白条纹"
                                     : "例如：米白色"
                                 }
                                 onBlur={(event) =>
@@ -1653,6 +2149,12 @@ export default function RecolorPanel({
                               {colorResultCount(color)}/{required} 张
                             </b>
                             <small>{issue}</small>
+                            {color.sharedBase && (
+                              <small className="recolor-semantics recolor-shared-base" title={color.sharedBase.merged ? `这款单独取到的底色是 ${color.sharedBase.originalHex}，已和其他款统一为 ${color.sharedBase.hex}` : undefined}>
+                                底色：{color.name}（与其他款一致）
+                                {color.sharedBase.acceptedByStripe ? " · 只需确认条纹色" : ""}
+                              </small>
+                            )}
                             <small
                               className={
                                 color.structureMode === "explicit_variant"
@@ -1686,35 +2188,40 @@ export default function RecolorPanel({
                                 </>
                               );
                             })()}
-                            {complexColorway ? (
+                            {color.colorRegions?.length ||
+                            profileRegions.length ? (
                               <>
                                 <small
-                                  title={color.colorRegions
-                                    ?.map(
-                                      (region) =>
-                                        `${region.part}：${region.colorName}`,
-                                    )
-                                    .join("、")}
+                                  title={
+                                    color.colorRegions?.length
+                                      ? color.colorRegions
+                                          .map(
+                                            (region) =>
+                                              `${region.part}：${region.colorName}${region.hex ? `(${region.hex})` : ""}`,
+                                          )
+                                          .join("、")
+                                      : profileRegions.join("、")
+                                  }
                                 >
                                   {color.colorRegions?.length
-                                    ? `复杂款配色：${color.colorRegions
-                                        .slice(0, 4)
+                                    ? `部位配色：主体=${color.name}${color.hex ? `(${color.hex})` : ""}；${color.colorRegions
+                                        .slice(0, 8)
                                         .map(
                                           (region) =>
                                             `${region.part}${region.colorName}`,
                                         )
                                         .join("、")}`
-                                    : "复杂款配色：请人工确认可见分区"}
+                                    : `当前款独立配色：主体=${color.name}${color.hex ? `(${color.hex})` : ""}；${profileRegions.slice(0, 8).join("、")}`}
                                 </small>
-                                <small title={color.designDetails?.join("、")}>
-                                  {color.designDetails?.length
-                                    ? `复杂款观察：${color.designDetails.slice(0, 3).join("、")}`
-                                    : "复杂款观察：等待识别或人工框选"}
+                                <small title={variantDesignDetails.join("、")}>
+                                  {variantDesignDetails.length
+                                    ? `当前款设计：${variantDesignDetails.slice(0, 4).join("、")}`
+                                    : "设计部位：等待识别或人工框选"}
                                 </small>
                               </>
                             ) : (
                               <small>
-                                普通颜色款：只按主体颜色复色，扣子与细节沿用原款
+                                统一单色款：当前只识别到主体色；未确认的细节颜色沿用原款
                               </small>
                             )}
                             {color.occlusion && color.occlusion !== "none" && (
@@ -1730,25 +2237,30 @@ export default function RecolorPanel({
                                   : "⚠ 遮挡：沿用原款布局，未知颜色需确认"}
                               </small>
                             )}
-                            {complexColorway && color.materialFeatures && (
-                              <small title={color.materialFeatures}>
-                                面料：以原款为准；参考观察{" "}
-                                {color.materialFeatures}
+                            {variantMaterial && (
+                              <small title={variantMaterial}>
+                                当前款材质观察：{variantMaterial}
                               </small>
                             )}
                           </div>
                           {color.designNeedsReview &&
-                            !color.manualReviewConfirmed && (
-                              <button
-                                type="button"
-                                className="secondary"
-                                disabled={colorsLocked}
-                                onClick={() =>
-                                  run(() => confirmReferenceRule(color))
-                                }
-                              >
-                                人工确认映射规则
-                              </button>
+                            !color.manualReviewConfirmed &&
+                            !canAutoAcceptPartialColorReference(color) && (
+                              <>
+                                <small className="recolor-semantics warn">
+                                  待确认：{colorReferenceReviewMessage(color)}
+                                </small>
+                                <button
+                                  type="button"
+                                  className="secondary"
+                                  disabled={colorsLocked}
+                                  onClick={() =>
+                                    run(() => confirmReferenceRule(color))
+                                  }
+                                >
+                                  人工确认参考规则
+                                </button>
+                              </>
                             )}
                           {color.manualReviewConfirmed && (
                             <span className="badge success">已人工确认</span>
@@ -1788,8 +2300,33 @@ export default function RecolorPanel({
                     存在重复颜色名称，请分别命名后再批量复色。
                   </div>
                 )}
-                <div className="notice">
-                  复色规则：普通颜色款只识别并映射主体颜色，扣子、五金、版型、面料和其他细节全部沿用三姿势确认图；只有明确检测到条纹、包边、拼接、撞色或印花等复杂设计时，才启用逐部位颜色映射。无法确认的复杂分区禁止猜测，进入人工审核。
+                <details className="studio-disclosure"><summary><b>复色与细节保护规则</b><span>查看说明</span></summary><p>衣身、领口、袖口、下摆、门襟及布质装饰统一为当前主体色；纽扣、拉链和金属件保留材质色。确认复杂配色设计后才启用局部颜色映射，无法确认时进入人工审核。</p></details>
+                <div className="field recolor-suit-scope">
+                  <b>复色范围</b>
+                  <div className="segment">
+                    {RECOLOR_SCOPES.map((scope) => (
+                      <button
+                        key={scope.area}
+                        type="button"
+                        className={
+                          recolorScopeAreaForDisplay(area) === scope.area
+                            ? "active"
+                            : ""
+                        }
+                        disabled={busy}
+                        onClick={() => setArea(scope.area)}
+                      >
+                        {scope.label}
+                      </button>
+                    ))}
+                  </div>
+                  <small>
+                    {recolorScopeAreaForDisplay(area) === "整套服装"
+                      ? "全身整套：上衣和下装一起复成当前颜色，不会只改一件。"
+                      : recolorScopeAreaForDisplay(area) === "下装"
+                        ? "只复色下半身：上衣保持原色不动。"
+                        : "只复色上半身：下装保持原色不动。"}
+                  </small>
                 </div>
                 <div className="recolor-batch-bar">
                   <div>
@@ -1874,6 +2411,22 @@ export default function RecolorPanel({
               <small>点击颜色，下方只显示该颜色的姿势 01 / 02 / 03</small>
             </div>
             <div className="panel-actions recolor-retry-toolbar">
+              <button
+                type="button"
+                className="secondary recolor-confirm-all-colors"
+                disabled={
+                  busy ||
+                  !colors.some(
+                    (color) =>
+                      confirmableRecolorImagesForColor(color, historyJobs)
+                        .length > 0,
+                  )
+                }
+                title="一次确认所有颜色中已生成、已保存且未过期的图片"
+                onClick={() => run(confirmAllColors)}
+              >
+                统一确认所有颜色
+              </button>
               <button
                 type="button"
                 className="secondary"
@@ -1981,12 +2534,12 @@ export default function RecolorPanel({
                   >
                     <i
                       style={{
-                        background: VALID_HEX.test(color.hex || "")
-                          ? color.hex
+                        background: VALID_HEX.test(colorwaySwatchHex(color) || "")
+                          ? colorwaySwatchHex(color)
                           : "#E8E8EE",
                       }}
                     />
-                    <span>{normalizedColorName(color) || "未命名颜色"}</span>
+                    <span>{recolorColorName(color) || "未命名颜色"}</span>
                     <small>
                       {done}/{required} <b aria-hidden="true">{marker}</b>
                     </small>
@@ -2028,21 +2581,40 @@ export default function RecolorPanel({
                 {confirmedColorResults(active).filter(Boolean).length}/
                 {expectedCount} 已确认
               </strong>
-              <a
-                className={`button primary ${confirmedColorResults(active).some(Boolean) ? "" : "disabled"}`}
-                href={
-                  confirmedColorResults(active).some(Boolean)
-                    ? `/projects/${p.id}/final`
-                    : "#"
-                }
-                aria-disabled={!confirmedColorResults(active).some(Boolean)}
-                onClick={(event) => {
-                  if (!confirmedColorResults(active).some(Boolean))
-                    event.preventDefault();
-                }}
-              >
-                查看最终结果
-              </a>
+              <div className="recolor-review-actions">
+                <button
+                  type="button"
+                  className="secondary recolor-confirm-current-color"
+                  disabled={
+                    busy ||
+                    confirmableRecolorImagesForColor(active, historyJobs)
+                      .length === 0
+                  }
+                  title="确认当前颜色全部已生成、已保存且未过期的图片"
+                  onClick={() => run(() => confirmCurrentColor(active))}
+                >
+                  统一确认当前颜色
+                </button>
+                {confirmedColorResults(active).some(Boolean) ? (
+                  <a
+                    className="button primary"
+                    href={`/projects/${p.id}/final`}
+                  >
+                    查看最终结果
+                  </a>
+                ) : (
+                  <button
+                    type="button"
+                    className="primary"
+                    disabled={!activeGeneratedImages.length}
+                    onClick={() =>
+                      setPreview({ images: activeGeneratedImages, index: 0 })
+                    }
+                  >
+                    查看已生成图片
+                  </button>
+                )}
+              </div>
             </div>
           )}
           {active ? (
@@ -2056,15 +2628,21 @@ export default function RecolorPanel({
                 const showingHistory =
                     historyJob?.targetColorId === activeId &&
                     historyJob.slot === slot,
+                  displayed=displayRecolorResultForSlot(active,jobs,slot),
                   job = showingHistory
                     ? historyJob
-                    : colorJobs.find((item) => item.slot === slot),
-                  url = job?.outputImages[0],
+                    : displayed.job,
+                  url = showingHistory
+                    ? historyJob?.outputImages[0]
+                    : displayed.url,
                   selected = retrySlots.includes(slot),
                   confirmedUrl = confirmedColorResults(active)[slot - 1],
                   currentConfirmed = Boolean(url && confirmedUrl === url),
                   previousConfirmed = Boolean(
                     confirmedUrl && !currentConfirmed,
+                  ),
+                  confirming = Boolean(
+                    job && confirmingJobIds.includes(job.id),
                   );
                 return (
                   <div
@@ -2088,19 +2666,40 @@ export default function RecolorPanel({
                       </label>
                       <button
                         type="button"
-                        className={`recolor-confirm-one ${currentConfirmed ? "confirmed" : ""}`}
+                        className="secondary recolor-regenerate-from"
                         disabled={
                           busy ||
-                          currentConfirmed ||
-                          !canManuallyConfirmJob(job, url)
+                          active.status === "generating" ||
+                          !url ||
+                          !job ||
+                          !canManuallyConfirmRecolorJob(active, job, url) ||
+                          sources.length < 2
                         }
+                        title="这张颜色和设计准确时，用它作为依据重新生成其余姿势"
+                        onClick={() =>
+                          url && run(() => regenerateOthersFrom(slot, url))
+                        }
+                      >
+                        以此张为准重做其余
+                      </button>
+                      <button
+                        type="button"
+                        className={`recolor-confirm-one ${currentConfirmed ? "confirmed" : ""}`}
+                        disabled={
+                          currentConfirmed ||
+                          confirming ||
+                          !canManuallyConfirmRecolorJob(active, job, url)
+                        }
+                        aria-busy={confirming || undefined}
                         title={
-                          currentConfirmed
+                          confirming
+                            ? "正在确认当前单张图片"
+                            : currentConfirmed
                             ? "当前图片已人工确认"
                             : previousConfirmed
                               ? "确认当前图片后，只替换这个姿势的旧确认图"
-                              : !canManuallyConfirmJob(job, url)
-                                ? "图片需已生成并保存后才能确认"
+                              : !canManuallyConfirmRecolorJob(active, job, url)
+                                ? "图片需已生成并保存，或仍明确保留在当前颜色结果中，才能确认"
                                 : "人工确认当前单张图片"
                         }
                         onClick={() =>
@@ -2109,6 +2708,8 @@ export default function RecolorPanel({
                       >
                         {currentConfirmed
                           ? "✓ 已确认"
+                          : confirming
+                            ? "确认中…"
                           : previousConfirmed
                             ? "替换此张"
                             : "确认此张"}
@@ -2116,6 +2717,7 @@ export default function RecolorPanel({
                     </div>
                     <ResultCard
                       job={job}
+                      imageUrl={url}
                       pending={active.status === "generating"}
                       label={`${showingHistory ? "历史 · " : ""}复色后 · ${slot === modelImageSlot ? "商品模特图" : `姿势${slot}`}`}
                       onPreview={
@@ -2208,19 +2810,19 @@ export default function RecolorPanel({
                   >
                     <LazyThumbnail
                       src={thumbnailUrl(url, 480)}
-                      alt={`${normalizedColorName(color) || "未命名颜色"}姿势${index + 1}`}
+                      alt={`${recolorColorName(color) || "未命名颜色"}姿势${index + 1}`}
                     />
                   </button>
                   <div className="recolor-collection-meta">
                     <i
                       style={{
-                        background: VALID_HEX.test(color.hex || "")
-                          ? color.hex
+                        background: VALID_HEX.test(colorwaySwatchHex(color) || "")
+                          ? colorwaySwatchHex(color)
                           : "#E8E8EE",
                       }}
                     />
                     <div>
-                      <b>{normalizedColorName(color) || "未命名颜色"}</b>
+                      <b>{recolorColorName(color) || "未命名颜色"}</b>
                       <small>姿势 {index + 1}</small>
                     </div>
                   </div>

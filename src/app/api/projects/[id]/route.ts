@@ -1,2 +1,19 @@
-import {NextResponse} from "next/server";import {deleteProject,getProject,updateProject} from "@/lib/db";import {moveProjectToTrash} from "@/lib/ai/storage";
-export async function GET(_:Request,{params}:{params:Promise<{id:string}>}){const p=await getProject((await params).id);return p?NextResponse.json(p):NextResponse.json({error:"项目不存在"},{status:404})}export async function PATCH(r:Request,{params}:{params:Promise<{id:string}>}){try{return NextResponse.json(await updateProject((await params).id,await r.json()))}catch(e){return NextResponse.json({error:e instanceof Error?e.message:"保存失败"},{status:400})}}export async function DELETE(r:Request,{params}:{params:Promise<{id:string}>}){const id=(await params).id,p=await getProject(id);if(!p)return NextResponse.json({error:"项目不存在"},{status:404});if(new URL(r.url).searchParams.get("trash")==="1")await moveProjectToTrash(p.sku,p.id);await deleteProject(id);return new NextResponse(null,{status:204})}
+import {NextResponse} from "next/server";
+import {deleteProject,getProject,listJobs,updateProject} from "@/lib/db";
+import {moveProjectToTrash} from "@/lib/ai/storage";
+import {recolorColorsWithSavedJobs} from "@/lib/recolor-collection";
+import {resolveCurrentContentReview} from "@/lib/content-policy";
+
+export async function GET(_:Request,{params}:{params:Promise<{id:string}>}){
+  const id=(await params).id,p=await getProject(id);
+  if(!p)return NextResponse.json({error:"项目不存在"},{status:404});
+  // 旧任务可能已保存真实图片，但因 AI 质检为 needs_redo 而没有写回颜色集合。
+  // 读取项目时从持久化任务恢复这些图片，使其始终可见并可由用户人工验收。
+  const targetColors=recolorColorsWithSavedJobs(p,await listJobs({projectId:id}));
+  const contentReview=resolveCurrentContentReview(p.contentReview,{productName:p.productName,productType:p.productType,garmentType:p.garmentProfile?.garmentType,primaryCategory:p.garmentProfile?.primaryCategory,secondaryCategory:p.garmentProfile?.secondaryCategory});
+  const colorsChanged=JSON.stringify(targetColors)!==JSON.stringify(p.targetColors||[]);
+  const reviewChanged=contentReview!==p.contentReview;
+  return NextResponse.json(colorsChanged||reviewChanged?await updateProject(id,{...(colorsChanged?{targetColors}:{}),...(reviewChanged?{contentReview}:{})}):p);
+}
+export async function PATCH(r:Request,{params}:{params:Promise<{id:string}>}){try{return NextResponse.json(await updateProject((await params).id,await r.json()))}catch(e){return NextResponse.json({error:e instanceof Error?e.message:"保存失败"},{status:400})}}
+export async function DELETE(r:Request,{params}:{params:Promise<{id:string}>}){const id=(await params).id,p=await getProject(id);if(!p)return NextResponse.json({error:"项目不存在"},{status:404});if(new URL(r.url).searchParams.get("trash")==="1")await moveProjectToTrash(p.sku,p.id);await deleteProject(id);return new NextResponse(null,{status:204})}

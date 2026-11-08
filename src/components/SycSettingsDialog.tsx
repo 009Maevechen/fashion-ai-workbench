@@ -53,6 +53,7 @@ export default function SycSettingsDialog({
   onChanged: (next?: SycConfigPublic) => void | Promise<void>;
 }) {
   const [form, setForm] = useState(() => toForm(config)),
+    [dirty, setDirty] = useState(false),
     [models, setModels] = useState<string[]>([]),
     [openModelMenu, setOpenModelMenu] = useState<
       "image" | "vision" | "chat" | null
@@ -62,8 +63,13 @@ export default function SycSettingsDialog({
     [error, setError] = useState(""),
     [testImage, setTestImage] = useState("");
   useEffect(() => {
-    setForm(toForm(config));
-  }, [config]);
+    // 测试接口会刷新服务端状态，但不能覆盖用户尚未保存的新 Key 和模型。
+    if (!dirty) setForm(toForm(config));
+  }, [config, dirty]);
+  function updateForm(patch: Partial<FormState>) {
+    setForm((current) => ({ ...current, ...patch }));
+    setDirty(true);
+  }
   const draft = {
     baseUrl: form.baseUrl,
     apiKey: form.apiKey || undefined,
@@ -75,10 +81,14 @@ export default function SycSettingsDialog({
     visionModel: form.visionModel,
   };
   const canRequest = Boolean(
-    form.baseUrl && form.imageModel && (form.apiKey || config.apiKeyConfigured),
+    form.baseUrl &&
+      form.imageModel &&
+      (form.apiKey || (config.apiKeyConfigured && !config.apiKeyUnreadable)),
   );
   const canRequestVision = Boolean(
-    form.baseUrl && form.visionModel && (form.apiKey || config.apiKeyConfigured),
+    form.baseUrl &&
+      form.visionModel &&
+      (form.apiKey || (config.apiKeyConfigured && !config.apiKeyUnreadable)),
   );
   function feedback() {
     setMessage("");
@@ -102,9 +112,10 @@ export default function SycSettingsDialog({
         { ...form, apiKey: form.apiKey || undefined },
         "PUT",
       )) as SycConfigPublic;
-      setForm(toForm(next));
-      setMessage("SYC 配置已加密保存");
       await onChanged(next);
+      setForm(toForm(next));
+      setDirty(false);
+      setMessage(`SYC 配置已加密保存；当前图片模型：${next.imageModel}`);
     });
   }
   async function fetchModels() {
@@ -144,7 +155,7 @@ export default function SycSettingsDialog({
           <input
             value={value}
             onChange={(event) =>
-              setForm((current) => ({ ...current, [key]: event.target.value }))
+              updateForm({ [key]: event.target.value })
             }
             placeholder={placeholder}
           />
@@ -175,7 +186,7 @@ export default function SycSettingsDialog({
                   className={model === value ? "active" : ""}
                   key={model}
                   onClick={() => {
-                    setForm((current) => ({ ...current, [key]: model }));
+                    updateForm({ [key]: model });
                     setOpenModelMenu(null);
                   }}
                 >
@@ -195,9 +206,14 @@ export default function SycSettingsDialog({
       const result = (await requestJson("/api/settings/syc/test", draft)) as {
         message: string;
         latencyMs: number;
+        draftOnly?: boolean;
       };
-      setMessage(`${result.message} · ${result.latencyMs}ms`);
-      await onChanged();
+      setMessage(
+        result.draftOnly
+          ? `${result.message} · ${result.latencyMs}ms；这是临时密钥测试，请再点击“保存配置”才会修复已保存密钥`
+          : `${result.message} · ${result.latencyMs}ms`,
+      );
+      if (!dirty) await onChanged();
     });
   }
   async function testImageCapability() {
@@ -207,10 +223,14 @@ export default function SycSettingsDialog({
       const result = (await requestJson(
         "/api/settings/syc/test-image",
         draft,
-      )) as { message: string; imageUrl: string };
+      )) as { message: string; imageUrl: string; draftOnly?: boolean };
       setTestImage(result.imageUrl);
-      setMessage(result.message);
-      await onChanged();
+      setMessage(
+        result.draftOnly
+          ? `${result.message}；这是临时密钥测试，请再点击“保存配置”`
+          : result.message,
+      );
+      if (!dirty) await onChanged();
     });
   }
   async function testVisionCapability() {
@@ -218,9 +238,13 @@ export default function SycSettingsDialog({
       const result = (await requestJson(
         "/api/settings/syc/test-vision",
         visionDraft,
-      )) as { message: string; latencyMs: number };
-      setMessage(`${result.message} · ${result.latencyMs}ms`);
-      await onChanged();
+      )) as { message: string; latencyMs: number; draftOnly?: boolean };
+      setMessage(
+        result.draftOnly
+          ? `${result.message} · ${result.latencyMs}ms；这是临时密钥测试，请再点击“保存配置”`
+          : `${result.message} · ${result.latencyMs}ms`,
+      );
+      if (!dirty) await onChanged();
     });
   }
   async function remove() {
@@ -280,6 +304,11 @@ export default function SycSettingsDialog({
                 {error || message}
               </div>
             )}
+            {config.apiKeyUnreadable && !form.apiKey && (
+              <div className="error">
+                已保存的 SYC API Key 无法解密。请在下方重新填写密钥，然后务必点击“保存配置”。
+              </div>
+            )}
             <section className="syc-section" id="syc-basic">
               <div className="syc-section-title">
                 <div>
@@ -291,7 +320,7 @@ export default function SycSettingsDialog({
                     type="checkbox"
                     checked={form.enabled}
                     onChange={(e) =>
-                      setForm({ ...form, enabled: e.target.checked })
+                      updateForm({ enabled: e.target.checked })
                     }
                   />
                   <span>启用</span>
@@ -302,7 +331,7 @@ export default function SycSettingsDialog({
                 <input
                   value={form.name}
                   maxLength={80}
-                  onChange={(e) => setForm({ ...form, name: e.target.value })}
+                  onChange={(e) => updateForm({ name: e.target.value })}
                 />
               </label>
               <label className="field">
@@ -310,7 +339,7 @@ export default function SycSettingsDialog({
                 <input
                   value={form.baseUrl}
                   onChange={(e) =>
-                    setForm({ ...form, baseUrl: e.target.value })
+                    updateForm({ baseUrl: e.target.value })
                   }
                   placeholder="https://ai.sycagent.top/v1"
                 />
@@ -321,9 +350,11 @@ export default function SycSettingsDialog({
                   type="password"
                   autoComplete="new-password"
                   value={form.apiKey}
-                  onChange={(e) => setForm({ ...form, apiKey: e.target.value })}
+                  onChange={(e) => updateForm({ apiKey: e.target.value })}
                   placeholder={
-                    config.apiKeyConfigured
+                    config.apiKeyUnreadable
+                      ? "已保存密钥已失效，请重新输入并保存"
+                      : config.apiKeyConfigured
                       ? `已配置 ${config.apiKeyMask}；留空表示不修改`
                       : "请输入自己的 SYC API Key"
                   }
@@ -345,7 +376,8 @@ export default function SycSettingsDialog({
                   disabled={
                     !!busy ||
                     !form.baseUrl ||
-                    (!form.apiKey && !config.apiKeyConfigured)
+                    (!form.apiKey &&
+                      (!config.apiKeyConfigured || config.apiKeyUnreadable))
                   }
                   onClick={() => void fetchModels()}
                 >
@@ -377,19 +409,19 @@ export default function SycSettingsDialog({
               <div className="syc-section-title">
                 <div>
                   <h3>高级设置</h3>
-                  <p>保持默认值即可；流式输出需要中转站明确支持。</p>
+                  <p>图片编辑会自动使用流式返回，避免长任务被网关提前中断。</p>
                 </div>
               </div>
               <label className="switch-row">
                 <span>
                   <b>流式传输</b>
-                  <small>图片工作流暂不解析 SSE 图片结果，建议保持关闭。</small>
+                  <small>换装、姿势和复色会自动启用；这里控制无输入图片生成。</small>
                 </span>
                 <input
                   type="checkbox"
                   checked={form.stream}
                   onChange={(e) =>
-                    setForm({ ...form, stream: e.target.checked })
+                    updateForm({ stream: e.target.checked })
                   }
                 />
               </label>
@@ -399,7 +431,7 @@ export default function SycSettingsDialog({
                   value={form.partialImages}
                   disabled={!form.stream}
                   onChange={(e) =>
-                    setForm({ ...form, partialImages: Number(e.target.value) })
+                    updateForm({ partialImages: Number(e.target.value) })
                   }
                 >
                   <option value={0}>0 张</option>
@@ -408,8 +440,7 @@ export default function SycSettingsDialog({
                   <option value={3}>3 张</option>
                 </select>
                 <small>
-                  对应常见的 partial_images
-                  参数；关闭流式传输时不会作为成功进度使用。
+                  对应 partial_images 参数；自动流式图片编辑至少请求 1 张中间图保持连接，只有最终完成图会保存。
                 </small>
               </label>
               <label className="switch-row">
@@ -424,7 +455,7 @@ export default function SycSettingsDialog({
                   type="checkbox"
                   checked={form.returnBase64}
                   onChange={(e) =>
-                    setForm({ ...form, returnBase64: e.target.checked })
+                    updateForm({ returnBase64: e.target.checked })
                   }
                 />
               </label>
@@ -437,7 +468,7 @@ export default function SycSettingsDialog({
                   type="checkbox"
                   checked={form.codexCliCompatible}
                   onChange={(e) =>
-                    setForm({ ...form, codexCliCompatible: e.target.checked })
+                    updateForm({ codexCliCompatible: e.target.checked })
                   }
                 />
               </label>
@@ -449,7 +480,7 @@ export default function SycSettingsDialog({
                   max={900}
                   value={form.timeoutSeconds}
                   onChange={(e) =>
-                    setForm({ ...form, timeoutSeconds: Number(e.target.value) })
+                    updateForm({ timeoutSeconds: Number(e.target.value) })
                   }
                 />
               </label>
@@ -570,7 +601,8 @@ export default function SycSettingsDialog({
               !form.name ||
               !form.baseUrl ||
               !form.imageModel ||
-              (!form.apiKey && !config.apiKeyConfigured)
+              (!form.apiKey &&
+                (!config.apiKeyConfigured || config.apiKeyUnreadable))
             }
             onClick={() => void save()}
           >

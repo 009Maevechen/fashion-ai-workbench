@@ -12,6 +12,11 @@ export const MAX_GENERATION_EDGE = 3840;
 export const SIZE_ALIGNMENT = 16;
 export const MAX_ASPECT_RATIO = 3;
 export const MAX_RATIO_ERROR = 0.01;
+/** 电商交付画布是 3:4 竖版。基准图的比例离 3:4 在这个范围内时，目标就定为标准 3:4，不再带着 16 像素对齐产生的 0.742/0.734 这类零头比例。 */
+export const PORTRAIT_RATIO = 3 / 4;
+export const PORTRAIT_SNAP_TOLERANCE = 0.025;
+/** 返回图比例与目标不一致时，在这个范围内只补不够的那一边；超过说明模型改了构图，不能靠补边掩盖。 */
+export const MAX_PAD_RATIO_ERROR = 0.08;
 
 export type GenerationSize = { width: number; height: number; tier: SizeTier; ratio: number };
 
@@ -29,7 +34,8 @@ const align = (value: number) => Math.max(SIZE_ALIGNMENT, Math.round(value / SIZ
 export function computeTargetSize(baseWidth: number, baseHeight: number, tier: SizeTier): GenerationSize {
   if (!baseWidth || !baseHeight) throw new Error("基准图尺寸无效，无法计算目标尺寸");
   const rawRatio = baseWidth / baseHeight;
-  const ratio = Math.max(1 / MAX_ASPECT_RATIO, Math.min(MAX_ASPECT_RATIO, rawRatio));
+  const snapped = Math.abs(rawRatio - PORTRAIT_RATIO) / PORTRAIT_RATIO <= PORTRAIT_SNAP_TOLERANCE ? PORTRAIT_RATIO : rawRatio;
+  const ratio = Math.max(1 / MAX_ASPECT_RATIO, Math.min(MAX_ASPECT_RATIO, snapped));
   const longEdge = Math.min(MAX_GENERATION_EDGE, SIZE_TIER_LONG_EDGE[tier]);
   const rawWidth = ratio >= 1 ? longEdge : longEdge * ratio;
   const rawHeight = ratio >= 1 ? longEdge / ratio : longEdge;
@@ -41,7 +47,7 @@ export function computeTargetSize(baseWidth: number, baseHeight: number, tier: S
   };
 }
 
-export type DimensionDecision = "accept" | "normalize" | "fail";
+export type DimensionDecision = "accept" | "normalize" | "pad" | "fail";
 
 export type DimensionCheck = {
   decision: DimensionDecision;
@@ -54,8 +60,9 @@ export type DimensionCheck = {
 };
 
 /**
- * 返回图验收：尺寸完全一致→接受；宽高比一致但分辨率不同→等比归一；比例不一致→失败。
- * 绝不裁切、补边、拉伸或用 cover 强行修正比例。
+ * 返回图验收：尺寸完全一致→接受；宽高比一致但分辨率不同→等比归一；
+ * 比例有小偏差→只把不够的那一边补上（pad），人物和服装不缩放变形、不拉长；
+ * 偏差大到说明模型改了构图→失败并保留图片。绝不拉伸，也不裁切人物。
  */
 export function checkOutputDimensions(
   actualWidth: number,
@@ -69,6 +76,8 @@ export function checkOutputDimensions(
     return { decision: "accept", actualWidth, actualHeight, targetWidth: target.width, targetHeight: target.height, ratioError };
   if (ratioError <= MAX_RATIO_ERROR)
     return { decision: "normalize", actualWidth, actualHeight, targetWidth: target.width, targetHeight: target.height, ratioError };
+  if (ratioError <= MAX_PAD_RATIO_ERROR)
+    return { decision: "pad", actualWidth, actualHeight, targetWidth: target.width, targetHeight: target.height, ratioError };
   return {
     decision: "fail",
     actualWidth,

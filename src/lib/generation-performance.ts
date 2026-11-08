@@ -14,3 +14,17 @@ export function generationProviderConcurrency(
   if (provider === "fashn" || provider === "bfl") return 2;
   return mode === "fast" ? 3 : 2;
 }
+
+/**
+ * SYC 的 CDN 只等源站约 75 秒，期间源站不回任何字节，超时直接返回空的 499。
+ * 4K（精细）在 SYC 上从未在 75 秒内完成过，所以 SYC 一律按 2K（标准）提交。
+ * 局部重绘、咒语修改和重新生成会强制使用精细档，也由这里统一降级。
+ */
+export function providerSafeGenerationMode(
+  provider: ApiProviderType,
+  mode: GenerationMode,
+): GenerationMode {
+  return provider === "syc-openai-compatible" && mode === "quality"
+    ? "standard"
+    : mode;
+}

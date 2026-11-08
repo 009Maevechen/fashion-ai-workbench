@@ -19,40 +19,17 @@ export type RecolorGroupColorCheck = {
 
 // Lab 色差阈值：复色结果主色与参考图主色的可接受上限。
 // 留出白平衡聚类与光照渲染的少量容差，但能拦截明显偏色（换色相、明暗大偏差）。
-export const RECOLOR_COLOR_DISTANCE_THRESHOLD = 16;
+export const RECOLOR_COLOR_DISTANCE_THRESHOLD = 10;
 
 // 不同姿势的光线和服装明暗会有自然变化，因此跨姿势阈值比“完全相同像素”更稳健；
 // 但仍明显严于单张结果与参考图的容差，用来拦截同一色款在各姿势间漂色。
-export const RECOLOR_CROSS_POSE_DISTANCE_THRESHOLD = 10;
-export const RECOLOR_AUTO_COLOR_RETRY_LIMIT = 1;
-
-/** 只有已经得到明确目标色、且本地 Lab 校验确认偏色时才自动重做。 */
-export function shouldAutoRetryRecolorColor(
-  check: RecolorColorCheck | undefined,
-  attempt: number,
-) {
-  return Boolean(
-    check &&
-      !check.passed &&
-      check.referenceHex &&
-      attempt < RECOLOR_AUTO_COLOR_RETRY_LIMIT,
-  );
-}
-
-/**
- * 把本地色差测量值写成一条可执行的单图重试约束。
- * 重试仍以原始底图为起点，不把已偏色候选继续编辑，避免画质与人物累计退化。
- */
-export function buildRecolorColorRetryInstruction(
-  check: RecolorColorCheck,
-) {
-  return `【本地色差校验未通过 · 单图强制重做】上一候选的服装主体色测得为 ${check.outputHex || "未找到有效主色"}，当前唯一目标是 ${check.referenceHex || "当前参考图主体色"}，Lab 色差 ${Math.round(check.distance)}。必须从第1张原始底图重新执行，仅校正目标服装主体色的固有色；保留原图光影和纹理，不改条纹、包边、面料、人物、背景或构图，不得以上一候选为底图继续累积编辑。`;
-}
+export const RECOLOR_CROSS_POSE_DISTANCE_THRESHOLD = 7;
 
 /** 纯函数：判断参考主色是否在输出候选色里找到足够接近的颜色。 */
 export function resolveRecolorColorMatch(
   referenceHex: string | undefined,
   outputHexes: Array<string | undefined>,
+  threshold=RECOLOR_COLOR_DISTANCE_THRESHOLD,
 ): { passed: boolean; distance: number; outputHex?: string } {
   if (!referenceHex) return { passed: false, distance: 0 };
   const candidates = outputHexes.filter((hex): hex is string => Boolean(hex));
@@ -67,7 +44,7 @@ export function resolveRecolorColorMatch(
     }
   }
   return {
-    passed: best <= RECOLOR_COLOR_DISTANCE_THRESHOLD,
+    passed: best <= threshold,
     distance: best,
     outputHex: bestHex,
   };
@@ -131,6 +108,7 @@ export async function checkRecolorColorMatch(
   reference: Buffer,
   output: Buffer,
   expectedMainHex?: string,
+  threshold=RECOLOR_COLOR_DISTANCE_THRESHOLD,
 ): Promise<RecolorColorCheck> {
   const [referenceColors, outputColors] = await Promise.all([
     expectedMainHex ? Promise.resolve(undefined) : extractStructuredColors(reference),
@@ -143,7 +121,7 @@ export async function checkRecolorColorMatch(
   const outputHexes = outputColors.colorVariants
     .slice(0, 8)
     .map((variant) => variant.hex);
-  const match = resolveRecolorColorMatch(referenceHex, outputHexes);
+  const match = resolveRecolorColorMatch(referenceHex, outputHexes,threshold);
   return {
     passed: match.passed,
     referenceHex,

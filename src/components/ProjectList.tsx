@@ -22,7 +22,7 @@ export default function ProjectList({initial}:{initial:Project[]}){
       if(!response.ok)return setError(data.error||"创建失败");
       setProjects(items=>[...items,data]);
       router.push(`/projects/${data.id}`);
-    }finally{setSubmitting(false)}
+    }catch(cause){setError(cause instanceof Error?cause.message:"创建失败，请重试")}finally{setSubmitting(false)}
   }
   async function remove(project:Project){if(!confirm(`确认删除项目“${project.sku}”？项目记录会被删除。`))return;const trash=confirm("是否同时把该项目的所有图片移入回收站？\n\n确定：删除记录并移动图片\n取消：只删除项目记录，保留图片");const response=await fetch(`/api/projects/${project.id}${trash?"?trash=1":""}`,{method:"DELETE"});if(!response.ok){const data=await response.json();setError(data.error||"删除失败");return}setProjects(items=>items.filter(item=>item.id!==project.id))}
   return <div className="stack project-list-stack">

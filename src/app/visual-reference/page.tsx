@@ -13,7 +13,7 @@ export default async function VisualReferencePage() {
         <div>
           <div className="eyebrow">Visual reference</div>
           <h1>视觉参考库</h1>
-          <p>读取本地参考图库，AI 识别分类打标签，为当前商品匹配参考图与三姿势模板组，输出视觉生产方案。</p>
+          <p>从 SHEIN 或本地图库收集参考图，识别分类并匹配三姿势模板组，输出视觉生产方案。</p>
         </div>
       </header>
       <VisualReferenceManager initialManifest={manifest} projects={projects} initialSettings={visualReferenceSettings()} />

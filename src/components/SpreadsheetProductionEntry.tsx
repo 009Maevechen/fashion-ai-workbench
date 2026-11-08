@@ -122,14 +122,16 @@ export default function SpreadsheetProductionEntry() {
   return <section className="card spreadsheet-production-entry product-lookup-entry">
     <div className="spreadsheet-entry-copy">
       <span className="section-kicker">货号直查 · 主要生产入口</span>
-      <h2>输入货号，自动找到高清产品服装图</h2>
-      <p>不再依赖商品表格。工作台先查询 COCO MODA 商品系统，未找到时自动切换美国商品系统；选定图片后自动建立或匹配 SKU，并把高清图放入商品资料开始服装识别。</p>
+      <h2>输入货号，查找商品图</h2>
+      <p>找到商品图后，确认图片并开始制作。</p>
+      <details className="product-lookup-guide"><summary>查看查找流程与系统顺序</summary>
       <div className="spreadsheet-flow" aria-label="货号查询流程">
         {["输入货号", "查询主系统", "自动切换备用系统", "选择高清图", "建立 SKU", "AI识别服装"].map((item, index) => <span key={item}><b>{index + 1}</b>{item}</span>)}
       </div>
       <div className="product-system-priority" aria-label="商品系统查询顺序">
         {systems.map((system, index) => <div key={system.id}><span>{index + 1}</span><div><b>{system.shortName}</b><small>{system.name}</small></div></div>)}
       </div>
+      </details>
     </div>
     <div className="spreadsheet-import-box product-lookup-box">
       <div className="product-system-lookup">

@@ -1,15 +1,18 @@
 import "server-only";
+import sharp from "sharp";
 import { z } from "zod";
 import { resolveProductAnalysisModel } from "./provider-settings";
 import { localImage, toDataUrl } from "./storage";
 import { requestMultiVisionJson, requestVisionJson } from "./vision-chat";
-import { readableColorName } from "../color-palette";
+import { colorDistance, extractColorPalette, readableColorName } from "../color-palette";
 import { extractStructuredColors } from "../structured-color";
 import { resizeToJpeg } from "../image-limits";
-import { chooseSpecificColorName, generationColorName, isButtonColorPart, isComplexColorPart, normalizeColorAnalysisPayload, normalizeMaterialFeatures, normalizeTrimPart } from "./color-analysis-normalize";
+import { chooseSpecificColorName, generationColorName, isComplexColorPart, normalizeColorAnalysisPayload, normalizeMaterialFeatures, normalizeTrimPart } from "./color-analysis-normalize";
 import {recolorStructureNeedsReview,resolveRecolorStructureMode} from "../recolor-structure";
 import {localColorFallbackResult,visualFailureReason} from "./color-analysis-fallback";
 import { colorAnalysisCacheKey, getCachedColorAnalysis, putCachedColorAnalysis } from "../color-analysis-cache";
+import { surfaceFinishMaterialText } from "../surface-finish";
+import { auditColorCount, nameContradictsHex } from "../color-count-audit";
 
 const normalizedBox = z.object({
   x: z.coerce.number().min(0).max(1),
@@ -38,6 +41,12 @@ const colorItem = z.object({
   boundingBox: normalizedBox.optional(),
   designDetails: z.array(shortDesignDetail).max(16).optional().default([]),
   materialFeatures: z.preprocess(normalizeMaterialFeatures, shortMaterial),
+  surfaceFinish: z.enum(["none","metallic","foil","pearlescent","glitter","sequin","patent","coated"]).optional().default("none"),
+  baseColorName: optionalShortName.optional().default(""),
+  baseHex: z.preprocess((value) => value == null ? "" : value, z.union([z.literal(""),z.string().regex(/^#[0-9A-Fa-f]{6}$/)])).optional().default(""),
+  coatingColorName: optionalShortName.optional().default(""),
+  coatingHex: z.preprocess((value) => value == null ? "" : value, z.union([z.literal(""),z.string().regex(/^#[0-9A-Fa-f]{6}$/)])).optional().default(""),
+  coatingCoverage: z.string().max(200).optional().default("").transform((value) => value.trim().slice(0, 80)),
   colorRegions: z.array(colorRegion).max(20).optional().default([]),
   isUniformColor: z.boolean().optional().default(false),
   uniformColorConfidence: z.number().min(0).max(1).optional().default(0.5),
@@ -47,9 +56,36 @@ const colorItem = z.object({
   structureDifferenceConfidence: z.number().min(0).max(1).optional().default(0.5),
   structureDifferences: z.array(shortDesignDetail).max(12).optional().default([]),
 });
+const MAX_COLORWAYS = 12;
 const schema = z.object({
-  colors: z.array(colorItem).min(1).max(6),
+  /** 模型先数出的“图里一共有几件不同颜色的服装”，用来核对后面列出的色款数。 */
+  garmentCount: z.coerce.number().int().min(1).max(MAX_COLORWAYS).optional(),
+  colors: z.array(colorItem).min(1).max(MAX_COLORWAYS),
 });
+
+type NormalizedColorBox = { x:number; y:number; width:number; height:number };
+
+async function extractColorwayPalette(buffer:Buffer,box?:NormalizedColorBox){
+  if(!box)return [];
+  const metadata=await sharp(buffer).metadata();
+  const imageWidth=metadata.width||0,imageHeight=metadata.height||0;
+  if(!imageWidth||!imageHeight)return [];
+  // 向内收缩，避免相邻颜色款、背景与人物皮肤污染主体色取样。
+  const insetX=box.width*.08,insetY=box.height*.06;
+  const normalizedX=Math.max(0,box.x+insetX),normalizedY=Math.max(0,box.y+insetY);
+  const normalizedWidth=Math.max(.01,Math.min(1-normalizedX,box.width-insetX*2));
+  const normalizedHeight=Math.max(.01,Math.min(1-normalizedY,box.height-insetY*2));
+  const left=Math.min(imageWidth-1,Math.max(0,Math.floor(normalizedX*imageWidth)));
+  const top=Math.min(imageHeight-1,Math.max(0,Math.floor(normalizedY*imageHeight)));
+  const width=Math.max(1,Math.min(imageWidth-left,Math.round(normalizedWidth*imageWidth)));
+  const height=Math.max(1,Math.min(imageHeight-top,Math.round(normalizedHeight*imageHeight)));
+  const {data,info}=await sharp(buffer)
+    .extract({left,top,width,height})
+    .resize({width:360,height:360,fit:"inside",withoutEnlargement:true})
+    .raw()
+    .toBuffer({resolveWithObject:true});
+  return extractColorPalette(data,info.channels,8);
+}
 
 export type GarmentColorResult = {
   primaryColor: { name: string; hex: string; confidence: number } | null;
@@ -59,6 +95,12 @@ export type GarmentColorResult = {
   confidence: number;
   needsReview: boolean;
   reviewReason?: string;
+  /** 这次结果是谁给出的：视觉模型、仅本地像素分析，还是沿用缓存。界面据此如实说明，不再显示百分比。 */
+  analysisSource?: "vision" | "local-pixels" | "cache";
+  /** 视觉模型失败时的原因（仅 local-pixels）。 */
+  failureReason?: string;
+  /** 图中服装件数核对：模型数出的件数、实际列出的款数、有问题时的说明，以及是否重试过。 */
+  countCheck?: { declared?: number; listed: number; problem?: string; retried: boolean };
   /** 兼容旧接口：复色流程使用的色卡列表 */
   colors: Array<{ name: string; generationName:string; hex: string; trimColorName: string; trimHex: string; trimPart:string; confidence: number; boundingBox?: {x:number;y:number;width:number;height:number}; designDetails:string[]; materialFeatures:string; colorRegions:Array<{part:string;colorName:string;hex:string;confidence:number}>; isUniformColor:boolean; uniformColorConfidence:number; occlusion:"none"|"partial"|"heavy"; occlusionPolicy:"visible_only"|"extend_uniform"; occlusionReason:string; styleRelation:"same"|"explicit_difference"|"uncertain"; structureMode:"same_style"|"explicit_variant"; structureDifferenceConfidence:number; structureDifferences:string[]; needsReview:boolean; reviewReason?:string }>;
 };
@@ -77,7 +119,7 @@ export async function analyzeGarmentColors(
   const cacheKey = colorAnalysisCacheKey(input, baseInput);
   if (!options.force) {
     const cached = await getCachedColorAnalysis<GarmentColorResult>(cacheKey);
-    if (cached?.colors?.length) return cached;
+    if (cached?.colors?.length) return { ...cached, analysisSource: "cache" };
   }
   const [normalized,normalizedBase]=await Promise.all([
     resizeToJpeg(input,1280,88),
@@ -86,8 +128,8 @@ export async function analyzeGarmentColors(
 
   try {
     // 视觉模型：定位服装区域并给出标准颜色名与边饰色
-    const system="你是电商服装颜色款识别助手。普通款只识别每一款服装的主体颜色；扣子和统一五金从原款继承，不参与颜色名称或复色映射。只有清晰可见的条纹、包边、拼接、撞色、印花等复杂多色设计才逐部位分析。参考图可能是正面/背面/侧面/细节/平铺/上身等任意视角，必须先判断视角与可见范围，再只依据真实可见内容识别，不因角度、褶皱、透视或光影把同一颜色误判成深浅两个颜色，也不把局部特写颜色当成整件主体色。必须忽略人物、背景、皮肤、头发、鞋子、道具、衣架、文字、阴影和高光。默认所有颜色款都是同款不同色，只有直接、清晰、可复核的视觉证据才能认定结构差异；不确定时保持原款结构并标记不确定，禁止猜测。";
-    const observationPrompt=`${normalizedBase?"图片顺序：第1张是三姿势已确认图/原款结构基准，第2张是多颜色参考图。第1张负责版型、结构、扣子等五金和布局，第2张主要提供每一颜色款的主体颜色；只有复杂多色款才提供条纹、包边、拼接、撞色、印花等局部颜色。":"当前只有颜色参考图，无法与原款直接比对，因此所有颜色款默认按同款结构处理。"}\n优先快速识别每个颜色款的主体色。重点区分相近颜色：黑色/深灰/炭灰、白色/米白/奶白、棕色/深棕/咖色、卡其/驼色/杏色/米色、蓝色/深蓝/藏蓝/牛仔蓝、绿色/军绿/墨绿/橄榄绿。如果参考图里有多个颜色款，逐款识别并按从左到右/从上到下排序。扣子、纽扣及统一五金不得写入 name、trimColorName、trimPart、generationName 或 colorRegions；扣子数量和结构只作为设计观察保留。普通单色款的 trimColorName、trimHex、trimPart 和 colorRegions 必须为空。只有条纹、包边、拼接、撞色、印花等复杂多色款才填写这些局部颜色。不得把小面积五金、阴影或高光当成服装配色。\n只返回 {"colors":[...]}，最多6项。每项字段类型必须严格为：name:string，hex:"#RRGGBB"，trimColorName:string，trimHex:"#RRGGBB"或""，trimPart:string，confidence:0到1数字，boundingBox:{x,y,width,height}（0到1），designDetails:string[]，materialFeatures:string，colorRegions:[{part:string,colorName:string,hex:"#RRGGBB"或"",confidence:0到1数字}]，isUniformColor:boolean，uniformColorConfidence:0到1数字，occlusion:"none"|"partial"|"heavy"，occlusionReason:string，styleRelation:"same"|"explicit_difference"|"uncertain"，structureDifferenceConfidence:0到1数字，structureDifferences:string[]。数组和枚举类型必须严格遵守。styleRelation 默认 same；只有清晰、直接且不是遮挡、折叠或视角造成的差异才可为 explicit_difference。${normalizedBase?"必须以第1张原款图作为版型和设计布局基准。":"没有原款对比图时禁止判定 explicit_difference。"}无法确认时降低置信度，不得猜测。`;
+    const system="你是电商服装同款多色识别助手。必须把参考图中的每一个颜色款分别建立独立档案，绝不能假设各颜色款只有主体色不同，也不能把某一款的局部配色、材质观察或表面设计套给另一款。每一颜色款必须拆分为主体大面积颜色和真实可见的不同设计部位颜色。逐部位识别领口、领座、袖口、下摆、门襟、包边、滚边、条纹、拼接、撞色、口袋、印花、波点、刺绣、Logo、车线、扣子、拉链及其他五金的颜色；只有该部位与主体确实不同色时才记录。还要分别记录每一款可见的面料类别、织法/针法、纹理、厚薄、光泽、透明度、绒感、褶皱响应、垂感，以及波点/印花大小密度、排列、拼接与包边关系等表面设计细节。参考图可能是正面/背面/侧面/细节/平铺/上身等任意视角，必须先判断视角与可见范围，再只依据真实可见内容识别，不因角度、褶皱、透视、阴影或高光把同一固有色误判成不同颜色。必须忽略人物、背景、皮肤、头发、鞋子、道具、衣架和无关文字。默认所有颜色款都是同款不同色：原款结构与部位边界保持不变；只提取每一款自己的对应部位颜色和可见表面表现，不允许把颜色或拍摄差异误判成版型结构差异。";
+    const observationPrompt=`${normalizedBase?"图片顺序：第1张是三姿势已确认图/原款结构与部位布局基准，第2张是多颜色参考图。第1张锁定款式、结构、部位数量与位置；第2张提供每一颜色款各自独立的主体色、设计部位颜色、材质观察与表面设计细节。":"当前只有颜色参考图，无法与原款直接比对，因此所有颜色款默认按同款结构处理。"}\n先逐个圈定每个颜色款的整件范围并独立处理，禁止跨框借色或借细节。对每一款先识别主体大面积颜色，再逐项检查领口、袖口、下摆、门襟、包边、条纹、拼接、撞色、口袋、印花、波点、刺绣、Logo、车线、扣子、拉链和五金。每一款必须先明确判断“真正纯色”或“存在波点/条纹/格纹/印花/刺绣/Logo等图案”，然后再命名；不能只根据主体色命名。对深色、酒红色、深棕色、藏蓝色等低明度款必须放大检查低对比图案：即使波点只比底色深或浅一点、受压缩后不醒目，只要能看到重复圆点、规律间距或连续排列，就必须识别为波点款，写入 colorRegions 和 designDetails，isUniformColor 必须为 false；只有放大检查后完全没有任何重复图案证据，才允许标为纯色。若同图其他颜色款呈现相同图案布局，只能把它当作“提醒仔细检查当前款”的线索，最终仍须在当前款自身像素中看到证据，禁止无证据照搬。凡与主体色不同且清晰可见的部位都写入该款自己的 colorRegions，part 必须是明确部位名称，不能只写“辅色”。同一部位多道不同颜色分别编号记录；波点或印花存在多色时每种颜色分别记录。扣子或五金仅在其颜色确实随该颜色款变化且证据清晰时记录；看不清则沿用原款并降低置信度。普通真正统一单色款的 colorRegions 才为空。每一款的 designDetails 必须记录其可见色区关系、波点/印花的颜色与大小密度排列、包边/拼接/车线等表面设计观察；materialFeatures 必须记录该款可见的面料、织法、纹理、厚薄、光泽、透明度、绒感、褶皱响应和垂感。不得把小面积阴影、普通高光或面料纹理当成另一种配色，也不得把拍摄光线造成的观感差异误判成换材质。\n【特殊表面工艺 · 必须单独识别】先判断每一款有没有金属感涂层、烫金/烫银箔、珠光、闪粉、亮片、漆皮或 PU 涂层：这类反光是固定在布面上的材质（在褶皱凹处、平面和边缘都存在，颜色与底布明显不同，常呈斑驳、做旧或大面积覆盖），不是光线高光。有这类工艺时 surfaceFinish 必须填对应值（metallic/foil/pearlescent/glitter/sequin/patent/coated），并分别填写 baseColorName/baseHex=涂层下面露出的底布颜色、coatingColorName/coatingHex=涂层本身的颜色（如金色、银色），coatingCoverage 写覆盖方式（如“斑驳做旧覆盖全身”“均匀覆盖”）；name 必须同时体现两者，例如“金箔蓝牛仔”“银色涂层浅蓝牛仔”，不能只写底布色或只写涂层色；hex 写整体观感的主色；isUniformColor 必须为 false。没有这类工艺时 surfaceFinish 为 none，其余四项为空。\n重点区分相近颜色：黑色/深灰/炭灰、白色/米白/奶白、棕色/深棕/咖色、卡其/驼色/杏色/米色、蓝色/深蓝/藏蓝/牛仔蓝、绿色/军绿/墨绿/橄榄绿，以及酒红色/勃艮第红/枣红色/暗红色/棕红色。name 只写主体行业颜色名；完整作图名称由系统根据 colorRegions 自动组合，例如酒红色主体配深色波点应显示为“酒红色深色波点”，绝不能显示“酒红色纯色”。【先数件数，再逐件识别】先仔细数一遍：图里一共摆着/挂着/穿着几件不同颜色的服装（颜色相近的也各算一件，例如米白、象牙白、奶油白是三件；被遮挡一部分但能看出是独立一件的也要算；同一件的正反面、同一件的局部特写不重复算）。把这个数字写进 garmentCount，然后 colors 必须恰好列出这么多项，一件一项，按从左到右、从上到下排序，每一项都必须给出 boundingBox。不得把两件合并成一项，也不得漏掉任何一件。每一项的 name 必须和它自己的 hex 对得上：粉色的衣服不能叫米白色，名字只描述这一件的颜色。只返回 {"garmentCount":数字,"colors":[...]}，colors 最多12项。每项字段类型必须严格为：name:string，hex:"#RRGGBB"，trimColorName:string，trimHex:"#RRGGBB"或""，trimPart:string，confidence:0到1数字，boundingBox:{x,y,width,height}（0到1），designDetails:string[]，materialFeatures:string，surfaceFinish:"none"|"metallic"|"foil"|"pearlescent"|"glitter"|"sequin"|"patent"|"coated"，baseColorName:string，baseHex:"#RRGGBB"或""，coatingColorName:string，coatingHex:"#RRGGBB"或""，coatingCoverage:string，colorRegions:[{part:string,colorName:string,hex:"#RRGGBB"或"",confidence:0到1数字}]，isUniformColor:boolean，uniformColorConfidence:0到1数字，occlusion:"none"|"partial"|"heavy"，occlusionReason:string，styleRelation:"same"|"explicit_difference"|"uncertain"，structureDifferenceConfidence:0到1数字，structureDifferences:string[]。数组和枚举类型必须严格遵守。styleRelation 默认 same；只有清晰、直接且不是遮挡、折叠或视角造成的差异才可为 explicit_difference。${normalizedBase?"必须以第1张原款图作为版型和结构布局基准。":"没有原款对比图时禁止判定 explicit_difference。"}无法确认时降低置信度，不得猜测。`;
     const requestAnalysis=(runtime:typeof visionRuntime)=>normalizedBase
       ?requestMultiVisionJson(runtime,[toDataUrl(normalizedBase,"image/jpeg"),toDataUrl(normalized,"image/jpeg")],system,observationPrompt)
       :requestVisionJson(runtime,toDataUrl(normalized,"image/jpeg"),system,observationPrompt);
@@ -105,35 +147,78 @@ export async function analyzeGarmentColors(
       extractStructuredColors(normalized),
       visionRequest.then(raw=>({ok:true as const,raw})).catch(error=>({ok:false as const,error})),
     ]);
-    if(!remoteAnalysis.ok)return localColorFallbackResult(structured,remoteAnalysis.error);
-    const rawAnalysis=remoteAnalysis.raw;
-    const parsed = schema.parse(normalizeColorAnalysisPayload(rawAnalysis));
+    if(!remoteAnalysis.ok)return {...localColorFallbackResult(structured,remoteAnalysis.error),analysisSource:"local-pixels" as const,failureReason:visualFailureReason(remoteAnalysis.error)};
+    let parsed = schema.parse(normalizeColorAnalysisPayload(remoteAnalysis.raw));
+    // 自检：图里有几件，识别结果就必须是几款；名字必须和色值对得上。发现问题带着具体提示再识别一次
+    // （只是一次文字识别调用，不生成图片）。重试失败或结果更差时保留第一次的结果，并如实标记人工确认。
+    let audit = auditColorCount(parsed.garmentCount, parsed.colors);
+    let retried = false;
+    if (audit.retryHint) {
+      retried = true;
+      try {
+        const retryPrompt = `${observationPrompt}\n【上一次识别有误，请重新数并纠正】${audit.retryHint}。请重新仔细数一遍图中不同颜色的服装件数，逐件列出，不要漏件，名字必须和色值一致。`;
+        const retryRaw = normalizedBase
+          ? await requestMultiVisionJson(visionRuntime, [toDataUrl(normalizedBase, "image/jpeg"), toDataUrl(normalized, "image/jpeg")], system, retryPrompt)
+          : await requestVisionJson(visionRuntime, toDataUrl(normalized, "image/jpeg"), system, retryPrompt);
+        const retryParsed = schema.parse(normalizeColorAnalysisPayload(retryRaw));
+        const retryAudit = auditColorCount(retryParsed.garmentCount, retryParsed.colors);
+        const better =
+          (retryAudit.countProblem ? 1 : 0) + retryAudit.nameMismatches.length <
+          (audit.countProblem ? 1 : 0) + audit.nameMismatches.length;
+        if (better) {
+          parsed = retryParsed;
+          audit = retryAudit;
+        }
+      } catch {
+        /* 重试失败不影响第一次的结果，下面会按第一次的自检结果标记人工确认 */
+      }
+    }
 
     // 视觉语义与本地 Lab 感知色差表交叉校准，不再额外调用一次颜色命名模型。
     const detectedNames=new Map(parsed.colors.map(item=>[item.hex.toUpperCase(),item.name]));
-    const resolvedColors = parsed.colors.map((item) => {
-      const upper = item.hex.toUpperCase();
+    const resolvedColors = await Promise.all(parsed.colors.map(async (item) => {
+      const remoteHex = item.hex.toUpperCase();
+      const localPalette=await extractColorwayPalette(normalized,item.boundingBox);
+      const localMatch=[...localPalette].sort((left,right)=>colorDistance(left.hex,remoteHex)-colorDistance(right.hex,remoteHex))[0];
+      const evidenceDistance=localMatch?colorDistance(localMatch.hex,remoteHex):Number.POSITIVE_INFINITY;
+      const reliablePixelEvidence=Boolean(localMatch&&localMatch.pixelRatio>=.015&&evidenceDistance<=22);
+      const upper=reliablePixelEvidence?localMatch!.hex.toUpperCase():remoteHex;
+      const evidenceConfidence=reliablePixelEvidence
+        ?Math.max(.55,Math.min(.98,.55+localMatch!.pixelRatio*.55+(22-evidenceDistance)/70))
+        :(item.boundingBox?.width&&item.boundingBox?.height ? .5 : .4);
+      const confidence=Math.min(.98,Number((item.confidence*.7+evidenceConfidence*.3).toFixed(3)));
       const hexName=readableColorName(upper,[]);
-      const name=chooseSpecificColorName(item.name,hexName);
+      const nameConflictsWithHex=nameContradictsHex(item.name,upper);
+      // 模型起的名字和这一件的色值明显对不上（粉色叫成米白色）时，以色值为准，不信这个名字。
+      const name=nameConflictsWithHex?hexName:chooseSpecificColorName(item.name,hexName);
       const detectedTrimPart=normalizeTrimPart(item.trimPart,item.designDetails);
-      const colorRegions=item.colorRegions
-        .filter(region=>!isButtonColorPart(region.part))
-        .map(region=>({...region,hex:region.hex.toUpperCase()}));
+      const colorRegions=item.colorRegions.map(region=>({...region,hex:region.hex.toUpperCase()}));
       const complexColorway=isComplexColorPart(detectedTrimPart)||colorRegions.some(region=>isComplexColorPart(region.part));
       const trimPart=complexColorway?detectedTrimPart:"";
       const trimColorName=complexColorway?item.trimColorName:"";
       const trimHex=complexColorway?item.trimHex.toUpperCase():"";
-      const occlusionPolicy:"visible_only"|"extend_uniform"=item.occlusion!=="none"&&item.isUniformColor&&item.uniformColorConfidence>=0.75?"extend_uniform":"visible_only";
+      const hasVisiblePattern=colorRegions.some(region=>isComplexColorPart(region.part))||item.designDetails.some(detail=>/波点|圆点|条纹|格纹|印花|刺绣|Logo|字母|花卉/i.test(detail));
+      const specialFinish=item.surfaceFinish!=="none";
+      const isUniformColor=item.isUniformColor&&!specialFinish&&!hasVisiblePattern&&colorRegions.length===0;
+      // 特殊表面工艺写进 materialFeatures，复色提示词和验收都读这一段。
+      const materialFeatures=surfaceFinishMaterialText({surfaceFinish:item.surfaceFinish,baseColorName:item.baseColorName,baseHex:item.baseHex.toUpperCase(),coatingColorName:item.coatingColorName,coatingHex:item.coatingHex.toUpperCase(),coatingCoverage:item.coatingCoverage,materialFeatures:item.materialFeatures});
+      const occlusionPolicy:"visible_only"|"extend_uniform"=item.occlusion!=="none"&&isUniformColor&&item.uniformColorConfidence>=0.75?"extend_uniform":"visible_only";
       const occlusionNeedsReview=item.occlusion!=="none"&&occlusionPolicy!=="extend_uniform";
       const structureMode=resolveRecolorStructureMode(item.styleRelation,item.structureDifferenceConfidence,item.structureDifferences);
       const structureNeedsReview=recolorStructureNeedsReview(item.styleRelation,item.structureDifferenceConfidence,item.structureDifferences,item.occlusion);
-      const reviewReason=structureNeedsReview
+      const colorEvidenceNeedsReview=!reliablePixelEvidence;
+      const reviewReason=colorEvidenceNeedsReview
+        ?localMatch
+          ?`当前颜色款的视觉判断与框内像素色差较大（ΔE ${evidenceDistance.toFixed(1)}），请检查主体色与框选范围`
+          :"当前颜色款缺少可靠的框内像素证据，请重新框选完整单件服装"
+        :structureNeedsReview
         ?"颜色款结构差异证据不足或被遮挡，请确认；未确认前必须沿用原款布局"
         :occlusionNeedsReview
         ?item.occlusionReason||"参考图存在遮挡，且无法确认整件服装为统一颜色，禁止自动推断遮挡区域"
         :undefined;
-      return {...item,hex:upper,trimColorName,trimHex,name,trimPart,colorRegions,generationName:generationColorName(name,trimColorName,trimPart),occlusionPolicy,structureMode,needsReview:occlusionNeedsReview||structureNeedsReview,reviewReason};
-    });
+      const nameReviewReason=nameConflictsWithHex?`模型给这件起的名字“${item.name}”与色值 ${upper} 对不上，已改用按色值得出的“${name}”，请核对`:undefined;
+      return {...item,hex:upper,confidence,trimColorName,trimHex,name,trimPart,colorRegions,isUniformColor,materialFeatures,generationName:generationColorName(name,trimColorName,trimPart,colorRegions),occlusionPolicy,structureMode,needsReview:colorEvidenceNeedsReview||occlusionNeedsReview||structureNeedsReview||nameConflictsWithHex,reviewReason:reviewReason||nameReviewReason};
+    }));
     const nameOf = (hex: string) => {
       const upper = hex.toUpperCase();
       return chooseSpecificColorName(detectedNames.get(upper),readableColorName(upper, []));
@@ -175,8 +260,10 @@ export async function analyzeGarmentColors(
     const missingRegionColorName = resolvedColors.some((item) =>
       item.colorRegions.some((region) => region.colorName === "待人工确认"),
     );
-    const needsReview = structured.needsReview || resolvedColors.some((item) => item.needsReview || (item.confidence ?? 0.5) < 0.65) || resolvedColors.length > 4 || missingVariantBox || missingTrimPart || missingRegionColorName;
-    const reviewReason = structured.needsReview
+    const needsReview = structured.needsReview || resolvedColors.some((item) => item.needsReview || (item.confidence ?? 0.5) < 0.65) || Boolean(audit.countProblem) || missingVariantBox || missingTrimPart || missingRegionColorName;
+    const reviewReason = audit.countProblem
+      ? `${audit.countProblem}${retried ? "（已自动重新识别一次仍未解决）" : ""}，请对照图片补充或手动添加遗漏的颜色款`
+      : structured.needsReview
       ? structured.reviewReason
       : missingVariantBox
         ? "部分颜色款未可靠定位，需要人工框选该颜色款的整件服装"
@@ -188,18 +275,20 @@ export async function analyzeGarmentColors(
         ? resolvedColors.find((item) => item.needsReview)?.reviewReason || "部分颜色款存在遮挡或不可见区域，需要人工确认"
       : resolvedColors.some((item) => (item.confidence ?? 0.5) < 0.65)
         ? "存在颜色置信度较低或相近色，建议人工确认"
-        : resolvedColors.length > 4
-          ? "识别到多种颜色款式，建议人工确认"
         : undefined;
 
+    const perColorConfidence=Math.round(resolvedColors.reduce((sum,item)=>sum+item.confidence,0)/Math.max(1,resolvedColors.length)*100);
     const result: GarmentColorResult = {
       primaryColor,
       secondaryColors,
       accentColors,
       colorVariants,
-      confidence: primaryColor ? Math.round(primaryColor.confidence * 100) : structured.confidence,
+      // 整体置信度代表每个颜色款均有可靠证据，而不是整张图最大色块的置信度。
+      confidence: Math.min(98,perColorConfidence),
       needsReview,
       reviewReason,
+      analysisSource: "vision",
+      countCheck: { declared: audit.declared, listed: resolvedColors.length, problem: audit.countProblem, retried },
       colors: resolvedColors,
     };
     await putCachedColorAnalysis(cacheKey, result);

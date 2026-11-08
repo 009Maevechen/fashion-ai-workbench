@@ -40,6 +40,7 @@ export async function POST(
     referenceImages.push(image);
     colors[index] = {
       ...color,
+      colorSelectionMode: "reference_regions",
       referenceImages,
       primaryReferenceId: image.id,
       colorProfile: undefined,
@@ -49,6 +50,9 @@ export async function POST(
       referenceNeedsReview: undefined,
       referenceAnalysisSignature: undefined,
       userConfirmedHex: undefined,
+      userConfirmedName: undefined,
+      outputName: undefined,
+      colorAdjustment: undefined,
     };
     const updated = await updateProject(id, { targetColors: colors });
     for (const r of removed) {

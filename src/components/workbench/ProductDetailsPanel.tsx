@@ -25,6 +25,7 @@ import type { ProductionTaskType } from "@/lib/sku-production";
 import type { GarmentProductionProfile } from "@/lib/sku-production";
 import { GARMENT_TAXONOMY, GARMENT_CATEGORIES, isGarmentCategory, type GarmentClassificationField, legacyProductType } from "@/lib/garment-classification";
 import { PRODUCT_VISUAL_ANALYSIS_VERSION } from "@/lib/product-visual-version";
+import { CONTENT_CATEGORY_LABELS, PROVIDER_CONTENT_POLICIES, inferContentReview, type CommerceContentCategory, type ContentReviewRecord } from "@/lib/content-policy";
 
 const TYPES: ProductType[] = ["上衣", "裤装", "连衣裙", "半身裙", "套装"];
 const PRODUCTION_TASK_TYPES: ProductionTaskType[] = ["换装", "复色", "三姿势", "白底图", "高清优化", "局部修改", "产品展示图"];
@@ -277,16 +278,19 @@ function isExplicitlyAbsentDetail(
   return false;
 }
 const PRODUCT_DETAIL_ASSET_KEYS = new Set<ProductDetailAssetKey>([
-  "productFrontImage", "productBackImage", "productDetailImage", "printCloseupImage",
+  "productFrontImage", "productBackImage", "productSideImage", "productDetailImage", "printCloseupImage",
   "buttonCloseupImage", "pocketCloseupImage", "necklineCloseupImage", "sleeveCloseupImage",
   "hemCloseupImage", "stitchingCloseupImage", "modelReferenceImage", "fabricTextureImage",
   "colorReferenceImage",
 ]);
 const DETAIL_CROP_KEYS = new Set<ProductDetailAssetKey>([
-  "productFrontImage", "productBackImage", "productDetailImage", "printCloseupImage",
+  "productFrontImage", "productBackImage", "productSideImage", "productDetailImage", "printCloseupImage",
   "buttonCloseupImage", "pocketCloseupImage", "necklineCloseupImage", "sleeveCloseupImage",
   "hemCloseupImage", "stitchingCloseupImage", "fabricTextureImage", "colorReferenceImage",
 ]);
+function isReliableAttributeValue(value: string | undefined) {
+  return Boolean(value?.trim() && !/^(无法|未知|不确定|未识别|不适用)/.test(value.trim()));
+}
 function isProductDetailAssetKey(key: keyof ProjectAssets): key is ProductDetailAssetKey {
   return PRODUCT_DETAIL_ASSET_KEYS.has(key as ProductDetailAssetKey);
 }
@@ -332,6 +336,7 @@ export default function ProductDetailsPanel({
     [name, setName] = useState(p.productName),
     [type, setType] = useState<ProductType>(p.productType);
   const [garmentProfile, setGarmentProfile] = useState<GarmentProductionProfile | undefined>(p.garmentProfile);
+  const [contentReview, setContentReview] = useState<ContentReviewRecord>(() => p.contentReview || inferContentReview({ productName: p.productName, productType: p.productType, garmentType: p.garmentProfile?.garmentType, primaryCategory: p.garmentProfile?.primaryCategory, secondaryCategory: p.garmentProfile?.secondaryCategory }));
   const [profile, setProfile] = useState<ProductProfile>({
     ...initialProfile,
     priority: initialProfile.priority || "normal",
@@ -354,6 +359,7 @@ export default function ProductDetailsPanel({
     setSku(p.sku);
     setName(p.productName);
     setType(p.productType);
+    setContentReview(p.contentReview || inferContentReview({ productName: p.productName, productType: p.productType, garmentType: p.garmentProfile?.garmentType, primaryCategory: p.garmentProfile?.primaryCategory, secondaryCategory: p.garmentProfile?.secondaryCategory }));
     setProfile({
       ...next,
       priority: next.priority || "normal",
@@ -362,7 +368,7 @@ export default function ProductDetailsPanel({
       protectionItems: next.protectionItems || DEFAULT_PROTECTION_ITEMS,
       attributes: next.attributes || {},
     });
-  }, [p.productName, p.productType, p.profile, p.sku, saved]);
+  }, [p.contentReview, p.garmentProfile, p.productName, p.productType, p.profile, p.sku, saved]);
   useEffect(() => {
     setGarmentProfile((current) => {
       if (saved || !current) return p.garmentProfile;
@@ -384,9 +390,14 @@ export default function ProductDetailsPanel({
   const hasStaleUnconfirmedAiCrop = Object.values(p.assetEvidence || {}).some(
     (evidence) => evidence.source === "ai_crop" && !evidence.confirmed,
   ) && !currentVisualAnalysis;
+  const hasStaleConfirmedAiCrop = Object.values(p.assetEvidence || {}).some(
+    (evidence) => evidence.source === "ai_crop" && evidence.confirmed,
+  ) && !currentVisualAnalysis;
   const [visualNotice, setVisualNotice] = useState(() => hasStaleUnconfirmedAiCrop
-    ? "检测到旧版尚未人工确认的 AI 裁图，已隐藏以防止错误细节进入换装。请重新执行步骤1。"
-    : "");
+    ? "检测到旧版尚未人工确认的 AI 裁图，已隐藏以防止错误细节进入换装。请重新执行精确识别。"
+    : hasStaleConfirmedAiCrop
+      ? "当前包含旧版固定位置裁出的 AI 细节图。建议重新执行精确识别；新版只保留真实语义定位并通过二次审核的裁片，人工上传与人工框选不会被覆盖。"
+      : "");
   const [planBusy, setPlanBusy] = useState(false);
   const [planNotice, setPlanNotice] = useState("");
   const [planConfirmed, setPlanConfirmed] = useState(p.productionTask?.status === "ready");
@@ -448,19 +459,22 @@ export default function ProductDetailsPanel({
       setType((current) => field === "category" ? legacyProductType(value) : garmentProfile ? legacyProductType(garmentProfile.primaryCategory, value) : current);
     setSaved(false);
   }
+  const confirmedDetailReferenceCount = [...DETAIL_CROP_KEYS].filter((key) => {
+    if (!assets[key]?.url) return false;
+    const evidence = assetEvidence?.[key];
+    return evidence?.source !== "ai_crop" || Boolean(evidence.confirmed);
+  }).length;
   const checks = useMemo(
     () => [
       { label: "基础信息完整", ok: Boolean(sku.trim() && name.trim() && type) },
       { label: "服装主图完整", ok: Boolean(assets.garmentImage?.url) },
       {
-        label: "细节素材完整",
-        ok: Boolean(
-          assets.productDetailImage?.url || assets.fabricTextureImage?.url,
-        ),
+        label: "已确认细节素材可用",
+        ok: confirmedDetailReferenceCount > 0,
       },
       {
-        label: "全部商品属性完整",
-        ok: ATTRIBUTE_KEYS.every((key) => Boolean(profile.attributes?.[key]?.trim())),
+        label: "关键商品属性可靠",
+        ok: PRIMARY_ATTRIBUTE_KEYS.every((key) => isReliableAttributeValue(profile.attributes?.[key])),
       },
       { label: "细节描述完整", ok: Boolean(profile.detailDescription?.trim()) },
       { label: "标签信息完整", ok: Boolean(profile.tags?.length) },
@@ -470,6 +484,7 @@ export default function ProductDetailsPanel({
       name,
       type,
       assets,
+      confirmedDetailReferenceCount,
       profile.attributes,
       profile.detailDescription,
       profile.tags,
@@ -485,8 +500,23 @@ export default function ProductDetailsPanel({
     (field) => !isExplicitlyAbsentDetail(field.key, profile.attributes),
   );
   const visibleSupplementalKeys = new Set(visibleSupplementalAssetFields.map((field) => field.key));
-  const pendingAiReviewCount = Object.entries(aiFilled).filter(
-    ([key, evidence]) => visibleSupplementalKeys.has(key as SingleAssetKey) && !evidence.confirmed,
+  const pendingAiReviewKeys = Object.entries(aiFilled).flatMap(
+    ([key, evidence]) =>
+      visibleSupplementalKeys.has(key as SingleAssetKey) &&
+      !evidence.confirmed &&
+      isProductDetailAssetKey(key as keyof ProjectAssets)
+        ? [key as ProductDetailAssetKey]
+        : [],
+  );
+  const pendingAiReviewCount = pendingAiReviewKeys.length;
+  const activeDetailReferenceCount = visibleSupplementalAssetFields.filter(
+    (field) => {
+      if (!assets[field.key]?.url) return false;
+      const evidence = isProductDetailAssetKey(field.key)
+        ? assetEvidence?.[field.key]
+        : undefined;
+      return !(evidence?.source === "ai_crop" && !evidence.confirmed);
+    },
   ).length;
   const enhancement=p.productImageEnhancement;
   const enhancementSummary=enhancement
@@ -572,11 +602,18 @@ export default function ProductDetailsPanel({
     setTagInput("");
   }
   async function persist(advance = false) {
+    if (advance && pendingAiReviewCount) {
+      setActiveTab("assets");
+      throw new Error(
+        `还有 ${pendingAiReviewCount} 张 AI 细节图未写入确认状态。请在“步骤2”点击“确认全部已检查细节”，再进入换装。`,
+      );
+    }
     const next = await saveProject({
       sku: sku.trim(),
       productName: name.trim(),
       productType: type,
       garmentProfile,
+      contentReview,
       profile,
       ...(advance
         ? {
@@ -694,6 +731,7 @@ export default function ProductDetailsPanel({
           upscalePath: string;
           confidence: number;
           needsReview: boolean;
+          reason?: string;
         }>;
         missing?: Array<{ label: string; reason?: string }>;
         error?: string;
@@ -723,7 +761,7 @@ export default function ProductDetailsPanel({
           confidence: region.confidence,
           needsReview: true,
           confirmed: false,
-          reason: "AI建议裁图，等待用户人工确认",
+          reason: `${region.label}${region.reason ? `：${region.reason}` : ""}；已通过语义裁片审核，等待用户人工确认`,
           createdAt: new Date().toISOString(),
         };
       }
@@ -740,7 +778,7 @@ export default function ProductDetailsPanel({
         .map((item) => item.label)
         .join("、");
       setVisualNotice(
-        `步骤1完成：AI已从产品主图裁剪并高清放大 ${filled} 个语义匹配的补充素材${intentionallyAbsent ? `；商品无对应结构、已隐藏：${intentionallyAbsent}` : ""}${missing ? `；画面中没有足够可靠依据：${missing}` : ""}。请逐张确认；不准确时重新框选或人工上传。`,
+        `精确识别完成：已定位并二次审核 ${filled} 个语义匹配素材${intentionallyAbsent ? `；商品无对应结构、已隐藏：${intentionallyAbsent}` : ""}${missing ? `；画面中没有足够可靠依据：${missing}` : ""}。空槽不会用固定位置图片凑数；请逐张核对标签，不准确时重新框选或人工上传。`,
       );
     } catch (error) {
       const message = error instanceof Error ? error.message : "产品细节识别失败";
@@ -800,6 +838,67 @@ export default function ProductDetailsPanel({
     const data = await response.json() as {evidence?: ProductAssetEvidence; error?: string};
     if (!response.ok || !data.evidence) throw new Error(data.error || "确认补充素材失败");
     setAssetEvidence((value) => ({ ...(value || {}), [assetKey]: data.evidence! }));
+    const label = supplementalAssetFields.find((field) => field.key === assetKey)?.label || "该细节图";
+    setVisualNotice(`${label}已确认：下次换装会把它作为带明确部位标签的多图证据，并用于生成后质检。`);
+  }
+  async function confirmAllAiDetails() {
+    const assetKeys = [...pendingAiReviewKeys];
+    if (!assetKeys.length) return;
+    const response = await fetch(`/api/projects/${p.id}/detail-assets`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ assetKeys }),
+    });
+    const data = await response.json() as {
+      evidences?: Partial<Record<ProductDetailAssetKey, ProductAssetEvidence>>;
+      confirmedCount?: number;
+      error?: string;
+    };
+    if (!response.ok || !data.evidences)
+      throw new Error(data.error || "批量确认细节图失败");
+    setAssetEvidence((value) => ({ ...(value || {}), ...data.evidences }));
+    setVisualNotice(
+      `已确认 ${data.confirmedCount || assetKeys.length} 张细节图：它们会带明确部位标签进入换装，并用于生成后质检。`,
+    );
+  }
+  async function confirmGarmentClassification() {
+    if (!garmentProfile) return;
+    const next = { ...garmentProfile, classificationConfirmed: true };
+    await saveProject({ garmentProfile: next });
+    setGarmentProfile(next);
+  }
+  async function persistContentReview(next: ContentReviewRecord) {
+    await saveProject({ contentReview: next });
+    setContentReview(next);
+  }
+  async function setLocalContentReview(approved: boolean) {
+    const now = new Date().toISOString();
+    await persistContentReview({
+      ...contentReview,
+      localStatus: approved ? "approved" : "needs_review",
+      source: "manual",
+      reason: approved
+        ? "人工确认：合法服装商品素材可进入模型政策检查"
+        : "人工标记为需要补充或替换素材",
+      reviewedAt: now,
+    });
+  }
+  async function setProviderPolicyAcknowledgement(
+    providerType: (typeof PROVIDER_CONTENT_POLICIES)[number]["providerType"],
+    confirmed: boolean,
+  ) {
+    const now = new Date().toISOString();
+    await persistContentReview({
+      ...contentReview,
+      source: "manual",
+      reviewedAt: now,
+      providerPolicyAcknowledgements: {
+        ...contentReview.providerPolicyAcknowledgements,
+        [providerType]: confirmed
+          ? { confirmedAt: now, note: "用户已人工核对当前服务商政策" }
+          : undefined,
+      },
+    });
   }
   const successful = jobs.filter(
     (job) =>
@@ -962,7 +1061,7 @@ export default function ProductDetailsPanel({
                   <span className={`badge ${garmentProfile?.classificationConfirmed ? "success" : "wait"}`}>
                     {garmentProfile?.classificationConfirmed ? "人工已确认" : garmentProfile?.sourceImage ? `AI 待确认 · ${Math.round(garmentProfile.confidence * 100)}%` : "等待产品图"}
                   </span>
-                  {garmentProfile && !garmentProfile.classificationConfirmed && <button type="button" className="secondary" onClick={() => { setGarmentProfile({ ...garmentProfile, classificationConfirmed: true }); setSaved(false); }}>确认服装分类</button>}
+                  {garmentProfile && !garmentProfile.classificationConfirmed && <button type="button" className="secondary" disabled={busy} onClick={() => run(confirmGarmentClassification)}>确认服装分类并保存</button>}
                 </div>
               </div>
               {garmentProfile?.riskWarnings?.length ? <p className="notice warning">{garmentProfile.riskWarnings.slice(-3).join("；")}</p> : null}
@@ -981,6 +1080,17 @@ export default function ProductDetailsPanel({
                 </label>
                 {([ ["garmentType", "具体服装名称"], ["fit", "版型"], ["length", "长度"], ["silhouette", "廓形"], ["style", "风格"], ["material", "材质"], ["season", "季节"], ["gender", "性别定位"], ["displayFocus", "展示重点"] ] as const).map(([field, label]) => <label className="field" key={field}>{label}<input value={garmentProfile?.[field] || ""} placeholder="无法从图片确认" onChange={(e) => changeGarmentField(field, e.target.value)} /></label>)}
               </div>
+            </div>
+            <div className="product-classification">
+              <div className="panel-head"><div><h3>商品内容审核与模型政策</h3><small>本地判断与服务商审核分开记录；露肤、蕾丝和贴身版型本身不会被本地规则判为违规。</small></div><span className={`badge ${contentReview.localStatus === "approved" ? "success" : "wait"}`}>{contentReview.localStatus === "approved" ? "本地审核通过" : contentReview.localStatus === "rejected" ? "本地不通过" : "等待人工复核"}</span></div>
+              <div className="product-basic-grid">
+                <label className="field">商品内容分类<select value={contentReview.category} onChange={(event) => { const category = event.target.value as CommerceContentCategory; setContentReview((current) => ({ ...current, category, localStatus: "needs_review", source: "manual", reason: "人工修改了商品分类，等待确认", reviewedAt: new Date().toISOString() })); setSaved(false); }}>{Object.entries(CONTENT_CATEGORY_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
+                <label className="field">人工复核备注<input value={contentReview.notes || ""} placeholder="例如：合法在售女装商品，成年人模特" onChange={(event) => { setContentReview((current) => ({ ...current, notes: event.target.value, source: "manual", reviewedAt: new Date().toISOString() })); setSaved(false); }}/></label>
+              </div>
+              <p className="notice">{contentReview.reason}</p>
+              <div className="actions"><button type="button" className="secondary" disabled={busy} onClick={() => run(() => setLocalContentReview(true))}>人工审核通过并保存</button><button type="button" disabled={busy} onClick={() => run(() => setLocalContentReview(false))}>保留待复核并保存</button></div>
+              <div className="check-list">{PROVIDER_CONTENT_POLICIES.map((policy) => { const confirmed = Boolean(contentReview.providerPolicyAcknowledgements?.[policy.providerType]); const needsConfirmation = policy.confirmationCategories.includes(contentReview.category); return <div className={confirmed || !needsConfirmation ? "ok" : "missing"} key={policy.providerType}><label><input type="checkbox" checked={confirmed} disabled={busy || !needsConfirmation} onChange={(event) => run(() => setProviderPolicyAcknowledgement(policy.providerType, event.target.checked))}/><span>{confirmed || !needsConfirmation ? "✓" : "!"}</span>{policy.label}：{needsConfirmation ? "特殊品类需人工核对政策" : "标准服装品类可调用"}；服务商拒绝后禁止自动换模型或重提</label>{policy.policyUrl ? <span> · <a href={policy.policyUrl} target="_blank" rel="noreferrer">查询政策</a>{policy.supportUrl ? <> · <a href={policy.supportUrl} target="_blank" rel="noreferrer">联系服务商</a></> : null}</span> : null}</div>; })}</div>
+              {p.contentAuditLog?.length ? <details><summary>查看最近审核记录（{p.contentAuditLog.length}）</summary><div className="check-list">{p.contentAuditLog.slice(-8).reverse().map((event) => <div key={event.id} className={event.status === "rejected" ? "missing" : "ok"}><span>{event.source === "provider" ? "服务商" : "本地"}</span>{event.message}{event.requestId ? ` · Request ID：${event.requestId}` : ""}</div>)}</div></details> : null}
             </div>
           </section>
           <aside className="card product-check">
@@ -1169,7 +1279,7 @@ export default function ProductDetailsPanel({
                   disabled={busy || visualAnalyzing || !assets.garmentImage?.url}
                   onClick={() => run(analyzeVisual)}
                 >
-                  {visualAnalyzing ? "正在生成补充素材参考…" : "步骤1：AI参考生成补充素材"}
+                  {visualAnalyzing ? "正在逐项定位并审核…" : "步骤1：精确识别可见素材"}
                 </button>
                 {Object.keys(aiFilled).length > 0 && (
                   <button
@@ -1189,9 +1299,17 @@ export default function ProductDetailsPanel({
               </div>
             </div>
             {visualNotice && <div className="notice">{visualNotice}</div>}
+            {currentVisualAnalysis && p.productVisualAnalysis?.missing?.length ? (
+              <details className="product-visual-missing-report">
+                <summary>查看未自动填充的素材及原因（{p.productVisualAnalysis.missing.length}）</summary>
+                <div className="check-list">
+                  {p.productVisualAnalysis.missing.map((item) => <div className="missing" key={`${item.type}-${item.label}`}><span>!</span><div><b>{item.label}</b><small>{item.reason}</small></div></div>)}
+                </div>
+              </details>
+            ) : null}
             <div className="product-detail-material-flow">
-              <div><b>1</b><span><strong>AI先生成参考</strong><small>只从产品主图真实可见区域定位、裁剪和放大，不补造图片中不存在的细节。</small></span></div>
-              <div><b>2</b><span><strong>你来人工检查与补充</strong><small>逐张确认；不准确时从产品主图重新框选，或直接上传替换。</small></span></div>
+              <div><b>1</b><span><strong>AI逐项语义定位</strong><small>先在原图找部位，再查看实际裁片做第二次语义审核；不按固定比例猜领口、袖口、下摆或面料。</small></span></div>
+              <div><b>2</b><span><strong>你来人工核对标签</strong><small>只有图片内容与槽位名称一致才确认；不准确时从产品主图重新框选，或直接上传替换。</small></span></div>
               <div><b>3</b><span><strong>确认后进入换装</strong><small>只有人工上传、人工框选或经你确认的 AI 裁图，才作为高优先级细节参考。</small></span></div>
             </div>
             <div className="product-assets-priority">
@@ -1221,16 +1339,23 @@ export default function ProductDetailsPanel({
                   )}
                   {aiFilled[field.key] && (
                     <span className={`ai-fill-badge ${aiFilled[field.key].needsReview ? "review" : ""}`}>
-                      AI裁剪 · 置信度 {Math.round((aiFilled[field.key].confidence ?? 0) * 100)}%
-                      {aiFilled[field.key].needsReview ? " · 建议确认" : ""}
+                      AI裁剪{aiFilled[field.key].needsReview ? " · 需要你确认裁剪范围" : " · 请核对裁剪范围"}
                     </span>
                   )}
                 </div>
               ))}
               </div>
             </div>
-            <details className="product-supplemental-assets" open>
-              <summary>步骤2：人工检查与补充素材 <span>{visibleSupplementalAssetFields.filter(field=>assets[field.key]?.url).length + (assets.otherMaterial?.url ? 1 : 0)} 张已上传{pendingAiReviewCount ? ` · ${pendingAiReviewCount} 张待确认` : " · 已确认素材可用于换装"}</span></summary>
+            <details className="product-supplemental-assets">
+              <summary>步骤2：人工检查与补充素材 <span>{visibleSupplementalAssetFields.filter(field=>assets[field.key]?.url).length + (assets.otherMaterial?.url ? 1 : 0)} 张已上传 · {activeDetailReferenceCount} 张已确认可参与换装{pendingAiReviewCount ? ` · ${pendingAiReviewCount} 张待确认` : ""}</span></summary>
+              {pendingAiReviewCount > 0 && (
+                <div className="detail-batch-review">
+                  <span>确认前请逐张核对“图片内容、槽位名称、识别依据”三者一致；空槽表示画面证据不足，不会自动凑图。</span>
+                  <button type="button" className="primary" disabled={busy} onClick={() => run(confirmAllAiDetails)}>
+                    确认全部已逐张核对（{pendingAiReviewCount}）
+                  </button>
+                </div>
+              )}
               <div className="product-assets-grid">
               {visibleSupplementalAssetFields.map((field) => {
                 const detailKey = isProductDetailAssetKey(field.key) ? field.key : undefined;
@@ -1251,8 +1376,9 @@ export default function ProductDetailsPanel({
                   <AssetUploadCard label={field.label} description={field.description} value={assets[field.key] || { status: "idle" }} onChange={(asset)=>run(()=>saveAsset(asset,field.key,field.name))} onDelete={assets[field.key]?.url?()=>run(()=>removeAsset(field.key)):undefined} onPreview={()=>assets[field.key]?.url&&setPreview(assets[field.key].url!)}/>
                   <div className="detail-evidence-review">
                     <span className={`ai-fill-badge ${aiPending ? "review" : evidence?.confirmed ? "confirmed" : ""}`}>{statusText}</span>
+                    {evidence?.reason && <small className="detail-evidence-reason">识别依据：{evidence.reason}</small>}
                     <div>
-                      {detailKey && aiPending && <button type="button" className="text-button" disabled={busy} onClick={()=>run(()=>confirmAiDetail(detailKey))}>确认这个细节</button>}
+                      {detailKey && aiPending && <button type="button" className="text-button" disabled={busy} onClick={()=>run(()=>confirmAiDetail(detailKey))}>确认图片与标签一致</button>}
                       {detailKey && DETAIL_CROP_KEYS.has(detailKey) && <button type="button" className="text-button" disabled={busy || !assets.garmentImage?.url} onClick={()=>openDetailCrop(detailKey,field.label)}>{evidence?.boundingBox ? "查看位置 / 重新裁剪" : "从产品主图裁剪"}</button>}
                     </div>
                   </div>
@@ -1287,7 +1413,7 @@ export default function ProductDetailsPanel({
               </div>
             </details>
             <p className="product-hint">
-              平铺图和模特参考图用于换装；细节图与面料图用于帮助模型保护商品结构和纹理。
+              已确认的细节图会逐张标注领口、袖口、下摆、印花、车线或面料职责，进入换装多图请求，并在生成后再次用于服装一致性质检；待确认的 AI 裁图不会被使用。
             </p>
           </section>
         </div>

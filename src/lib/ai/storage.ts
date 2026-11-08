@@ -11,29 +11,78 @@ import {runtimeOutputSearchDirs,runtimeOutputsDir} from "../runtime-paths";
 import {durableWriteFile} from "../durable-json";
 import {createThumbnail} from "../image-limits";
 import {readIndexedImage} from "../image-index";
+import {findRecoverableOutput} from "../output-trash-recovery";
+import {retryableImageDownloadError} from "./image-download-retry";
 
 let root=runtimeOutputsDir();
 export function updateOutputRoot(next:string){root=path.resolve(next)}
 export function outputPath(sku:string,folder:string,file:string){const target=path.resolve(root,...outputSegments(sku,folder,file));if(!target.startsWith(root+path.sep))throw new Error("非法输出路径");return target}
-export async function saveOutput(sku:string,folder:string,file:string,data:Buffer){let segments=outputSegments(sku,folder,file),p=path.resolve(root,...segments);if(!p.startsWith(root+path.sep))throw new Error("非法输出路径");await fs.mkdir(path.dirname(p),{recursive:true});try{await fs.access(p);const parsed=path.parse(segments.at(-1)||"image.jpg"),versioned=`${parsed.name}_v${Date.now()}-${crypto.randomUUID().slice(0,8)}${parsed.ext||".jpg"}`;segments=[...segments.slice(0,-1),versioned];p=path.resolve(root,...segments)}catch{}await durableWriteFile(p,data);return `/api/files/${segments.map(encodeURIComponent).join("/")}`}
+export async function saveOutput(sku:string,folder:string,file:string,data:Buffer){
+  const segments=outputSegments(sku,folder,file),parsed=path.parse(segments.at(-1)||"image.jpg");
+  // 即使旧文件已被清空，也不能复用它的 URL，否则浏览器会继续展示旧图。
+  const suffix=`_v${Date.now()}-${crypto.randomUUID()}${parsed.ext||".jpg"}`;
+  segments[segments.length-1]=`${parsed.name.slice(0,Math.max(1,80-suffix.length))}${suffix}`;
+  const target=path.resolve(root,...segments);
+  if(!target.startsWith(root+path.sep))throw new Error("非法输出路径");
+  await fs.mkdir(path.dirname(target),{recursive:true});
+  await durableWriteFile(target,data);
+  return `/api/files/${segments.map(encodeURIComponent).join("/")}`;
+}
 export async function saveProductAnalysisTemporary(projectId:string,file:string,data:Buffer){const segments=[".cache","product-analysis",safeSegment(projectId),safeSegment(file)],p=path.resolve(root,...segments);if(!p.startsWith(root+path.sep))throw new Error("非法临时文件路径");await fs.mkdir(path.dirname(p),{recursive:true});await durableWriteFile(p,data);return `/api/files/${segments.map(encodeURIComponent).join("/")}`}
 export async function clearProductAnalysisTemporary(projectId:string){const target=path.resolve(root,".cache","product-analysis",safeSegment(projectId));if(!target.startsWith(root+path.sep))throw new Error("非法临时文件路径");await fs.rm(target,{recursive:true,force:true})}
-export async function readOutput(parts:string[]){if(!isSafeStoredPath(parts))throw new Error("非法文件路径");for(const directory of runtimeOutputSearchDirs()){const p=path.resolve(directory,...parts);if(!p.startsWith(directory+path.sep))throw new Error("非法文件路径");try{const data=await fs.readFile(p);if(path.resolve(directory)!==path.resolve(root)){const migrated=path.resolve(root,...parts);if(migrated.startsWith(root+path.sep))await durableWriteFile(migrated,data).catch(()=>{})}return data}catch(error){if((error as NodeJS.ErrnoException).code!=="ENOENT")throw error}}throw new Error("图片文件不存在或保存位置已失效")}
+export async function readOutput(parts:string[]){
+  if(!isSafeStoredPath(parts))throw new Error("非法文件路径");
+  const searchDirs=runtimeOutputSearchDirs();
+  for(const directory of searchDirs){
+    const p=path.resolve(directory,...parts);
+    if(!p.startsWith(directory+path.sep))throw new Error("非法文件路径");
+    try{
+      const data=await fs.readFile(p);
+      if(path.resolve(directory)!==path.resolve(root)){
+        const migrated=path.resolve(root,...parts);
+        if(migrated.startsWith(root+path.sep))await durableWriteFile(migrated,data).catch(()=>{});
+      }
+      return data;
+    }catch(error){if((error as NodeJS.ErrnoException).code!=="ENOENT")throw error}
+  }
+  const recoverable=await findRecoverableOutput(searchDirs,parts);
+  if(recoverable){
+    const data=await fs.readFile(recoverable),restored=path.resolve(root,...parts);
+    if(restored.startsWith(root+path.sep))await durableWriteFile(restored,data).catch(()=>{});
+    return data;
+  }
+  throw new Error("图片文件不存在或保存位置已失效");
+}
+export async function storedOutputExists(url:string){
+  const prefix="/api/files/";
+  if(!url.startsWith(prefix))return true;
+  let parts:string[];
+  try{parts=url.slice(prefix.length).split("/").map(decodeURIComponent)}catch{return false}
+  if(!isSafeStoredPath(parts))return false;
+  for(const directory of runtimeOutputSearchDirs()){
+    const file=path.resolve(directory,...parts);
+    if(!file.startsWith(directory+path.sep))continue;
+    try{await fs.access(file);return true}catch(error){if((error as NodeJS.ErrnoException).code!=="ENOENT")throw error}
+  }
+  return Boolean(await findRecoverableOutput(runtimeOutputSearchDirs(),parts));
+}
 export async function readImageDerivative(parts:string[],kind:"preview"|"thumbnail",width:number){
-  const safeWidth=Math.round(width),hash=crypto.createHash("sha256").update(parts.join("/")).digest("hex");
+  // 先读取正式原图，再按内容生成缓存键。旧缓存不得掩盖原图更新或丢失。
+  const source=await readOutput(parts);
+  const safeWidth=Math.round(width),hash=crypto.createHash("sha256").update(source).digest("hex");
   const target=path.resolve(root,".cache","derivatives",`${hash}-${kind}-${safeWidth}.jpg`);
   if(!target.startsWith(root+path.sep))throw new Error("非法图片缓存路径");
   try{return await fs.readFile(target)}catch(error){if((error as NodeJS.ErrnoException).code!=="ENOENT")throw error}
-  const source=await readOutput(parts);
   const generated=await createThumbnail(source,safeWidth,kind==="preview"?86:76);
   await fs.mkdir(path.dirname(target),{recursive:true});
   await durableWriteFile(target,generated).catch(()=>{});
   return generated;
 }
 const MAX_DOWNLOAD_BYTES=30*1024*1024;
-async function assertPublicRemoteUrl(raw:string){
+async function assertPublicRemoteUrl(raw:string,trustedHostname?:string){
   const url=validateRemoteImageUrl(raw),hostname=url.hostname.replace(/^\[|\]$/g,"");
-  if(!/^\d+\.\d+\.\d+\.\d+$/.test(hostname)&&!hostname.includes(":")){
+  const trusted=Boolean(trustedHostname&&hostname.toLowerCase()===trustedHostname.trim().toLowerCase());
+  if(!trusted&&!/^\d+\.\d+\.\d+\.\d+$/.test(hostname)&&!hostname.includes(":")){
     const addresses=await lookup(hostname,{all:true,verbatim:true}).catch(()=>{throw new Error("无法解析模型图片地址")});
     const unsafe=addresses.some(item=>isPrivateAddress(item.address)&&!isProxySyntheticAddress(item.address));
     if(!addresses.length||unsafe)throw new Error("模型图片地址解析到了本机或内网");
@@ -53,12 +102,11 @@ async function readLimited(response:Response){
   }catch(error){await reader.cancel().catch(()=>{});throw error}
   return Buffer.concat(chunks.map(chunk=>Buffer.from(chunk)),total);
 }
-export async function downloadImage(raw:string,signal?:AbortSignal,_trustedHostname?:string){
-  void _trustedHostname;
+async function downloadImageOnce(raw:string,signal?:AbortSignal,trustedHostname?:string){
   let current=raw;
   const requestSignal=signal?AbortSignal.any([signal,AbortSignal.timeout(timeout())]):AbortSignal.timeout(timeout());
   for(let redirect=0;redirect<=5;redirect++){
-    const url=await assertPublicRemoteUrl(current);
+    const url=await assertPublicRemoteUrl(current,trustedHostname);
     const response=await fetch(url,{signal:requestSignal,redirect:"manual",headers:{Accept:"image/jpeg,image/png,image/webp"}});
     if([301,302,303,307,308].includes(response.status)){
       const location=response.headers.get("location");if(!location)throw new Error("模型图片跳转地址缺失");
@@ -69,6 +117,19 @@ export async function downloadImage(raw:string,signal?:AbortSignal,_trustedHostn
     return {buffer:await readLimited(response),mime};
   }
   throw new Error("模型图片地址跳转次数过多");
+}
+export async function downloadImage(raw:string,signal?:AbortSignal,trustedHostname?:string){
+  let lastError:unknown;
+  for(let attempt=1;attempt<=3;attempt++){
+    try{return await downloadImageOnce(raw,signal,trustedHostname)}catch(error){
+      lastError=error;
+      // 这里只重复下载同一个服务商结果 URL，不会再次调用图片生成模型。
+      // 用户主动取消、地址校验失败以及确定性的 4xx 均不重复请求。
+      if(signal?.aborted||attempt===3||!retryableImageDownloadError(error))throw error;
+      await new Promise(resolve=>setTimeout(resolve,attempt*400));
+    }
+  }
+  throw lastError;
 }
 /**
  * 仅供服务端已经完成 URL 路径校验的固定官方资源域名使用。
@@ -103,8 +164,8 @@ export async function localImage(url:string){
 }
 export const toDataUrl=(b:Buffer,mime="image/jpeg")=>`data:${mime};base64,${b.toString("base64")}`;
 export async function moveProjectToTrash(sku:string,projectId:string){const source=path.resolve(root,safeSegment(sku));try{await fs.access(source)}catch{return false}const trash=path.resolve(root,".trash",`${safeSegment(projectId)}-${Date.now()}`);await fs.mkdir(path.dirname(trash),{recursive:true});await fs.rename(source,trash);return true}
-export async function moveFileToTrash(url:string,projectId:string){const prefix="/api/files/";if(!url.startsWith(prefix))return false;const parts=url.slice(prefix.length).split("/").map(decodeURIComponent);if(parts.some(x=>x!==safeSegment(x)))throw new Error("非法文件路径");const source=path.resolve(root,...parts),target=path.resolve(root,".trash",`${safeSegment(projectId)}-${Date.now()}`,...parts.slice(1));if(!source.startsWith(root+path.sep))throw new Error("非法文件路径");await fs.mkdir(path.dirname(target),{recursive:true});await fs.rename(source,target).catch(()=>{});return true}
-export async function moveFilesToTrashStrict(urls:string[],projectId:string){const prefix="/api/files/",batch=`${safeSegment(projectId)}-${Date.now()}-${Math.random().toString(36).slice(2,8)}`,moved:{source:string;target:string}[]=[];try{for(const url of [...new Set(urls)]){if(!url.startsWith(prefix))throw new Error("只能清理工作台持久化素材");const parts=url.slice(prefix.length).split("/").map(decodeURIComponent);if(!isSafeStoredPath(parts))throw new Error("非法素材路径");const source=path.resolve(root,...parts),target=path.resolve(root,".trash",batch,...parts);if(!source.startsWith(root+path.sep)||!target.startsWith(root+path.sep))throw new Error("非法素材路径");try{await fs.access(source)}catch(error){if((error as NodeJS.ErrnoException).code==="ENOENT")continue;throw error}await fs.mkdir(path.dirname(target),{recursive:true});await fs.rename(source,target);moved.push({source,target})}return moved.length}catch(error){for(const item of moved.reverse()){await fs.mkdir(path.dirname(item.source),{recursive:true}).catch(()=>{});await fs.rename(item.target,item.source).catch(()=>{})}throw new Error(`清理素材文件失败：${error instanceof Error?error.message:"文件系统错误"}`)}}
+export async function moveFileToTrash(url:string,projectId:string){const prefix="/api/files/";if(!url.startsWith(prefix))return false;const parts=url.slice(prefix.length).split("/").map(decodeURIComponent);if(parts.some(x=>x!==safeSegment(x)))throw new Error("非法文件路径");const batch=path.resolve(root,".trash",`${safeSegment(projectId)}-${Date.now()}`),source=path.resolve(root,...parts),target=path.resolve(batch,...parts.slice(1));if(!source.startsWith(root+path.sep))throw new Error("非法文件路径");await fs.mkdir(path.dirname(target),{recursive:true});let moved=false;await fs.rename(source,target).then(()=>{moved=true}).catch(()=>{});if(moved)await durableWriteFile(path.join(batch,".intentional-delete"),Buffer.from(new Date().toISOString())).catch(()=>{});return moved}
+export async function moveFilesToTrashStrict(urls:string[],projectId:string){const prefix="/api/files/",batch=`${safeSegment(projectId)}-${Date.now()}-${Math.random().toString(36).slice(2,8)}`,batchPath=path.resolve(root,".trash",batch),moved:{source:string;target:string}[]=[];try{for(const url of [...new Set(urls)]){if(!url.startsWith(prefix))throw new Error("只能清理工作台持久化素材");const parts=url.slice(prefix.length).split("/").map(decodeURIComponent);if(!isSafeStoredPath(parts))throw new Error("非法素材路径");const source=path.resolve(root,...parts),target=path.resolve(batchPath,...parts);if(!source.startsWith(root+path.sep)||!target.startsWith(root+path.sep))throw new Error("非法素材路径");try{await fs.access(source)}catch(error){if((error as NodeJS.ErrnoException).code==="ENOENT")continue;throw error}await fs.mkdir(path.dirname(target),{recursive:true});await fs.rename(source,target);moved.push({source,target})}if(moved.length)await durableWriteFile(path.join(batchPath,".intentional-delete"),Buffer.from(new Date().toISOString()));return moved.length}catch(error){for(const item of moved.reverse()){await fs.mkdir(path.dirname(item.source),{recursive:true}).catch(()=>{});await fs.rename(item.target,item.source).catch(()=>{})}throw new Error(`清理素材文件失败：${error instanceof Error?error.message:"文件系统错误"}`)}}
 export async function movePoseLibraryFileToTrash(url:string){
   const prefix="/api/files/";if(!url.startsWith(prefix))throw new Error("只能清理工作台姿势库文件");
   const parts=url.slice(prefix.length).split("/").map(decodeURIComponent);

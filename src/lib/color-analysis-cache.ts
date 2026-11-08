@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { runtimeDataDir } from "./runtime-paths";
 
-const CACHE_VERSION = "color-analysis-v2";
+const CACHE_VERSION = "color-analysis-v6-count-audit";
 const cacheDir = () => path.join(runtimeDataDir(), "color-analysis-cache");
 
 export function colorAnalysisCacheKey(

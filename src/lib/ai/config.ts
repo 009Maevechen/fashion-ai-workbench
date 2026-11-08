@@ -1,12 +1,12 @@
 import "server-only";
-import {DEFAULT_SEEDREAM_MODEL} from "./provider-contracts";
+import {DEFAULT_FASHN_TRYON_MODEL,DEFAULT_SEEDREAM_MODEL} from "./provider-contracts";
 import type { GenerationMode, WorkflowType } from "./types";
 
 type ModelChoice={provider:string;model:string};
 export function getModel(workflow:WorkflowType, mode:GenerationMode):ModelChoice {
   if(workflow==="tryon"){
     if(process.env.TRYON_PROVIDER==="custom")return {provider:"custom",model:customModel("TRYON")};
-    if(mode==="quality")return {provider:"fashn",model:process.env.FASHN_TRYON_MODEL||"tryon-max"};
+    if(mode==="quality")return {provider:"fashn",model:process.env.FASHN_TRYON_MODEL||DEFAULT_FASHN_TRYON_MODEL};
     if((process.env.TRYON_PROVIDER||"bfl")==="volcengine")return {provider:"volcengine",model:seedream()};
     return {provider:"bfl",model:"FLUX Virtual Try-On"};
   }

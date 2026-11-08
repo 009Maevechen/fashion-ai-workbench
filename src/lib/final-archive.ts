@@ -9,6 +9,7 @@ import { imageSha256, upsertManifestImage, type ManifestImage } from "./manifest
 import { confirmedColorResults } from "./recolor-collection";
 import { normalizedColorName } from "./color-sets";
 import {durableWriteFile} from "./durable-json";
+import {originalColorImages} from "./final-package";
 
 /** 清理 Windows 非法字符，保留中文、字母、数字、下划线、连字符、点。 */
 export function readableSegment(value: string): string {
@@ -51,12 +52,12 @@ export function collectFinalEntries(project: Project, jobs: Job[]): ArchiveEntry
       }
     }
     // 原色（确认的姿势图）也纳入最终成品
-    for (const [index, url] of (project.confirmedPoseImages || []).entries()) {
+    for (const [index, url] of originalColorImages(project).entries()) {
       if (!url) continue;
       entries.push({ url, color: "原色", poseIndex: index + 1 });
     }
   } else {
-    for (const [index, url] of (project.confirmedPoseImages || []).entries()) {
+    for (const [index, url] of originalColorImages(project).entries()) {
       if (!url) continue;
       entries.push({ url, color: "原色", poseIndex: index + 1 });
     }
@@ -85,8 +86,8 @@ export async function archiveFinalDeliverables(
     let buffer: Buffer;
     try {
       buffer = await localImage(entry.url);
-    } catch {
-      continue;
+    } catch (error) {
+      throw new Error(`交付图片不可读取：${error instanceof Error ? error.message : "文件读取失败"}`);
     }
     const base = `${sku}_${productName}_${entry.color}_姿势${String(entry.poseIndex).padStart(2, "0")}`;
     const extension = /\.(png|webp)$/i.exec(entry.url)?.[0].toLowerCase() || ".jpg";

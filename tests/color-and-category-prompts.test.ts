@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { tryonPrompt } from "../src/lib/ai/prompts/tryon";
 import { recolorPrompt } from "../src/lib/ai/prompts/recolor";
-import { recolorAreaForProductType } from "../src/lib/recolor-scope";
+import { recolorAreaForProductType, recolorScopeAreaForDisplay, resolveRecolorArea } from "../src/lib/recolor-scope";
 
 test("换装提示词明确包含必选服装类目", () => {
   const prompt = tryonPrompt("连衣裙", "印花长裙", "保持裙摆");
@@ -71,9 +71,14 @@ test("换装严格隔离双图职责且只允许修改服装区域", () => {
     prompt,
     /结果不得混入第二件服装的颜色、图案、面料或任何局部设计/,
   );
+  assert.match(prompt, /波点与重复图案拓扑锁定/);
+  assert.match(prompt, /波点尤其要保持直径/);
+  assert.match(prompt, /横向与纵向间距、行列关系、疏密度和排列节奏/);
+  assert.match(prompt, /不得借用其他颜色款的图案密度/);
+  assert.match(prompt, /随机增点、漏点、并点/);
 });
 
-test("普通复色只映射主体色并让扣子继承原款", () => {
+test("复色按可见部位映射且未识别的扣子继承原款", () => {
   const prompt = recolorPrompt(
     "裙子",
     "焦糖色",
@@ -86,17 +91,18 @@ test("普通复色只映射主体色并让扣子继承原款", () => {
   );
   assert.match(prompt, /同款不同色默认规则/);
   assert.match(prompt, /第1张图片.*颜色区域布局的唯一基础底图/);
-  assert.match(prompt, /普通款只负责提供主体颜色/);
-  assert.match(prompt, /扣子、纽扣和统一五金颜色始终继承第1张图/);
+  assert.match(prompt, /提供主体、领口、袖口、下摆、门襟、包边/);
+  assert.match(prompt, /扣子、纽扣和五金只有在参考图明确显示与主体不同且已进入部位颜色映射时才按对应颜色修改/);
   assert.match(prompt, /先锁布局，再映射颜色/);
   assert.match(prompt, /口袋、条纹、拼接、扣子、印花、包边/);
   assert.match(prompt, /#C8A06A/);
-  assert.match(prompt, /普通款不单独识别或改动边饰、扣子与五金颜色/);
+  assert.match(prompt, /全部可染色服装面料区域必须统一/);
+  assert.match(prompt, /纽扣、拉链、金属件等非布料材质自身颜色/);
   assert.match(
     prompt,
     /当前颜色款按同款不同色处理，所有结构与第一张图完全一致/,
   );
-  assert.match(prompt, /面料类别、织法、纹理、光泽、厚薄和垂感/);
+  assert.match(prompt, /面料类别、织法结构、纹理几何、厚薄与垂感/);
   assert.match(prompt, /禁止裁剪服装 · 最高优先规则/);
   assert.match(prompt, /只能扩展背景，绝对不能裁切人物或服装/);
   assert.match(prompt, /服装所有可见边缘均未被新画面边界裁掉/);
@@ -107,6 +113,10 @@ test("普通复色只映射主体色并让扣子继承原款", () => {
   assert.match(prompt, /不得在服装或整张画面叠加灰雾/);
   assert.match(prompt, /曝光、白平衡、对比度、黑位/);
   assert.match(prompt, /目标色本身是灰色/);
+  assert.match(prompt, /每个颜色款都是独立配色方案/);
+  assert.match(prompt, /当前款未启用复杂局部配色/);
+  assert.match(prompt, /当前颜色款独立设计档案/);
+  assert.match(prompt, /当前颜色款独立材质档案/);
 });
 
 test("复色区域由商品类型锁定，上衣不得改动下装", () => {
@@ -171,6 +181,9 @@ test("所有复色模式强制同款不同色，参考图不得授权局部改�
   );
   assert.match(uniform, /同款不同色默认规则/);
   assert.match(uniform, /默认只允许改变对应服装区域的颜色/);
+  assert.match(uniform, /布质口袋及口袋盖/);
+  assert.match(uniform, /白色口袋盖、白边.*仍然存在即为失败/);
+  assert.match(uniform, /只保留纽扣、拉链、金属件/);
   const perVariant = recolorPrompt(
     "上衣",
     "黑色",
@@ -241,8 +254,9 @@ test("复色款式以底图为唯一依据，颜色以参考图为主要依据",
     ],
   );
   assert.match(prompt, /第1张图始终负责款式结构和区域布局/);
-  assert.match(prompt, /名称和 HEX 只能辅助命名/);
-  assert.match(prompt, /冲突时以当前新参考图可见固有色为准/);
+  assert.match(prompt, /完成校准后的 #FF0000 为固有色目标/);
+  assert.match(prompt, /参考图继续负责判断自然光影和局部配色/);
+  assert.match(prompt, /不得把曝光、阴影或白平衡偏色重新覆盖该目标/);
   assert.match(prompt, /主体=橄榄绿\(#556B2F\)/);
   assert.match(prompt, /侧条纹=白色\(#FFFFFF\)/);
   assert.doesNotMatch(prompt, /颜色名称就是生成规则/);
@@ -321,9 +335,42 @@ test("单独上传的当前颜色款参考图拥有绝对优先级", () => {
     {},
     "independent",
   );
-  assert.match(prompt, /新独立参考图 = 唯一颜色标准/);
+  assert.match(prompt, /当前颜色款独立档案 = 唯一颜色标准/);
   assert.match(prompt, /历史独立图、旧共享图/);
   assert.match(prompt, /不得借用、平均、融合或回退/);
+});
+
+test("人工取色后独立参考图不得把主体改回旧识别色", () => {
+  const prompt = recolorPrompt(
+    "上衣",
+    "墨绿色",
+    "#234B36",
+    [],
+    "",
+    false,
+    "",
+    "",
+    [],
+    "",
+    "",
+    "perVariant",
+    [],
+    false,
+    0,
+    "none",
+    "visible_only",
+    "",
+    "same_style",
+    [],
+    0,
+    { mainBody: "#234B36", 刺绣: "#F4E9D3" },
+    "independent",
+    "selected",
+  );
+  assert.match(prompt, /人工主体色 \+ 当前颜色款独立档案/);
+  assert.match(prompt, /用户人工取色\/改色是主体色唯一标准/);
+  assert.match(prompt, /参考图旧主体色、旧标题、历史色卡和旧结果全部失效/);
+  assert.match(prompt, /主体身片只能使用人工选定的“墨绿色”（#234B36）/);
 });
 
 test("没有新独立图时简单款人工基本色可覆盖共享照片色差", () => {
@@ -368,4 +415,38 @@ test("没有新独立图时简单款人工基本色可覆盖共享照片色差",
   assert.match(prompt, /禁止复制参考图的角度、褶皱、裁切、轮廓或摆放方式/);
   assert.match(prompt, /下摆米白条纹=#E8E4D8/);
   assert.match(prompt, /下摆酒红条纹=#7A2E3A/);
+});
+
+test("所有商品类型都可自选上半身、下半身或整套，未选或无效时回到该类型默认范围", () => {
+  assert.equal(resolveRecolorArea("套装", "上衣"), "上衣");
+  assert.equal(resolveRecolorArea("套装", "下装"), "下装");
+  assert.equal(resolveRecolorArea("套装", "整套服装"), "整套服装");
+  assert.equal(resolveRecolorArea("套装", undefined), "整套服装");
+  assert.equal(resolveRecolorArea("套装", "随便写"), "整套服装");
+  // 非套装类型也能改范围，不再被商品类型锁死。
+  assert.equal(resolveRecolorArea("上衣", "整套服装"), "整套服装");
+  assert.equal(resolveRecolorArea("上衣", "下装"), "下装");
+  assert.equal(resolveRecolorArea("裤装", "上衣"), "上衣");
+  assert.equal(resolveRecolorArea("裤装", "整套服装"), "整套服装");
+  // 未选择、无效值、或选了本类型默认的具体区域时，仍落在该类型的默认范围。
+  assert.equal(resolveRecolorArea("上衣", undefined), "上衣");
+  assert.equal(resolveRecolorArea("上衣", "随便写"), "上衣");
+  assert.equal(resolveRecolorArea("上衣", "裤子"), "上衣");
+  assert.equal(resolveRecolorArea("裤装", undefined), "裤子");
+  assert.equal(resolveRecolorArea("裤装", "裤子"), "裤子");
+  assert.equal(resolveRecolorArea("半身裙", "裙子"), "裙子");
+  // 裤子、裙子是默认区域，界面上归入“下半身”高亮。
+  assert.equal(recolorScopeAreaForDisplay("裤子"), "下装");
+  assert.equal(recolorScopeAreaForDisplay("裙子"), "下装");
+  assert.equal(recolorScopeAreaForDisplay("上衣"), "上衣");
+  assert.equal(recolorScopeAreaForDisplay("整套服装"), "整套服装");
+  assert.equal(recolorScopeAreaForDisplay("随便写"), undefined);
+  const whole = recolorPrompt("整套服装", "浅灰色", "#B8B8B8", [], "");
+  assert.match(whole, /【整套同时复色】/);
+  assert.match(whole, /不得只改其中一件而让另一件保留原色/);
+  const lower = recolorPrompt("下装", "浅灰色", "#B8B8B8", [], "");
+  assert.match(lower, /【只复色下半身】/);
+  assert.match(lower, /绝对不得改色的其他服饰：上衣、内搭、外套/);
+  const upper = recolorPrompt("上衣", "浅灰色", "#B8B8B8", [], "");
+  assert.doesNotMatch(upper, /【整套同时复色】/);
 });

@@ -1,10 +1,24 @@
 type ImageResult={temporaryImageUrl?:string;imageBase64?:string;mimeType:string};
 
+/**
+ * 整段字符串是否只由 Base64 字符和空白组成。图片 Base64 动辄几 MB，用 /^[...]{100,}$/ 这类正则整段匹配
+ * 在 V8 里超过约 4–8MB 会抛出 “Maximum call stack size exceeded”，所以改成逐字符扫描，长度不受限。
+ */
+function isBase64Text(value:string,start=0){
+  if(value.length-start<1)return false;
+  for(let index=start;index<value.length;index++){
+    const code=value.charCodeAt(index);
+    const ok=(code>=65&&code<=90)||(code>=97&&code<=122)||(code>=48&&code<=57)||code===43||code===47||code===61||code===32||code===9||code===10||code===13||code===12||code===11;
+    if(!ok)return false;
+  }
+  return true;
+}
+const DATA_URL_PREFIX=/^data:(image\/(?:png|jpeg|webp));base64,/i;
 function fromString(value:string):ImageResult|undefined{
-  if(/^https?:\/\//i.test(value))return {temporaryImageUrl:value,mimeType:"image/jpeg"};
-  const data=value.match(/^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=\s]+)$/i);
-  if(data)return {imageBase64:data[2].replace(/\s/g,""),mimeType:data[1].toLowerCase()};
-  if(/^[A-Za-z0-9+/=\s]{100,}$/.test(value))return {imageBase64:value.replace(/\s/g,""),mimeType:"image/png"};
+  if(/^https?:\/\//i.test(value.slice(0,12)))return {temporaryImageUrl:value,mimeType:"image/jpeg"};
+  const prefix=DATA_URL_PREFIX.exec(value.slice(0,64));
+  if(prefix&&isBase64Text(value,prefix[0].length))return {imageBase64:value.slice(prefix[0].length).replace(/\s/g,""),mimeType:prefix[1].toLowerCase()};
+  if(value.length>=100&&isBase64Text(value))return {imageBase64:value.replace(/\s/g,""),mimeType:"image/png"};
 }
 function walk(value:unknown,depth=0):ImageResult|undefined{
   if(depth>8||value===null||value===undefined)return;

@@ -1,5 +1,7 @@
 import type { TargetColor } from "./db";
 import type { RecolorStructureMode } from "./recolor-structure";
+import { hasSpecialSurfaceFinish } from "./surface-finish";
+import {sharedStripeRecolorRule} from "./color-shared-base";
 import {
   buildColorMap,
   isCurrentColorVariantAnalysis,
@@ -8,6 +10,7 @@ import {
   isComplexColorway,
   normalizedColorName,
   selectedRecolorMainColor,
+  unifyColorMapToMainColor,
 } from "./color-sets";
 
 export type RecolorReferenceMode = "independent" | "shared" | "selected";
@@ -62,9 +65,18 @@ export function resolveRecolorReferenceEvidence(
   color: TargetColor | undefined,
   sharedCrop?: string,
 ): RecolorReferenceEvidence {
-  const activeIndependent = activeIndependentReference(color);
+  // 用户取色后的“统一单色”模式不再提供参考图；但带金箔、涂层等特殊表面工艺的款式
+  // 必须继续让模型看到参考图，否则材质只剩一句文字，会被画成普通纯色布。
+  const keepsSpecialFinish = hasSpecialSurfaceFinish(color?.materialFeatures);
+  const uniformOverride =
+    color?.colorSelectionMode === "uniform_override" && !keepsSpecialFinish;
+  const activeIndependent = uniformOverride
+    ? undefined
+    : activeIndependentReference(color);
   const hasIndependent = Boolean(activeIndependent);
-  const images = hasIndependent
+  const images = uniformOverride
+    ? []
+    : hasIndependent
     ? [activeIndependent!.path]
     : [color?.cropImage || sharedCrop].filter((image): image is string =>
         Boolean(image),
@@ -76,12 +88,13 @@ export function resolveRecolorReferenceEvidence(
   );
   const profile =
     hasIndependent && hasCurrentAnalysis ? color?.colorProfile : undefined;
-  // 有新的独立参考图时，它就是当前款唯一颜色事实，旧色卡不得覆盖它。
-  const selectedMain = hasIndependent
-    ? undefined
-    : selectedRecolorMainColor(color);
+  // 用户人工取色/改色永远是主体色最高优先级。
+  // 独立参考图仍负责刺绣、包边、条纹等局部配色与位置，但不得把主体改回旧识别色。
+  const selectedMain = selectedRecolorMainColor(color);
   const selectedMainName = selectedMain?.name || "";
   const selectedMainHex = selectedMain?.hex || "";
+  const sharedStripeRule=!hasIndependent&&color&&(!selectedMain||selectedMainHex===color.sharedBase?.hex.toUpperCase())?sharedStripeRecolorRule(color):"";
+  const sharedStripeHex=sharedStripeRule?color!.sharedBase!.hex.toUpperCase():"";
   const mainColorAuthority = selectedMain ? "selected" : "reference";
   const independentObservations = hasCurrentAnalysis
     ? unique([
@@ -93,6 +106,7 @@ export function resolveRecolorReferenceEvidence(
   const structureMode: RecolorStructureMode = "same_style";
   const structureDifferences: string[] = [];
   const requiresImageReference =
+    !uniformOverride &&
     !images.length && Boolean(color && isComplexColorway(color));
   const mode: RecolorReferenceMode = hasIndependent
     ? "independent"
@@ -101,8 +115,8 @@ export function resolveRecolorReferenceEvidence(
       : "selected";
 
   const sharedReferenceColorMap: Record<string, string> = {};
-  if (!hasIndependent && images.length && !selectedMain) {
-    const main = color?.hex?.trim() || color?.baseHex?.trim();
+  if (!hasIndependent && images.length && (!selectedMain || sharedStripeRule)) {
+    const main = sharedStripeHex || color?.hex?.trim() || color?.baseHex?.trim();
     if (main) sharedReferenceColorMap.mainBody = main.toUpperCase();
     const seen = new Map<string, number>();
     for (const region of color?.colorRegions || []) {
@@ -119,25 +133,36 @@ export function resolveRecolorReferenceEvidence(
     mode,
     images,
     primaryImage: images[0],
-    promptColorName: hasIndependent
-      ? profile?.primaryColor || "以当前唯一参考图为准"
-      : selectedMainName ||
-        (images.length ? "当前参考图主体色" : normalizedColorName(color || { name: "" })) ||
-        "",
-    promptHex: hasIndependent
-      ? profile?.primaryHex || ""
-      : selectedMainHex || color?.hex || color?.baseHex || "",
+    promptColorName:
+      selectedMainName || (sharedStripeRule?color!.name:"") ||
+      (hasIndependent
+        ? profile?.primaryColor || "以当前唯一参考图为准"
+        : (images.length
+            ? "当前参考图主体色"
+            : normalizedColorName(color || { name: "" })) || ""),
+    promptHex:
+      selectedMainHex || sharedStripeHex ||
+      (hasIndependent
+        ? profile?.primaryHex || ""
+        : color?.hex || color?.baseHex || ""),
     colorMap:
       hasIndependent && hasCurrentAnalysis
-        ? buildColorMap(profile)
+        ? buildColorMap(profile, selectedMain)
         : selectedMain
           ? {
+              ...(sharedStripeRule ? sharedReferenceColorMap : {}),
+              // 和主体同色的部位（条纹、领口、袖口、下摆）跟着用户选定的主色，不再留着识别时的另一个深浅。
+              ...unifyColorMapToMainColor(
+                color?.colorMap,
+                selectedMainHex,
+                color?.baseHex || color?.hex,
+              ),
               mainBody: selectedMainHex || selectedMainName,
             }
           : sharedReferenceColorMap,
     designDetails: hasIndependent
       ? independentObservations
-      : color?.designDetails || [],
+      : [...(color?.designDetails || []),...(sharedStripeRule?[sharedStripeRule]:[])],
     materialFeatures: hasIndependent
       ? profile?.fabricAppearance || ""
       : color?.materialFeatures || "",

@@ -7,6 +7,7 @@ const fsp=require("node:fs/promises");
 const net=require("node:net");
 const path=require("node:path");
 const {PRODUCT_SYSTEMS,productSystemById,productSearchUrl}=require("./product-systems.cjs");
+const {createSheinReferenceFinder}=require("./shein-references.cjs");
 
 app.setName("AI服装工作台");
 if(process.platform==="win32"){
@@ -19,7 +20,9 @@ if(process.platform==="win32"){
 }
 if(!app.requestSingleInstanceLock())app.quit();
 let mainWindow=null,serverProcess=null,serverPort=null,quitting=false;
+let bundledRelease=null;
 const productSystemWindows=new Map();
+const sheinReferenceFinder=createSheinReferenceFinder(BrowserWindow);
 let recoveredLaunch=false;
 const workbenchPrefixes=["/workbench","/projects/","/history","/libraries/","/settings"];
 
@@ -35,8 +38,9 @@ async function markDesktopSession(state){const file=path.join(directories().sett
 function findFreePort(){return new Promise((resolve,reject)=>{const socket=net.createServer();socket.unref();socket.on("error",reject);socket.listen(0,"127.0.0.1",()=>{const address=socket.address();socket.close(()=>resolve(address.port))})})}
 async function getProviderSecret(){
   const file=path.join(directories().settings,"provider-secret.bin");
-  try{return safeStorage.decryptString(await fsp.readFile(file))}catch{
-    if(!safeStorage.isEncryptionAvailable())throw new Error("Windows 安全存储不可用，无法安全保存 API Key");
+  try{return safeStorage.decryptString(await fsp.readFile(file))}catch(error){
+    if(error?.code!=="ENOENT")throw new Error("系统安全存储无法解密现有主密钥；为保护已保存的 API Key，工作台不会自动覆盖主密钥。请检查 macOS 钥匙串访问权限或恢复原工作台身份");
+    if(!safeStorage.isEncryptionAvailable())throw new Error("系统安全存储不可用，无法安全保存 API Key");
     const secret=crypto.randomBytes(32).toString("base64");await fsp.writeFile(file,safeStorage.encryptString(secret),{mode:0o600});return secret;
   }
 }
@@ -46,6 +50,15 @@ const runtimeRoot=()=>{
   const local=path.join(app.getAppPath(),"desktop-runtime");
   return local;
 };
+function verifyBundledRelease(root){
+  const file=path.join(root,"release.json");
+  if(!fs.existsSync(file))throw new Error("运行文件缺少版本标识，请重新安装最新版工作台");
+  const release=JSON.parse(fs.readFileSync(file,"utf8"));
+  if(release.appVersion!==app.getVersion())throw new Error(`工作台版本混用：程序为 ${app.getVersion()}，运行文件为 ${release.appVersion}。请重新安装最新版工作台。`);
+  if(!/^V\d{3}$/.test(String(release.releaseLabel||""))||!String(release.workflowRuntimeVersion||"").includes(String(release.releaseLabel).toLowerCase()))throw new Error("工作流版本标识无效，请重新安装最新版工作台");
+  bundledRelease=release;
+  return release;
+}
 function readWindowState(){try{const value=JSON.parse(fs.readFileSync(path.join(directories().settings,"window-state.json"),"utf8"));return {width:Math.max(1080,Number(value.width)||1440),height:Math.max(720,Number(value.height)||920),...(Number.isFinite(value.x)&&Number.isFinite(value.y)?{x:value.x,y:value.y}:{})}}catch{return {width:1440,height:920}}}
 async function saveWindowState(){if(!mainWindow||mainWindow.isDestroyed()||mainWindow.isMinimized())return;const bounds=mainWindow.isMaximized()?mainWindow.getNormalBounds():mainWindow.getBounds();await durableJson(path.join(directories().settings,"window-state.json"),bounds)}
 function waitForListeningPort(port,timeoutMs=45000){
@@ -56,7 +69,7 @@ async function startServer(){
   if(process.env.ELECTRON_DEV_URL)return process.env.ELECTRON_DEV_URL;
   if(serverProcess)return `http://127.0.0.1:${serverPort}`;
   await ensureDirectories();serverPort=await findFreePort();
-  const root=runtimeRoot(),entry=path.join(root,"server.js");if(!fs.existsSync(entry))throw new Error("未找到桌面版运行文件，请先执行 build:desktop");
+  const root=runtimeRoot(),entry=path.join(root,"server.js");if(!fs.existsSync(entry))throw new Error("未找到桌面版运行文件，请先执行 build:desktop");verifyBundledRelease(root);
   const d=directories();serverProcess=spawn(process.execPath,[entry],{cwd:root,windowsHide:true,detached:process.platform!=="win32",env:{...process.env,ELECTRON_RUN_AS_NODE:"1",NODE_OPTIONS:[process.env.NODE_OPTIONS,"--max-old-space-size=1024"].filter(Boolean).join(" "),NODE_ENV:"production",HOSTNAME:"127.0.0.1",PORT:String(serverPort),AI_STUDIO_DATA_DIR:d.data,AI_STUDIO_OUTPUTS_DIR:d.outputs,AI_STUDIO_TEMP_DIR:d.temp,AI_STUDIO_LOG_DIR:d.logs,AI_STUDIO_RECOVERED:recoveredLaunch?"1":"0",PROVIDER_SETTINGS_SECRET:await getProviderSecret(),VOLCENGINE_PYTHON_BRIDGE:app.isPackaged?path.join(process.resourcesPath,"volcengine-seedream.py"):process.env.VOLCENGINE_PYTHON_BRIDGE},stdio:["ignore","pipe","pipe"]});
   const child=serverProcess;child.stdout.on("data",data=>writeLog(`[next:${child.pid}] ${data}`));child.stderr.on("data",data=>writeLog(`[next:${child.pid}:error] ${data}`));child.once("exit",code=>{void writeLog(`Next.js service exited pid=${child.pid} code=${code}`);if(serverProcess===child)serverProcess=null});
   await writeLog(`Starting Next.js service pid=${child.pid} port=${serverPort}`);
@@ -293,19 +306,33 @@ function installMenu(){Menu.setApplicationMenu(Menu.buildFromTemplate([
     {role:"cut",label:"剪切"},{role:"copy",label:"复制"},{role:"paste",label:"粘贴"},{role:"pasteAndMatchStyle",label:"粘贴并匹配样式"},{role:"delete",label:"删除"},{type:"separator"},{role:"selectAll",label:"全选"},
   ]},
   {label:"视图",submenu:[{label:"安全刷新数据",accelerator:"CmdOrCtrl+R",click:()=>mainWindow?.webContents.executeJavaScript("window.dispatchEvent(new Event('workbench:refresh'))")},{role:"zoomIn",label:"放大"},{role:"zoomOut",label:"缩小"},{role:"resetZoom",label:"重置缩"},...(app.isPackaged?[]:[{role:"toggleDevTools",label:"开发者工具"}])]},
-  {label:"帮助",submenu:[{label:`当前版本 ${app.getVersion()}`,enabled:false},{label:"日志目录",click:()=>shell.openPath(directories().logs)}]},
+  {label:"帮助",submenu:[{label:`当前版本 ${bundledRelease?.releaseLabel||""} · ${app.getVersion()}`.trim(),enabled:false},{label:"日志目录",click:()=>shell.openPath(directories().logs)}]},
 ]))}
 function isTrustedRenderer(event){
   if(!mainWindow||event.sender!==mainWindow.webContents)return false;
   try{const url=new URL(event.sender.getURL());return url.hostname==="127.0.0.1"||url.hostname==="localhost"}
   catch{return false}
 }
-ipcMain.handle("desktop:get-app-info",()=>({version:app.getVersion(),platform:process.platform}));ipcMain.handle("desktop:open-output-folder",()=>shell.openPath(directories().pictures));ipcMain.handle("desktop:open-data-folder",()=>shell.openPath(directories().base));ipcMain.handle("desktop:open-log-folder",()=>shell.openPath(directories().logs));
+ipcMain.handle("desktop:get-app-info",()=>({version:app.getVersion(),releaseLabel:bundledRelease?.releaseLabel,workflowRuntimeVersion:bundledRelease?.workflowRuntimeVersion,platform:process.platform}));ipcMain.handle("desktop:open-output-folder",()=>shell.openPath(directories().pictures));ipcMain.handle("desktop:open-data-folder",()=>shell.openPath(directories().base));ipcMain.handle("desktop:open-log-folder",()=>shell.openPath(directories().logs));
 ipcMain.handle("desktop:product-system-login",(event,systemId)=>{if(!isTrustedRenderer(event))throw new Error("未授权的桌面调用");return productSystemLogin(systemId)});
 ipcMain.handle("desktop:product-system-lookup",async(event,sku)=>{if(!isTrustedRenderer(event))throw new Error("未授权的桌面调用");return productSystemLookup(sku)});
+ipcMain.handle("desktop:shein-find-references",async(event,input)=>{
+  if(!isTrustedRenderer(event))throw new Error("未授权的桌面调用");
+  if(!input||typeof input!=="object"||typeof input.query!=="string"||typeof input.category!=="string")throw new Error("SHEIN 搜索参数无效");
+  return sheinReferenceFinder.find({
+    query:input.query,
+    category:input.category,
+    subcategory:typeof input.subcategory==="string"?input.subcategory:"",
+    garmentType:typeof input.garmentType==="string"?input.garmentType:"",
+    length:typeof input.length==="string"?input.length:"",
+    silhouette:typeof input.silhouette==="string"?input.silhouette:"",
+    material:typeof input.material==="string"?input.material:"",
+    fit:typeof input.fit==="string"?input.fit:"",
+  });
+});
 ipcMain.handle("desktop:copy-image",(_,value)=>{try{const bytes=value instanceof ArrayBuffer?Buffer.from(value):Buffer.from(value?.buffer||value);if(!bytes.length||bytes.length>60*1024*1024)throw new Error("图片文件过大，无法复制");const image=nativeImage.createFromBuffer(bytes);if(image.isEmpty())throw new Error("图片格式无法复制");clipboard.writeImage(image);return {ok:true}}catch(error){return {ok:false,error:error instanceof Error?error.message:"复制图片失败"}}});
 app.on("second-instance",()=>{if(mainWindow&&!mainWindow.isDestroyed()){if(mainWindow.isMinimized())mainWindow.restore();mainWindow.show();mainWindow.focus()}else void createWindow()});
-app.whenReady().then(async()=>{await ensureDirectories();await markDesktopSession("running");installMenu();await createWindow()}).catch(error=>{void writeLog(error?.stack||error);app.quit()});
+app.whenReady().then(async()=>{await ensureDirectories();await markDesktopSession("running");if(!process.env.ELECTRON_DEV_URL)verifyBundledRelease(runtimeRoot());installMenu();await createWindow()}).catch(error=>{void writeLog(error?.stack||error);app.quit()});
 app.on("activate",()=>{if(BrowserWindow.getAllWindows().length===0)void createWindow()});app.on("window-all-closed",()=>{if(process.platform!=="darwin")app.quit()});
-app.on("before-quit",event=>{if(quitting)return;quitting=true;event.preventDefault();for(const window of productSystemWindows.values()){try{window.destroy()}catch{}}productSystemWindows.clear();void stopServer().then(()=>markDesktopSession("clean")).finally(()=>app.exit(0))});
+app.on("before-quit",event=>{if(quitting)return;quitting=true;event.preventDefault();sheinReferenceFinder.close();for(const window of productSystemWindows.values()){try{window.destroy()}catch{}}productSystemWindows.clear();void stopServer().then(()=>markDesktopSession("clean")).finally(()=>app.exit(0))});
 process.on("uncaughtException",error=>{void writeLog(`uncaughtException ${error.stack||error}`)});process.on("unhandledRejection",error=>{void writeLog(`unhandledRejection ${error}`)});

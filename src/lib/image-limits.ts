@@ -90,6 +90,29 @@ export async function createThumbnail(buffer:Buffer,width:number,quality=76):Pro
 }
 
 /**
+ * 返回图比例与目标有小偏差时，只补上不够的那一边，再等比缩到目标尺寸。
+ * 原图所有像素原样保留（不拉伸、不压扁、不裁切），补的部分用边缘镜像延伸，和背景自然衔接。
+ * 比目标窄就补左右两侧，比目标矮就补上下两侧；内容居中，补边平均分给两侧。
+ */
+export async function padToRatio(buffer:Buffer,width:number,height:number,quality=96):Promise<Buffer>{
+  const base=sharp(buffer,{failOn:"error",animated:false,limitInputPixels:MAX_INPUT_PIXELS}).rotate();
+  const meta=await sharp(await base.clone().toBuffer()).metadata();
+  const w=meta.width||0,h=meta.height||0;
+  if(!w||!h)throw new Error("返回图尺寸无效，无法补边");
+  const targetRatio=width/height;
+  let left=0,right=0,top=0,bottom=0;
+  if(w/h<targetRatio){const missing=Math.max(0,Math.round(h*targetRatio)-w);left=Math.floor(missing/2);right=missing-left}
+  else{const missing=Math.max(0,Math.round(w/targetRatio)-h);top=Math.floor(missing/2);bottom=missing-top}
+  const padded=left||right||top||bottom
+    ? await base.clone().extend({left,right,top,bottom,extendWith:"mirror"}).toBuffer()
+    : await base.clone().toBuffer();
+  return sharp(padded,{failOn:"error",animated:false,limitInputPixels:MAX_INPUT_PIXELS})
+    .resize({width,height,fit:"inside",withoutEnlargement:false,kernel:"lanczos3"})
+    .jpeg({quality,mozjpeg:true,chromaSubsampling:"4:4:4"})
+    .toBuffer();
+}
+
+/**
  * 返回图比例合格但分辨率不同时，等比归一化到目标尺寸：保持宽高比、不裁剪、不补边、不拉伸。
  */
 export async function normalizeToSize(buffer:Buffer,width:number,height:number,quality=96):Promise<Buffer>{

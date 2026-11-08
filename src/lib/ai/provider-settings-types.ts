@@ -70,6 +70,8 @@ export type ModelRunRecord = {
   promptTemplateId?: string;
   promptVersion?: string;
   generationMode?: string;
+  /** 这次调用是否可能已被服务商计费；只用于对账提示，真实费用以服务商账单为准。 */
+  billing?: "not_billed" | "possibly_billed" | "likely_billed";
   parameters?: Record<string, unknown>;
 };
 export type ProviderTestStatus =
@@ -79,6 +81,12 @@ export type ProviderTestStatus =
   | "auth_failed"
   | "rate_limited"
   | "model_not_found";
+export type ProviderModelAccess = {
+  status: ProviderTestStatus;
+  checkedAt: string;
+  error?: string;
+  source: "generation" | "image_test" | "history";
+};
 export type SycTestStatus =
   | "untested"
   | "incomplete"
@@ -120,6 +128,8 @@ export type ApiProviderPublic = {
   lastVisionTestError?: string;
   lastVisionTestLatencyMs?: number;
   lastTestLatencyMs?: number;
+  /** 每个图片模型的真实调用状态；基础连接成功不能代替这项结果。 */
+  modelStatuses?: Record<string, ProviderModelAccess>;
 };
 
 export type ApiProviderSecretRecord = Omit<
@@ -136,6 +146,7 @@ export type SycConfigPublic = {
   providerType: "syc-openai-compatible";
   baseUrl: string;
   apiKeyConfigured: boolean;
+  apiKeyUnreadable: boolean;
   apiKeyMask: string;
   imageModel: string;
   visionModel: string;
@@ -210,6 +221,10 @@ export type WorkflowRuntimeModel = {
   model: string;
   source: "stored" | "environment" | "none";
   error?: string;
+  accessStatus: ProviderTestStatus;
+  accessCheckedAt?: string;
+  accessError?: string;
+  usable: boolean;
 };
 
 export type WorkflowRuntimeSummary = Record<

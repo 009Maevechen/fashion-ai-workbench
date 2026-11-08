@@ -35,6 +35,18 @@ test("辅色部位会进入统一作图名称",()=>{
   assert.equal(generationColorName("冷白色","黑色","扣子"),"冷白色");
   assert.equal(generationColorName("黄褐卡其色","黑边","包边"),"黄褐卡其色黑色包边");
   assert.equal(generationColorName("象牙白","",""),"象牙白");
+  assert.equal(
+    generationColorName("酒红色", "", "", [
+      { part: "波点", colorName: "深色" },
+    ]),
+    "酒红色深色波点",
+  );
+  assert.equal(
+    generationColorName("深棕色", "", "", [
+      { part: "白色波点", colorName: "白色" },
+    ]),
+    "深棕色白色波点",
+  );
 });
 
 test("兼容模型把设计细节返回字符串、局部颜色使用color字段、遮挡使用布尔值",()=>{

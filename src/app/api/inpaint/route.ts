@@ -7,6 +7,7 @@ import {prepareProviderInput,safeSegment} from "@/lib/ai/validators";
 import {serializeImageWork} from "@/lib/image-limits";
 import sharp from "sharp";
 import {assertFormalImageSource} from "@/lib/image-sources";
+import {explainPreSubmissionError} from "@/lib/generation-retry";
 
 const maskSchema = z.string().max(16*1024*1024).refine(
   (value) => /^data:image\/png;base64,/.test(value),
@@ -59,7 +60,7 @@ export async function POST(request: Request) {
     return NextResponse.json({ jobId: operation.id, status: operation.status }, { status: 202 });
   } catch (error) {
     return NextResponse.json(
-      { error: error instanceof Error ? error.message : "局部重绘任务提交失败" },
+      { error: explainPreSubmissionError(error instanceof Error ? error.message : "局部重绘任务提交失败") },
       { status: 400 },
     );
   }

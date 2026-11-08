@@ -8,6 +8,8 @@ import type {
 } from "@/lib/ai/provider-settings-types";
 import type { ModelWorkflowType } from "@/lib/ai/provider-settings-types";
 import {modelForWorkflow} from "@/lib/workflow-model-option";
+import {blocksImageGeneration, modelAccessLabel} from "@/lib/ai/provider-model-status";
+import {Select} from "@/components/ui/StudioUI";
 
 const LABEL: Record<ModelWorkflowType, string> = {
   product: "产品识别",
@@ -36,7 +38,8 @@ function supportsWorkflow(
       "custom",
     ].includes(provider.type);
   if (workflow === "tryon") return true;
-  return provider.type !== "bfl" && provider.type !== "fashn";
+  // FASHN 用 Edit 接口支持三姿势和复色；BFL 只有换装。
+  return provider.type !== "bfl";
 }
 
 export default function WorkflowModelSelector({
@@ -102,20 +105,17 @@ export default function WorkflowModelSelector({
     setError("");
     try {
       const selectedModel = provider ? modelForWorkflow(provider, workflow) : undefined;
-      const next: WorkflowModelBindings = {
-        ...bindings,
-        [workflow]: {
-          ...bindings[workflow],
-          primary:
-            provider && selectedModel
-              ? { providerId: provider.id, model: selectedModel }
-              : undefined,
-        },
-      };
       const response = await fetch("/api/settings/workflow-models", {
-          method: "PUT",
+          method: "PATCH",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(next),
+          body: JSON.stringify({
+            workflow,
+            slot: "primary",
+            selection:
+              provider && selectedModel
+                ? { providerId: provider.id, model: selectedModel }
+                : undefined,
+          }),
         }),
         data = await response.json();
       if (!response.ok) throw new Error(data.error || "模型切换失败");
@@ -128,11 +128,17 @@ export default function WorkflowModelSelector({
   }
 
   if (!environmentAvailable && options.length === 0) return null;
+  const activeProvider=options.find(item=>item.id===current);
+  const currentName=current==="environment"?runtimeState?.primary.model:activeProvider?modelForWorkflow(activeProvider,workflow):runtimeState?.primary.model;
+  const access=(provider:ApiProviderPublic)=>provider.modelStatuses?.[modelForWorkflow(provider,workflow)||""]?.status || (workflow==="product"?provider.lastVisionTestStatus:provider.lastImageTestStatus)||"untested";
+  const ordered=[...options].sort((a,b)=>Number(access(b)==="success")-Number(access(a)==="success"));
   return (
-    <div className="workflow-model-selector">
+    <details className="workflow-model-selector studio-model-selector">
+      <summary><span>{LABEL[workflow]}模型</span><b title={currentName}>{currentName||"选择模型"}</b><span aria-hidden="true">⌄</span></summary>
+      <div className="studio-model-popover">
       <label>
-        <span>{LABEL[workflow]}模型</span>
-        <select
+        <span>当前任务使用的模型</span>
+        <Select
           aria-label={`选择${LABEL[workflow]}模型`}
           value={current}
           disabled={busy || !bindings}
@@ -143,17 +149,40 @@ export default function WorkflowModelSelector({
               {runtimeState.primary.providerName} · {runtimeState.primary.model}
             </option>
           )}
-          {options.map((provider) => (
-            <option value={provider.id} key={provider.id}>
-              {provider.name} ·{" "}
-              {workflow === "product"
-                ? provider.visionModel
-                : provider.defaultModel}
+          {!current&&<option value="" disabled>请选择已配置模型</option>}
+          {ordered.map((provider) => (
+            <option
+              value={provider.id}
+              key={provider.id}
+              disabled={
+                blocksImageGeneration(access(provider) as ApiProviderPublic["lastTestStatus"])
+              }
+            >
+              {access(provider)==="success"?"已验证 · 推荐 · ":access(provider)==="untested"?"未验证 · ":"不可用 · "}{provider.name} · {modelForWorkflow(provider, workflow)}
+              {workflow !== "product" &&
+              provider.modelStatuses?.[
+                modelForWorkflow(provider, workflow) || ""
+              ]
+                ? ` · ${modelAccessLabel({
+                    configured: true,
+                    usable: !blocksImageGeneration(
+                      provider.modelStatuses?.[
+                        modelForWorkflow(provider, workflow) || ""
+                      ]?.status,
+                    ),
+                    accessStatus:
+                      provider.modelStatuses?.[
+                        modelForWorkflow(provider, workflow) || ""
+                      ]?.status || "untested",
+                  })}`
+                : ""}
             </option>
           ))}
-        </select>
+        </Select>
       </label>
+      <small>推荐依据已记录的真实调用结果；不会自动切换或发起测试。</small>
       {error && <small>{error}</small>}
-    </div>
+      </div>
+    </details>
   );
 }

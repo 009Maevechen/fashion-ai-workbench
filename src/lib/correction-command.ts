@@ -1,3 +1,5 @@
+import { correctionActionsFromRequest, correctionActionsInstructions, correctionOverridePreface } from "./correction-actions";
+
 export type CorrectionCommandPlan = {
   original: string;
   mustChange: string[];
@@ -5,6 +7,12 @@ export type CorrectionCommandPlan = {
   forbiddenChanges: string[];
   referenceSources: string[];
   acceptanceCriteria: string[];
+  /** 让用户知道本次规则是否真的经过已配置的文本模型解析，绝不静默降级。 */
+  refinement?: {
+    source: "model" | "deterministic";
+    model?: string;
+    reason?: string;
+  };
 };
 
 const MACHINE_PLAN_MARKER = "【强制命令JSONv2】";
@@ -13,15 +21,48 @@ const unique = (items: string[], limit: number) =>
     ...new Set(items.map((item) => item.trim().slice(0, 300)).filter(Boolean)),
   ].slice(0, limit);
 
+const COLOR_WORD =
+  "黑|白|灰|红|橙|黄|绿|蓝|紫|棕|咖|卡其|米|奶|杏|驼|藏青|酒红|玫红|粉|金|银";
+
+/**
+ * 拦住没有唯一视觉目标的口语命令。此类命令即使被整理成很长的规则，图片
+ * 模型也只能自行猜测，因此不能显示成“可以强制执行”。
+ */
+export function correctionCommandIssue(request: string): string | undefined {
+  const value = request.trim();
+  if (!value) return "请先填写需要修改的部位和目标效果";
+  const uniformGarment = /服装[^，。；;]{0,18}(?:颜色|配色)[^，。；;]{0,12}(?:统一|一致|相同)|(?:其余|其他)[^，。；;]{0,12}(?:不同颜色|异色)[^，。；;]{0,12}(?:统一|一致|相同)/.test(value);
+  const asksColorChange = /颜色|色差|不同色|统一色|改色|换色|变色/.test(value);
+  const asksUnify = /统一|一致|相同/.test(value);
+  const hasExplicitTarget =
+    new RegExp(
+      `(?:统一|改|换|变|调整)(?:成|为|到)?[^，。；;]{0,12}(?:${COLOR_WORD})色|(?:与|跟|同)[^，。；;]{1,20}(?:一致|相同)|以[^，。；;]{1,20}为准|#[0-9a-fA-F]{6}`,
+    ).test(value);
+  if (asksColorChange && asksUnify && !hasExplicitTarget && !uniformGarment)
+    return "命令缺少目标颜色：请写明哪些部位需要统一，以及统一成什么颜色。例如：“把领口和袖口统一成衣身的酒红色，其余区域不变”。";
+  if (/改色|换色|变色|颜色修改|修改颜色/.test(value) && !hasExplicitTarget)
+    return "命令缺少目标颜色：请写明需要修改的部位和准确目标颜色（可填写颜色名称或 #RRGGBB 色值）。";
+  return undefined;
+}
+
 export function normalizeCorrectionCommandPlan(
   plan: CorrectionCommandPlan,
   original = plan.original,
 ): CorrectionCommandPlan {
   const raw = original.trim().slice(0, 800);
-  const mustChange = unique(plan.mustChange, 12);
+  const uniformGarment = /服装[^，。；;]{0,18}(?:颜色|配色)[^，。；;]{0,12}(?:统一|一致|相同)|(?:其余|其他)[^，。；;]{0,12}(?:不同颜色|异色)[^，。；;]{0,12}(?:统一|一致|相同)/.test(raw);
+  const actionInstructions = correctionActionsInstructions(correctionActionsFromRequest(raw));
+  const mustChange = unique([
+    ...actionInstructions.mustChange,
+    ...plan.mustChange,
+    ...(uniformGarment
+      ? ["将服装全部可染色面料部位统一为当前衣身主体色，包括衣身、领口、袖口、下摆、门襟、布质口袋及口袋盖、布质包边和装饰车线；不得保留任何异色布料色块"]
+      : []),
+  ], 12);
   const effectiveMustChange = mustChange.length ? mustChange : [raw];
   return {
     original: raw,
+    refinement: plan.refinement,
     mustChange: effectiveMustChange,
     mustKeep: unique(
       [
@@ -35,6 +76,9 @@ export function normalizeCorrectionCommandPlan(
     forbiddenChanges: unique(
       [
         ...plan.forbiddenChanges.slice(0, 13),
+        ...(uniformGarment
+          ? ["不得把原图中的异色口袋盖、异色布质包边或异色装饰布片误当成必须保留的颜色；仅保留纽扣、拉链和金属件自身材质色"]
+          : []),
         "不得修改用户未指定区域",
         "不得降低清晰度、皮肤质感或服装面料细节",
         "不得整张重绘、反复压缩、过度降噪、磨皮或锐化",
@@ -47,6 +91,7 @@ export function normalizeCorrectionCommandPlan(
     ),
     acceptanceCriteria: unique(
       [
+        ...actionInstructions.acceptance,
         ...(plan.acceptanceCriteria.length
           ? plan.acceptanceCriteria.slice(0, 13)
           : effectiveMustChange.slice(0, 13).map(
@@ -55,6 +100,9 @@ export function normalizeCorrectionCommandPlan(
         "未指定区域必须与修正前图片一致",
         "输出分辨率不得低于第一次修正前图片，清晰度和细节解析力不得明显下降",
         "人物皮肤必须保持细腻、自然、真实，不得出现塑料感、脏感、噪点或涂抹感",
+        ...(uniformGarment
+          ? ["服装所有可染色面料区域必须肉眼呈现同一主体色；领口、袖口、下摆、门襟、布质口袋盖、布质包边或装饰车线出现对比色即为失败"]
+          : []),
       ],
       16,
     ),
@@ -121,6 +169,7 @@ export function correctionCommandText(plan: CorrectionCommandPlan) {
   const line = (title: string, items: string[]) =>
     `${title}：${items.length ? items.join("；") : "无额外要求"}`;
   return [
+    correctionOverridePreface(correctionActionsFromRequest(normalized.original)),
     "【最高优先级：用户强制命令】",
     `用户原始咒语（不得删改或弱化）：${normalized.original}`,
     line("必须修改项", normalized.mustChange),

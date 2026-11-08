@@ -109,6 +109,7 @@ export type ProjectAssets = {
   garmentCropRegion?: { x: number; y: number; width: number; height: number };
   productFrontImage?: string;
   productBackImage?: string;
+  productSideImage?: string;
   productDetailImage?: string;
   printCloseupImage?: string;
   buttonCloseupImage?: string;
@@ -177,6 +178,7 @@ export type ProductAttributes = {
 export type ProductDetailAssetKey =
   | "productFrontImage"
   | "productBackImage"
+  | "productSideImage"
   | "productDetailImage"
   | "printCloseupImage"
   | "buttonCloseupImage"
@@ -219,6 +221,9 @@ export type ProductVisualRegion = {
   assetKey: ProductDetailAssetKey;
   needsReview: boolean;
   reason: string;
+  visibleEvidence?: string;
+  viewDirection?: "front" | "back" | "side" | "detail" | "unknown";
+  targetCoverage?: number;
   scale: number;
 };
 export type ProductMissingDetail = {
@@ -241,6 +246,8 @@ export type ProductAssetEvidence = {
   confirmed?: boolean;
   reason?: string;
   regionId?: string;
+  /** 用户对这处细节写的具体要求（形状、数量、材质、不存在的结构），不含颜色。 */
+  note?: string;
   createdAt: string;
   reviewedAt?: string;
 };
@@ -273,6 +280,7 @@ export type GarmentDetailLockFieldKey =
   | "buttonCount"
   | "buttonPosition"
   | "buttonShape"
+  | "buttonColor"
   | "pocketCount"
   | "pocketPosition"
   | "pocketShape"
@@ -280,6 +288,7 @@ export type GarmentDetailLockFieldKey =
   | "stripePosition"
   | "stripes"
   | "trim"
+  | "edgeDetail"
   | "stitching"
   | "print"
   | "embroidery"
@@ -307,6 +316,8 @@ export type GarmentDetailReference = {
   label: string;
   image: string;
   priority: number;
+  /** 用户为这处细节写的具体要求，原样进入换装提示词与质检依据。 */
+  note?: string;
 };
 export type GarmentDetailLock = {
   version: "garment-detail-lock-v2";
@@ -316,6 +327,10 @@ export type GarmentDetailLock = {
   productType: ProductType;
   fields: Record<GarmentDetailLockFieldKey, GarmentDetailLockValue>;
   protectedDetails: string[];
+  /** 产品主图展示的是服装哪一面；主图本身就是背面时可直接作为背面证据。 */
+  primaryView?: "front" | "back" | "side" | "unknown";
+  /** 主图是否实际包含多件/多色商品，独立于自由文本 issues 记录。 */
+  hasMultipleGarments?: boolean;
   detailReferences: GarmentDetailReference[];
   issues: string[];
   lockedAt: string;
@@ -344,6 +359,15 @@ export type PoseReferenceAnalysis = {
   framingDescription: string;
   compositionDescription: string;
   instruction: string;
+  /** 识别规则版本；缺失或过期的识别结果在生成前会重新识别。 */
+  analysisVersion?: string;
+  /** 用于中断后恢复，切换识别模型/提供商时不复用上次模型的部分结果。 */
+  recognitionModel?: string;
+  recognitionProviderId?: string;
+  /** 参考图主要展示服装的哪一面；背面时三姿势换装要用产品背面图。 */
+  garmentSide?: "front" | "back" | "side" | "unknown";
+  orientationEvidence?: string;
+  limbPlacement?: string;
 };
 export type VariantColorRegion = {
   part: string;
@@ -377,9 +401,32 @@ export type ColorVariantColorProfile = {
   conflicts?: string[];
   confidence?: number;
 };
+/** 复色时只改服装的某几个部位，其余部位保持三姿势底图原样。 */
+export type PartColorOverride = {
+  part:
+    | "stripe" | "collar" | "cuff" | "hem" | "placket" | "trim" | "pocket"
+    | "panel" | "belt" | "hood" | "button" | "print" | "body" | "other";
+  /** 同一部位有多种颜色时的位置说明，例如“第2、4道条纹”。 */
+  location?: string;
+  colorName: string;
+  hex?: string;
+  baseColorName?: string;
+  baseHex?: string;
+  confidence: number;
+  source: "ai" | "manual";
+  /** AI 识别且置信度偏低的部位，用户确认前不允许生成。 */
+  confirmed?: boolean;
+};
 export type TargetColor = {
   id: string;
   name: string;
+  /** 局部换色：enabled 时只改 parts 里列出的部位，其余（含衣身主体色）全部锁定为底图。 */
+  partRecolor?: { enabled: boolean; parts: PartColorOverride[]; detectedAt?: string };
+  /**
+   * uniform_override 表示用户已用取色器/色板把当前色款整体改为单一目标色。
+   * 此时旧参考图只保存为素材，不再向后续生成注入旧的局部配色。
+   */
+  colorSelectionMode?: "reference_regions" | "uniform_override";
   /** 用户人工确认后的颜色名称；AI 建议名称为 name，用户改后写入此处并优先使用。 */
   userConfirmedName?: string;
   /** 用户通过 HEX/色差板确认的主体色；优先于参考照片受光线影响的像素颜色。 */
@@ -405,6 +452,9 @@ export type TargetColor = {
   trimHex?: string;
   trimPart?: string;
   colorAdjustment?: ColorAdjustment;
+  /** 条纹单独取色/微调，不能复用衣身底色的微调参数。 */
+  stripeBaseHex?: string;
+  stripeColorAdjustment?: ColorAdjustment;
   designDetails?: string[];
   materialFeatures?: string;
   colorRegions?: VariantColorRegion[];
@@ -412,6 +462,8 @@ export type TargetColor = {
   uniformColorConfidence?: number;
   occlusion?: "none" | "partial" | "heavy";
   occlusionPolicy?: "visible_only" | "extend_uniform";
+  /** 同款不同色里，这款的底色已和其他款归并为同一个（只有条纹等小部位不同），不再逐款确认底色。 */
+  sharedBase?: { hex: string; originalHex: string; merged: boolean; acceptedByStripe: boolean };
   occlusionReason?: string;
   styleRelation?: RecolorStyleRelation;
   structureMode?: RecolorStructureMode;
@@ -419,6 +471,8 @@ export type TargetColor = {
   structureDifferences?: string[];
   designConfidence?: number;
   designNeedsReview?: boolean;
+  /** 当前颜色款为什么需要人工确认，用于在锁定时精确点名提示。 */
+  designReviewReason?: string;
   manualReviewConfirmed?: boolean;
   cropImage?: string;
   cropRegion?: { x: number; y: number; width: number; height: number };
@@ -455,6 +509,8 @@ export type WorkflowSettings = {
     extraRequirements?: string;
     protectedItems: string[];
     face?: boolean;
+    /** 换装前先把模特原服装抹成中性底衣，避免模型照抄原衣的领口、罗纹和纹理。 */
+    eraseOriginalGarment?: boolean;
     /** 每张候选图各自的露脸开关（长度对应候选数量），缺省时回退到 face。 */
     faces?: boolean[];
     selectedCandidateImage?: string;
@@ -489,6 +545,8 @@ export type WorkflowSettings = {
     colorsLocked?: boolean;
     selectedBatchColorIds?: string[];
     withModelImage?: boolean;
+    /** 在“已确认姿势”里被用户取消选择、不参与复色的图片地址。 */
+    excludedPoseImages?: string[];
     recolorMode?: "uniform" | "perVariant";
   };
   [key: string]: unknown;
@@ -523,6 +581,33 @@ export type Project = {
   dependencyStatus?: DependencyStatus;
   targetColors?: TargetColor[];
   poseReferenceInputs?: PoseReferenceInput[];
+  sheinPoseReference?: {
+    productUrl: string;
+    productTitle: string;
+    searchQuery: string;
+    salesText: string;
+    observedAt: string;
+    sourceImageUrls: string[];
+    savedImagePaths: string[];
+    poseDescriptions: string[];
+    /** 旧三姿势模板保持 pose_3；换装页新增的四图生产组使用 production_4。 */
+    templateType?: "pose_3" | "production_4";
+    groupId?: string;
+    version?: number;
+    confirmedAt?: string;
+    usageRights?: string;
+    modelReferencePath?: string;
+    modelSourceImageUrl?: string;
+    productionImagePaths?: string[];
+    productionSourceImageUrls?: string[];
+    slotLocks?: boolean[];
+    slotSources?: Array<{
+      kind: "shein" | "manual";
+      sourceUrl?: string;
+      productUrl?: string;
+      rightsNote: string;
+    }>;
+  };
   selectedPoseTemplateGroupId?: string;
   poseTemplateSnapshot?: PoseTemplateGroup;
   poseReviewStates?: Record<string, "pending" | "approved" | "redo">;
@@ -534,6 +619,8 @@ export type Project = {
   garmentProfile?: GarmentProductionProfile;
   productionTask?: SkuProductionTask;
   colorVariantBindings?: ColorVariantBinding[];
+  contentReview?: import("./content-policy").ContentReviewRecord;
+  contentAuditLog?: import("./content-policy").ContentAuditEvent[];
 };
 export type JobPhase =
   | "queued"
@@ -575,6 +662,9 @@ export type GarmentConsistencyCheck = {
     regionIsolation?: boolean;
     person?: boolean;
     composition?: boolean;
+    poseView?: boolean;
+    poseLimbs?: boolean;
+    garmentFromModel?: boolean;
     occlusion?: boolean;
     cleanliness?: boolean;
     toneIntegrity?: boolean;
@@ -637,10 +727,15 @@ export type Job = {
   requestFinishedAt?: string;
   error?: string;
   errorMessage?: string;
+  moderation?: import("./content-policy").ProviderModerationRecord;
   slot?: number;
   poseIndex?: number;
   poseInstruction?: string;
   poseReferenceImage?: string;
+  /** 本次生成实际使用的参考图识别与服装证据，不随项目后续换图变化。 */
+  poseReferenceAnalysis?: PoseReferenceAnalysis;
+  poseGarmentModelImage?: string;
+  poseGarmentEvidence?: Array<{ image: string; role: "primary" | "product_full" | "detail"; label: string }>;
   sourceModelImage?: string;
   durationMs?: number;
   targetColorId?: string;
@@ -665,9 +760,16 @@ export type Job = {
     distance: number;
     issues: string[];
   };
+  poseColorCheck?: {
+    passed: boolean;
+    referenceHex?: string;
+    outputHex?: string;
+    distance: number;
+    issues: string[];
+  };
   /** 返回图尺寸/宽高比验收结果。 */
   dimensionCheck?: {
-    decision: "accept" | "normalize" | "fail";
+    decision: "accept" | "normalize" | "pad" | "fail";
     actualWidth: number;
     actualHeight: number;
     targetWidth: number;
@@ -847,7 +949,10 @@ async function mutate<T>(
   affectedProjectIds?: string[] | (() => string[]),
 ) {
   let result!: T;
-  queue = queue.then(async () => {
+  // 每次写入各自排队：这一次抛错只让调用它的人看到错误，不能让共享队列永久处于失败状态，
+  // 否则之后所有保存（上传、导入、生成回写）都会直接拿到同一个旧错误而不执行。
+  // fn 抛错发生在写盘之前，失败的修改不会落盘。
+  const run = queue.then(async () => {
     const s = await load();
     result = await fn(s);
     await fs.mkdir(dataDir, { recursive: true });
@@ -859,7 +964,8 @@ async function mutate<T>(
         : affectedProjectIds;
     await persistProjectProcessFiles(s, affected);
   });
-  await queue;
+  queue = run.catch(() => {});
+  await run;
   return result;
 }
 export function persistenceStatus() {
@@ -968,6 +1074,18 @@ export const updateProjectWith = (
     },
     [id],
   );
+export const clearWorkflowResultRecords = (
+  id:string,
+  workflow:WorkflowType,
+  patch:Partial<Project>,
+) => mutate((s)=>{
+  const project=s.projects.find(item=>item.id===id);
+  if(!project)throw new Error("商品项目不存在");
+  Object.assign(project,patch,{id:project.id,updatedAt:new Date().toISOString()});
+  s.jobs=s.jobs.filter(job=>!(job.projectId===id&&job.workflow===workflow));
+  s.operations=s.operations.filter(operation=>!(operation.projectId===id&&operation.workflow===workflow));
+  return normalize(project);
+},[id]);
 export const deleteProject = (id: string) =>
   mutate((s) => {
     s.projects = s.projects.filter((x) => x.id !== id);
@@ -994,12 +1112,16 @@ export const addJob = (job: Job) =>
     },
     [job.projectId],
   );
+/**
+ * 生成过程中不断更新任务进度。用户在这期间暂停并清空了错误内容时，任务记录已经不存在，
+ * 这类进度更新直接忽略（返回 undefined），不再抛错，也不会再产生未处理的异常。
+ */
 export const patchJob = (id: string, patch: Partial<Job>) => {
   let projectId = "";
   return mutate(
     (s) => {
       const j = s.jobs.find((x) => x.id === id);
-      if (!j) throw new Error("任务不存在");
+      if (!j) return undefined;
       projectId = j.projectId;
       Object.assign(j, patch, { id: j.id });
       return j;
@@ -1044,6 +1166,22 @@ export const addOperation = (operation: Operation) =>
     },
     [operation.projectId],
   );
+/** 生成任务一创建就挂到原始请求上（去重追加），整组结束时的写入只做合并。 */
+export const linkJobToOperation = (operationId: string, jobId: string) => {
+  let projectId = "";
+  return mutate(
+    (s) => {
+      const operation = s.operations.find((x) => x.id === operationId);
+      if (!operation) return false;
+      projectId = operation.projectId;
+      if (operation.jobIds.includes(jobId)) return false;
+      operation.jobIds = [...operation.jobIds, jobId];
+      operation.updatedAt = new Date().toISOString();
+      return true;
+    },
+    () => (projectId ? [projectId] : []),
+  );
+};
 export const getOperation = async (id: string) =>
   (await load()).operations.find((x) => x.id === id);
 export const patchOperation = (id: string, patch: Partial<Operation>) => {
@@ -1051,7 +1189,7 @@ export const patchOperation = (id: string, patch: Partial<Operation>) => {
   return mutate(
     (s) => {
       const operation = s.operations.find((x) => x.id === id);
-      if (!operation) throw new Error("本地任务不存在");
+      if (!operation) return undefined;
       projectId = operation.projectId;
       Object.assign(operation, patch, {
         id: operation.id,

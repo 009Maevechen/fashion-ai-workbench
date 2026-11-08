@@ -4,6 +4,7 @@ import { analyzeProductImage } from "@/lib/ai/product-analysis";
 import { mergeGarmentClassification, legacyProductType } from "@/lib/garment-classification";
 import { listInventory, recommendGroups } from "@/lib/pose-inventory";
 import { mergeProductProfileAnalysis } from "@/lib/product-profile-analysis";
+import { selectProductVisualSource } from "@/lib/ai/product-visual-source";
 
 export async function POST(
   request: Request,
@@ -14,14 +15,15 @@ export async function POST(
     if (!project) throw new Error("商品项目不存在");
     if (!project.assets.garmentImage) throw new Error("请先上传一张产品主图");
     const body = await request.json().catch(() => ({})) as { force?: boolean };
-    const sourceImage = project.assets.garmentEnhancedImage || project.assets.garmentImage;
+    const sourceImage = selectProductVisualSource(project.assets);
+    if (!sourceImage) throw new Error("请先上传一张产品主图");
     const analysis = await analyzeProductImage(sourceImage, { force: Boolean(body.force) });
     let poseGroups: Awaited<ReturnType<typeof listInventory>>["groups"] | undefined;
     try {
       poseGroups = (await listInventory()).groups;
     } catch { /* 姿势库不可用不影响产品视觉识别；姿势页仍可单独重试推荐。 */ }
     const updated = await updateProjectWith(project.id, (current) => {
-      if ((current.assets.garmentEnhancedImage || current.assets.garmentImage) !== sourceImage)
+      if (selectProductVisualSource(current.assets) !== sourceImage)
         throw new Error("产品图已在识别期间更换，请重新识别新图片");
       const garmentProfile = mergeGarmentClassification(current.garmentProfile, analysis.garmentClassification, sourceImage);
       const recommendedPoses = poseGroups && garmentProfile.primaryCategory

@@ -148,7 +148,7 @@ export function isButtonColorPart(value:unknown):boolean{
 
 /** 只有真实的多色分区才需要逐部位复色；扣子等统一五金不属于颜色款命名。 */
 export function isComplexColorPart(value:unknown):boolean{
-  return typeof value==="string"&&/包边|滚边|镶边|条纹|条杠|拼接|拼色|印花|图案|撞色|线条|描边|分区/i.test(value)&&!isButtonColorPart(value);
+  return typeof value==="string"&&/包边|滚边|镶边|条纹|条杠|拼接|拼色|印花|图案|波点|圆点|格纹|刺绣|Logo|字母|花卉|撞色|线条|描边|分区/i.test(value)&&!isButtonColorPart(value);
 }
 
 export function normalizeTrimPart(value:unknown,designDetails:string[]=[]):TrimPart{
@@ -159,6 +159,7 @@ export function normalizeTrimPart(value:unknown,designDetails:string[]=[]):TrimP
   if(/扣子|纽扣|钮扣/.test(source))return "扣子";
   if(/拼接|拼色/.test(source))return "拼接";
   if(/印花|图案/.test(source))return "印花";
+  if(/波点|圆点|格纹|刺绣|Logo|字母|花卉/i.test(source))return "印花";
   if(/撞色/.test(source))return "撞色";
   if(/线条|描边|车线/.test(source))return "线条";
   if(/边饰|边缘|边/.test(source))return "边";
@@ -172,8 +173,22 @@ export function chooseSpecificColorName(detected:unknown,hexName:string):string{
   return value;
 }
 
-export function generationColorName(mainColor:string,trimColor:string,trimPart:TrimPart):string{
+export function generationColorName(
+  mainColor:string,
+  trimColor:string,
+  trimPart:TrimPart,
+  colorRegions:Array<{part:string;colorName:string}> = [],
+):string{
   const main=mainColor.trim(),trim=trimColor.trim();
+  const patterned=colorRegions.find(region=>isComplexColorPart(region.part));
+  if(patterned){
+    const part=patterned.part.trim();
+    const color=patterned.colorName.trim();
+    if(part&&color){
+      if(part.includes(color.replace(/色$/u,"")))return `${main}${part}`;
+      return `${main}${color.endsWith("色")?color:`${color}色`}${part}`;
+    }
+  }
   if(trimPart==="扣子")return main;
   if(!trim||!trimPart)return main;
   const colorOnly=trim.replace(/(?:包边|滚边|镶边|条纹|扣子|纽扣|钮扣|拼接|拼色|印花|图案|撞色|线条|描边|车线|边饰|边缘|边)$/u,"").trim();

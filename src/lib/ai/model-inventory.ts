@@ -24,8 +24,9 @@ export function buildModelInventory(
         displayName: `${provider.name} · ${modelId}`,
         enabled: provider.enabled,
         configured: Boolean(provider.hasApiKey && provider.baseUrl),
-        lastTestStatus: provider.lastTestStatus,
-        lastTestAt: provider.lastTestAt,
+        lastTestStatus:
+          provider.modelStatuses?.[modelId]?.status || "untested",
+        lastTestAt: provider.modelStatuses?.[modelId]?.checkedAt,
         averageLatencyMs: provider.lastTestLatencyMs,
         notes: provider.notes,
         capabilities: inferCapabilities(provider.type, modelId),

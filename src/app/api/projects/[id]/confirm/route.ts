@@ -2,9 +2,10 @@ import {NextResponse} from "next/server";
 import {getProject,listJobs,patchJob,updateProject} from "@/lib/db";
 import {duplicateColorNames,normalizedColorName} from "@/lib/color-sets";
 import {canManuallyConfirmJob,isSameTryonConfirmation,resultWorkflow} from "@/lib/tryon-confirmation";
-import {confirmedRecolorImagesFor,mergeConfirmedColorResults} from "@/lib/recolor-collection";
+import {canManuallyConfirmRecolorJob,confirmedRecolorImagesFor,mergeConfirmedColorResults} from "@/lib/recolor-collection";
 import {z} from "zod";
 import {assertFormalImageSource,imageSourceVersions} from "@/lib/image-sources";
+import {mergeConfirmedPoseImages} from "@/lib/pose-confirmation";
 
 const schema=z.object({workflow:z.enum(["tryon","pose","recolor"]),images:z.array(z.string().startsWith("/api/files/")).min(1).max(4)});
 const CONFIRMABLE=new Set(["success","needs_review","awaiting_confirmation","confirmed"]);
@@ -15,12 +16,16 @@ export async function POST(request:Request,{params}:{params:Promise<{id:string}>
     value.images.forEach((url,index)=>assertFormalImageSource(url,`第${index+1}张确认图片`));
     if(!project)throw new Error("项目不存在");
     if(value.workflow==="tryon"&&value.images.length!==1)throw new Error("换装只能确认一张候选图");
-    if(value.workflow==="pose"&&(value.images.length<2||value.images.length>3))throw new Error("必须确认两张或三张不同的结果图");
+    if(value.workflow==="pose"&&value.images.length>3)throw new Error("每次最多选择三张不同的姿势结果图");
     if(new Set(value.images).size!==value.images.length)throw new Error("不能重复选择同一张结果图");
     const allJobs=await listJobs({projectId:id}),jobs=allJobs.filter(job=>resultWorkflow(job)===value.workflow);
     const selected=value.images.map(image=>jobs.find(job=>job.outputImages.includes(image)));
     if(selected.some(job=>!job))throw new Error("选择的图片不属于当前工作流任务");
-    if(selected.some((job,index)=>!canManuallyConfirmJob(job,value.images[index])))throw new Error("只有已生成并保存、且未过期的图片可以人工确认");
+    if(selected.some((job,index)=>{
+      if(value.workflow!=="recolor")return !canManuallyConfirmJob(job,value.images[index]);
+      const color=(project.targetColors||[]).find(item=>item.id===job?.targetColorId);
+      return !color||!canManuallyConfirmRecolorJob(color,job,value.images[index]);
+    }))throw new Error("只有已生成并保存的当前图片可以人工确认；过期历史图必须仍明确保留在当前颜色结果中");
     async function confirmSelected(){
       for(const [index,job] of selected.entries()){
         const manuallyOverrodeAiReview=!CONFIRMABLE.has(job!.status);
@@ -48,8 +53,10 @@ export async function POST(request:Request,{params}:{params:Promise<{id:string}>
       if(new Set(selectedSlots).size!==value.images.length)throw new Error("每个姿势位置只能确认一张结果图");
       if(selectedSlots.some(slot=>project.poseReviewStates?.[String(slot)]!=="approved"))throw new Error("选中的姿势结果必须逐张人工审核通过后才能确认");
       await confirmSelected();
+      const confirmedPoseImages=mergeConfirmedPoseImages(project.confirmedPoseImages||[],allJobs,selected.map((job,index)=>({slot:job!.slot!,url:value.images[index]})));
+      if(confirmedPoseImages.length<2)throw new Error("进入复色至少需要两张已审核姿势；可保留旧姿势并只替换本次重做的姿势");
       const hasRecolor=Boolean((project.targetColors||[]).some(color=>color.poseResults?.length));
-      return NextResponse.json(await updateProject(id,{confirmedPoseImages:value.images,currentStep:Math.max(project.currentStep,4),status:hasRecolor?"需要重新审核":"已确认",dependencyStatus:hasRecolor?"needs_review":"current",stepStatuses:{...project.stepStatuses,"3":"confirmed","4":hasRecolor?"stale":"ready","5":hasRecolor?"stale":"not_started"}}));
+      return NextResponse.json(await updateProject(id,{confirmedPoseImages,currentStep:Math.max(project.currentStep,4),status:hasRecolor?"需要重新审核":"已确认",dependencyStatus:hasRecolor?"needs_review":"current",stepStatuses:{...project.stepStatuses,"3":"confirmed","4":hasRecolor?"stale":"ready","5":hasRecolor?"stale":"not_started"}}));
     }
     const targetIds=[...new Set(selected.map(job=>job!.targetColorId))];
     if(targetIds.length!==1||!targetIds[0])throw new Error("一次确认的复色图必须属于同一个目标颜色");

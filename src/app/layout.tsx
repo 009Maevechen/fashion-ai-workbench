@@ -2,6 +2,7 @@ import "./globals.css";
 import "./workflow.css";
 import "./header.css";
 import "./portfolio.css";
+import "./studio.css";
 import RootShell from "@/components/RootShell";
 import ProductionNavigationGuard from "@/components/workbench/ProductionNavigationGuard";
 import { Suspense } from "react";

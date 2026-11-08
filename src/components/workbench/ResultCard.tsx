@@ -1,12 +1,17 @@
 "use client";
 import { useState } from "react";
 import type { Job } from "@/lib/db";
+import { normalizeStoredGenerationError } from "@/lib/generation-retry";
 import type { CorrectionCommandPlan } from "@/lib/correction-command";
 import { thumbnailUrl } from "@/lib/image-url";
 import CopyImageButton from "./CopyImageButton";
 import LazyThumbnail from "./LazyThumbnail";
+import {TaskStatus} from "./TaskStatus";
+import {isActiveJob} from "@/lib/task-presentation";
+import {ConfirmDialog,ProgressIndicator} from "@/components/ui/StudioUI";
 
 const LABELS: Record<string, string> = {
+  idle: "未生成",
   queued: "等待模型",
   generating: "正在生成",
   success: "生成成功",
@@ -33,6 +38,7 @@ const PHASES: Record<string, string> = {
 };
 export default function ResultCard({
   job,
+  imageUrl,
   label,
   pending,
   selected,
@@ -43,8 +49,10 @@ export default function ResultCard({
   onCorrect,
   onInpaint,
   correctionBusy,
+  busy=false,
 }: {
   job?: Job;
+  imageUrl?: string;
   label: string;
   pending?: boolean;
   selected?: boolean;
@@ -55,7 +63,30 @@ export default function ResultCard({
   onCorrect?: (request: string, plan: CorrectionCommandPlan) => void;
   onInpaint?: () => void;
   correctionBusy?: boolean;
+  busy?:boolean;
 }) {
+  const [retryOpen,setRetryOpen]=useState(false);
+  const [inFlightWarning,setInFlightWarning]=useState("");
+  const [checkingInFlight,setCheckingInFlight]=useState(false);
+  // 重新生成前查一下：同一服务商、同一模型最近是否有断开但可能仍在服务商处生成的请求。
+  // 只提醒，由用户确认；查询失败时按原有流程继续，不会因此拦住用户。
+  async function requestRetry(){
+    setCheckingInFlight(true);
+    let warning="";
+    try{
+      if(job?.providerId&&job.model){
+        const query=new URLSearchParams({providerId:job.providerId,modelId:job.model});
+        const response=await fetch(`/api/billing-exposure?${query}`,{cache:"no-store"});
+        if(response.ok){
+          const data=(await response.json()) as {inFlight?:{warning?:string}|null};
+          warning=data.inFlight?.warning||"";
+        }
+      }
+    }catch{/* 查询失败不影响重新生成 */}
+    setCheckingInFlight(false);
+    setInFlightWarning(warning);
+    if(url||warning)setRetryOpen(true);else onRetry?.();
+  }
   const [correction, setCorrection] = useState("");
   const [commandPlan, setCommandPlan] = useState<CorrectionCommandPlan | null>(
       null,
@@ -80,23 +111,23 @@ export default function ResultCard({
       setParsing(false);
     }
   }
-  const url = job?.outputImages[0],
+  const url = imageUrl || job?.outputImages[0],
     status = job?.status || (pending ? "queued" : "idle"),
     labelText =
       job?.correctionQualityCheck && !job.correctionQualityCheck.passed
         ? "画质下降·需要重做"
         : job?.phase && !["success", "failed"].includes(job.phase)
         ? PHASES[job.phase]
-        : LABELS[status] || "等待生成";
+        : LABELS[status] || "未生成";
   return (
     <article className={selected ? "result-card selected" : "result-card"}>
       <div className="result-title">
         <b>{label}</b>
-        <span
+        {job&&!(job.correctionQualityCheck&&!job.correctionQualityCheck.passed)?<TaskStatus job={job}/>:<span
           className={`badge ${status === "failed" || status === "interrupted" || status === "needs_redo" ? "failed" : status === "confirmed" || status === "success" ? "success" : "wait"}`}
         >
           {labelText}
-        </span>
+        </span>}
       </div>
       {url ? (
         <button
@@ -121,76 +152,88 @@ export default function ResultCard({
           </span>
         </div>
       )}
+      {job&&isActiveJob(job)&&<ProgressIndicator label="任务仍在后台进行，可在任务中心取消"/>}
       {job?.qualityIssues && job.qualityIssues.length > 0 && (
-        <div className="quality-issues">
-          <b>
-            {job?.correctionQualityCheck && !job.correctionQualityCheck.passed
-              ? "生成画质未通过"
-              : job?.correctionCheck && !job.correctionCheck.passed
-              ? "咒语命令未通过"
-              : status === "needs_redo"
-                ? "服装细节未通过"
-                : "画质需复核"}
-          </b>
-          {job.qualityIssues.map((issue, index) => (
-            <span key={index}>{issue}</span>
-          ))}
-        </div>
+        <details className="quality-issues result-evidence">
+          <summary>
+            <b>
+              {job?.correctionQualityCheck && !job.correctionQualityCheck.passed
+                ? "生成画质未通过"
+                : job?.correctionCheck && !job.correctionCheck.passed
+                ? "咒语命令未通过"
+                : status === "needs_redo"
+                  ? "服装细节未通过"
+                  : "画质需复核"}
+            </b>
+            <span>查看 {job.qualityIssues.length} 项原因</span>
+          </summary>
+          <ul>
+            {job.qualityIssues.map((issue, index) => (
+              <li key={index}>{issue}</li>
+            ))}
+          </ul>
+        </details>
       )}
       {job?.consistencyCheck && (
-        <div className={`subject-fidelity ${job.consistencyCheck.status}`}>
-          <b>
-            {job.consistencyCheck.status === "passed"
-              ? "服装细节校验通过"
-              : job.consistencyCheck.status === "needs_redo" ||
-                  job.consistencyCheck.status === "failed"
-                ? "服装细节校验未通过"
-                : "服装细节需要复核"}
-            {job.consistencyCheck.score !== undefined
-              ? ` · ${job.consistencyCheck.score}分`
-              : ""}
-          </b>
-          <span>{job.consistencyCheck.summary}</span>
+        <details className={`subject-fidelity result-evidence ${job.consistencyCheck.status}`}>
+          <summary>
+            <b>
+              {job.consistencyCheck.status === "passed"
+                ? "服装细节通过"
+                : job.consistencyCheck.status === "needs_redo" ||
+                    job.consistencyCheck.status === "failed"
+                  ? "服装细节未通过"
+                  : "服装细节复核"}
+              {job.consistencyCheck.score !== undefined
+                ? ` · ${job.consistencyCheck.score}分`
+                : ""}
+            </b>
+            <span>查看说明</span>
+          </summary>
+          <p>{job.consistencyCheck.summary}</p>
           {job.consistencyCheck.issues.length > 0 && (
-            <details>
-              <summary>
-                查看 {job.consistencyCheck.issues.length} 项细节问题
-              </summary>
-              <ul>
-                {job.consistencyCheck.issues.map((issue, index) => (
-                  <li key={index}>{issue}</li>
-                ))}
-              </ul>
-            </details>
+            <ul>
+              {job.consistencyCheck.issues.map((issue, index) => (
+                <li key={index}>{issue}</li>
+              ))}
+            </ul>
           )}
-        </div>
+        </details>
       )}
       {job?.subjectFidelity && (
-        <div className={`subject-fidelity ${job.subjectFidelity.status}`}>
-          <b>
-            {job.subjectFidelity.status === "passed"
-              ? "换装主体校验通过"
-              : job.subjectFidelity.status === "failed"
-                ? "换装主体校验失败"
-                : "换装主体需复核"}{" "}
-            · {job.subjectFidelity.score}分
-          </b>
-          <span>{job.subjectFidelity.summary}</span>
+        <details className={`subject-fidelity result-evidence ${job.subjectFidelity.status}`}>
+          <summary>
+            <b>
+              {job.subjectFidelity.status === "passed"
+                ? "换装主体通过"
+                : job.subjectFidelity.status === "failed"
+                  ? "换装主体失败"
+                  : "换装主体复核"}{" "}
+              · {job.subjectFidelity.score}分
+            </b>
+            <span>查看说明</span>
+          </summary>
+          <p>{job.subjectFidelity.summary}</p>
           {job.subjectFidelity.issues.length > 0 && (
-            <details>
-              <summary>查看 {job.subjectFidelity.issues.length} 项问题</summary>
-              <ul>
-                {job.subjectFidelity.issues.map((issue, index) => (
-                  <li key={index}>{issue}</li>
-                ))}
-              </ul>
-            </details>
+            <ul>
+              {job.subjectFidelity.issues.map((issue, index) => (
+                <li key={index}>{issue}</li>
+              ))}
+            </ul>
           )}
-        </div>
+        </details>
       )}
       {job?.correctionPlan && (
         <details className="correction-plan correction-plan-persisted">
           <summary>查看本次实际执行的强制规则</summary>
+          <span>
+            解析来源：
+            {job.correctionPlan.refinement?.source === "model"
+              ? `模型 ${job.correctionPlan.refinement.model || "已配置文本模型"}`
+              : job.correctionPlan.refinement?.source === "deterministic"
+                ? `本地规则解析（模型未参与）${job.correctionPlan.refinement.reason ? `：${job.correctionPlan.refinement.reason}` : ""}`
+                : "历史任务未记录"}
+          </span>
           <span>原始咒语：{job.correctionPlan.original}</span>
           <span>必须修改：{job.correctionPlan.mustChange.join("；")}</span>
           <span>必须保留：{job.correctionPlan.mustKeep.join("；")}</span>
@@ -203,54 +246,48 @@ export default function ResultCard({
         </details>
       )}
       {job?.correctionCheck && (
-        <div
+        <details
           className={`subject-fidelity ${job.correctionCheck.passed ? "passed" : "needs_redo"}`}
         >
-          <b>
-            {job.correctionCheck.passed
-              ? "咒语命中检查通过"
-              : "咒语命中检查未通过"}{" "}
-            · {job.correctionCheck.score}分
-          </b>
-          <span>{job.correctionCheck.summary}</span>
+          <summary>
+            <b>
+              {job.correctionCheck.passed
+                ? "咒语命中通过"
+                : "咒语命中未通过"}{" "}
+              · {job.correctionCheck.score}分
+            </b>
+            <span>查看说明</span>
+          </summary>
+          <p>{job.correctionCheck.summary}</p>
           {!job.correctionCheck.passed && (
-            <details open>
-              <summary>
-                查看未命中与越界修改（
-                {job.correctionCheck.missed.length +
-                  job.correctionCheck.violations.length}
-                项）
-              </summary>
-              <ul>
-                {job.correctionCheck.missed.map((item, index) => (
-                  <li key={`missed-${index}`}>未命中：{item}</li>
-                ))}
-                {job.correctionCheck.violations.map((item, index) => (
-                  <li key={`violation-${index}`}>错误改变：{item}</li>
-                ))}
-              </ul>
-            </details>
+            <ul>
+              {job.correctionCheck.missed.map((item, index) => (
+                <li key={`missed-${index}`}>未命中：{item}</li>
+              ))}
+              {job.correctionCheck.violations.map((item, index) => (
+                <li key={`violation-${index}`}>错误改变：{item}</li>
+              ))}
+            </ul>
           )}
-        </div>
+        </details>
       )}
       {job?.correctionQualityCheck && (
-        <div
+        <details
           className={`subject-fidelity ${job.correctionQualityCheck.passed ? "passed" : "needs_redo"}`}
         >
-          <b>
-            {job.correctionQualityCheck.passed
-              ? "生成画质保持通过"
-              : "生成画质下降"}
-          </b>
-          <span>
+          <summary>
+            <b>{job.correctionQualityCheck.passed ? "画质保持通过" : "画质下降"}</b>
+            <span>查看指标</span>
+          </summary>
+          <p>
             分辨率：{job.correctionQualityCheck.baselineWidth}×
             {job.correctionQualityCheck.baselineHeight} →{" "}
             {job.correctionQualityCheck.outputWidth}×
             {job.correctionQualityCheck.outputHeight}；锐度：
             {Math.round(job.correctionQualityCheck.baselineSharpness)} →{" "}
             {Math.round(job.correctionQualityCheck.outputSharpness)}
-          </span>
-        </div>
+          </p>
+        </details>
       )}
       <div className="result-actions">
         <button
@@ -267,7 +304,7 @@ export default function ResultCard({
           </a>
         )}
         {url && <CopyImageButton url={url} />}
-        <button className="text-button" type="button" onClick={onRetry}>
+        <button className="text-button" type="button" disabled={!onRetry||busy||checkingInFlight||Boolean(job&&isActiveJob(job))} onClick={()=>{void requestRetry()}}>
           ↻ 重新生成
         </button>
         {url && onInpaint && (
@@ -282,7 +319,8 @@ export default function ResultCard({
         {(status === "failed" ||
           status === "interrupted" ||
           status === "needs_redo") &&
-          onFallbackRetry && (
+          onFallbackRetry &&
+          job?.moderation?.errorCode !== "provider_content_policy_rejected" && (
             <button
               className="text-button fallback-button"
               type="button"
@@ -292,16 +330,17 @@ export default function ResultCard({
             </button>
           )}
       </div>
+      <ConfirmDialog open={retryOpen} title={inFlightWarning?"上一次请求可能还在生成，仍要重新生成？":"重新生成这张图片？"} description={inFlightWarning?`${inFlightWarning}将提交一次新的模型请求并产生对应服务用量；建议先到服务商日志确认上一次的结果。`:"将提交一次新的模型请求并产生对应服务用量。当前图片可从历史记录查看。"} confirmLabel="重新生成" busy={busy} onClose={()=>setRetryOpen(false)} onConfirm={()=>{setRetryOpen(false);onRetry?.()}}/>
       {job && (
-        <small className="job-model-line">
+        <details className="studio-model-meta"><summary>生成信息</summary><small className="job-model-line">
           {job.provider} · {job.model}
           {job.modelSlot === "fallback" ? "（备用）" : ""}
-        </small>
+        </small></details>
       )}
       {(job?.error || job?.errorMessage) && (
         <details className="error">
           <summary>查看错误原因</summary>
-          {job.error || job.errorMessage}
+          {normalizeStoredGenerationError(job.error || job.errorMessage || "")}
         </details>
       )}
       {url && onCorrect && (
@@ -334,6 +373,18 @@ export default function ResultCard({
             {commandPlan && (
               <div className="correction-plan">
                 <b>强制修改规则</b>
+                <span>
+                  解析来源：
+                  {commandPlan.refinement?.source === "model"
+                    ? `模型 ${commandPlan.refinement.model || "已配置文本模型"}`
+                    : "本地规则解析（模型未参与）"}
+                </span>
+                {commandPlan.refinement?.source === "deterministic" && (
+                  <span className="error">
+                    {commandPlan.refinement.reason ||
+                      "解析模型不可用，请逐条确认规则后再执行。"}
+                  </span>
+                )}
                 <span>必须修改：{commandPlan.mustChange.join("；")}</span>
                 <span>必须保留：{commandPlan.mustKeep.join("；")}</span>
                 <span>禁止修改：{commandPlan.forbiddenChanges.join("；")}</span>
@@ -369,7 +420,7 @@ export default function ResultCard({
       )}
       {url && onSelect && (
         <label className="select-row">
-          <input type="radio" checked={selected} onChange={onSelect} />
+          <input type="radio" checked={Boolean(selected)} onChange={() => {}} onClick={onSelect} />
           {selected ? "已选择此结果" : "选择此结果"}
         </label>
       )}

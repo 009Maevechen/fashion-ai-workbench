@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { Project } from "@/lib/db";
 import { projectModuleHref, projectResumeHref, workbenchSkuHref } from "@/lib/project-navigation";
 import WorkflowModelSelector from "@/components/workbench/WorkflowModelSelector";
@@ -29,6 +29,7 @@ import TaskCenter from "@/components/TaskCenter";
 import LocalFilesMenu from "@/components/LocalFilesMenu";
 import ModelStatusMenu from "@/components/ModelStatusMenu";
 import {useProductionNavigation} from "@/components/workbench/ProductionNavigationGuard";
+import {Button, Modal, Tooltip} from "@/components/ui/StudioUI";
 
 const MODULES = [
   { segment: "details", icon: IconDoc, label: "商品资料" },
@@ -41,6 +42,9 @@ const MODULES = [
 export default function AppChrome({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const {navigate}=useProductionNavigation();
+  const [shortcutsOpen,setShortcutsOpen]=useState(false);
+  const [projectSearchOpen,setProjectSearchOpen]=useState(false);
+  const projectInputRef=useRef<HTMLInputElement>(null);
   const [collapsed, setCollapsed] = useState(false),
     [apiState, setApiState] = useState("检查中"),
     [monthly, setMonthly] = useState(0),
@@ -50,7 +54,8 @@ export default function AppChrome({ children }: { children: React.ReactNode }) {
     [activeMenu, setActiveMenu] = useState<"tasks" | "files" | "model" | null>(null),
     [runningCount, setRunningCount] = useState(0),
     [refreshing, setRefreshing] = useState(false),
-    [recoveryNotice,setRecoveryNotice]=useState("");
+    [recoveryNotice,setRecoveryNotice]=useState(""),
+    [desktopVersion,setDesktopVersion]=useState("");
   const parts = pathname.split("/"),
     projectId = pathname.startsWith("/projects/") ? parts[2] : "",
     activeModule = parts[3] || "",
@@ -105,7 +110,7 @@ export default function AppChrome({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     const desktop = (
       window as typeof window & {
-        desktop?: { getAppInfo?: () => Promise<{ platform?: string }> };
+        desktop?: { getAppInfo?: () => Promise<{ platform?: string; version?: string; releaseLabel?: string }> };
       }
     ).desktop;
     let active = true;
@@ -115,6 +120,7 @@ export default function AppChrome({ children }: { children: React.ReactNode }) {
       const root = document.documentElement;
       root.dataset.desktopPlatform = info.platform;
       root.classList.toggle("desktop-platform-win32", info.platform === "win32");
+      if(info.version)setDesktopVersion(`${info.releaseLabel||""} · ${info.version}`.replace(/^ · /,""));
     }).catch(() => {
       // 浏览器版本没有 Electron 桥接时继续使用默认网页样式。
     });
@@ -133,7 +139,7 @@ export default function AppChrome({ children }: { children: React.ReactNode }) {
       (item) =>
         `${item.sku} ${item.productName}` === value || item.sku === value,
     );
-    if (project) navigate(projectResumeHref(project));
+    if (project) {setProjectSearchOpen(false);navigate(projectResumeHref(project));}
   }
   async function refreshCurrentPage() {
     if (refreshing) return;
@@ -176,22 +182,37 @@ export default function AppChrome({ children }: { children: React.ReactNode }) {
       projects.map((project) => project.id),
       projectsLoaded,
     );
+  useEffect(()=>{
+    const handler=(event:KeyboardEvent)=>{
+      if(event.defaultPrevented)return;
+      const editing=event.target instanceof Element&&Boolean(event.target.closest('input,textarea,select,[contenteditable="true"]'));
+      if((event.metaKey||event.ctrlKey)&&event.key.toLowerCase()==="k"){
+        if(document.querySelector('[aria-modal="true"]'))return;
+        event.preventDefault();setProjectSearchOpen(true);requestAnimationFrame(()=>projectInputRef.current?.focus());
+      }else if(event.key==="?"&&!editing&&!event.metaKey&&!event.ctrlKey){event.preventDefault();setShortcutsOpen(true)}
+    };
+    window.addEventListener("keydown",handler);return()=>window.removeEventListener("keydown",handler);
+  },[]);
   return (
     <div className={collapsed ? "app-shell nav-collapsed" : "app-shell"}>
+      <a className="studio-skip-link" href="#studio-main">跳到工作区</a>
       <header className="global-header">
         <Link className="wordmark" href={workbenchHref}>
           <span className="wordmark-icon"><AppLogo /></span>
           <b>AI服装工作台</b>
         </Link>
-        <div className="project-selector">
+        <div className={`project-selector ${projectSearchOpen?"open":""}`}>
+          <button type="button" className="project-search-trigger" aria-label="搜索并切换商品" aria-expanded={projectSearchOpen} onClick={()=>{const next=!projectSearchOpen;setProjectSearchOpen(next);if(next)requestAnimationFrame(()=>projectInputRef.current?.focus())}}>⌕</button>
           <span>项目 /</span>
           <input
+            ref={projectInputRef}
             list="project-options"
             value={projectQuery}
             onChange={(event) => choose(event.target.value)}
             onBlur={() => { if (current) setProjectQuery(`${current.sku} ${current.productName}`); }}
             placeholder="搜索SKU或商品名称"
             aria-label="项目选择器"
+            onKeyDown={event=>{if(event.key==="Escape")setProjectSearchOpen(false)}}
           />
           <datalist id="project-options">
             {projects.slice(0, 20).map((project) => (
@@ -250,7 +271,7 @@ export default function AppChrome({ children }: { children: React.ReactNode }) {
               href={workbenchHref}
             >
               <span className="nav-icon"><IconGrid /></span>
-              <span className="nav-label">商品表格 / SKU</span>
+              <span className="nav-label">商品 / SKU</span>
             </Link>
           </section>
           <section className="nav-section">
@@ -298,7 +319,7 @@ export default function AppChrome({ children }: { children: React.ReactNode }) {
               href="/libraries/poses"
             >
               <span className="nav-icon"><IconLibrary /></span>
-              <span className="nav-label">姿势库</span>
+              <span className="nav-label">姿势参考库</span>
             </Link>
             <Link
               className={
@@ -309,7 +330,7 @@ export default function AppChrome({ children }: { children: React.ReactNode }) {
               href="/visual-reference"
             >
               <span className="nav-icon"><IconEye /></span>
-              <span className="nav-label">视觉参考</span>
+              <span className="nav-label">视觉参考库</span>
             </Link>
             <Link
               className={
@@ -320,7 +341,7 @@ export default function AppChrome({ children }: { children: React.ReactNode }) {
               href="/libraries/product-skills"
             >
               <span className="nav-icon"><IconShirt /></span>
-              <span className="nav-label">产品 Skill</span>
+              <span className="nav-label">选品与产品 Skill</span>
             </Link>
           </section>
           <section className="nav-section">
@@ -349,7 +370,9 @@ export default function AppChrome({ children }: { children: React.ReactNode }) {
           <span>本月生成任务</span>
           <strong>{monthly}</strong>
           <small>来自真实任务记录</small>
+          {desktopVersion&&<small>当前版本 {desktopVersion}</small>}
         </div>
+        <Tooltip text="快捷键帮助 · ?"><Button variant="ghost" className="studio-shortcuts-trigger" onClick={()=>setShortcutsOpen(true)} aria-label="查看键盘快捷键">⌨ <span>快捷键</span></Button></Tooltip>
         <button
           className="collapse-button"
           onClick={() => setCollapsed((value) => !value)}
@@ -358,7 +381,8 @@ export default function AppChrome({ children }: { children: React.ReactNode }) {
           <IconChevron style={{ transform: collapsed ? "rotate(180deg)" : "none" }} />
         </button>
       </aside>
-      <main className="app-main">{recoveryNotice&&<div className="notice workspace-notice" role="status">{recoveryNotice}<button type="button" className="text-button" onClick={()=>setRecoveryNotice("")}>知道了</button></div>}{children}</main>
+      <main id="studio-main" className="app-main" tabIndex={-1}>{recoveryNotice&&<div className="notice workspace-notice" role="status">{recoveryNotice}<button type="button" className="text-button" onClick={()=>setRecoveryNotice("")}>知道了</button></div>}{children}</main>
+      <Modal open={shortcutsOpen} title="键盘快捷键" onClose={()=>setShortcutsOpen(false)}><dl className="studio-shortcut-list"><div><dt>搜索并切换商品</dt><dd><kbd>⌘ / Ctrl</kbd> + <kbd>K</kbd></dd></div><div><dt>打开快捷键帮助</dt><dd><kbd>?</kbd></dd></div><div><dt>关闭弹窗</dt><dd><kbd>Esc</kbd></dd></div><div><dt>预览上一张 / 下一张</dt><dd><kbd>←</kbd> <kbd>→</kbd></dd></div><div><dt>移动 / 操作焦点</dt><dd><kbd>Tab</kbd> / <kbd>Enter</kbd></dd></div><div><dt>上传卡片粘贴图片</dt><dd><kbd>⌘ / Ctrl</kbd> + <kbd>V</kbd></dd></div></dl></Modal>
       <TaskCenter open={activeMenu === "tasks"} onClose={() => setActiveMenu(null)} onRunningCount={setRunningCount} />
       <LocalFilesMenu open={activeMenu === "files"} onClose={() => setActiveMenu(null)} sku={current?.sku} />
       <ModelStatusMenu open={activeMenu === "model"} onClose={() => setActiveMenu(null)} />

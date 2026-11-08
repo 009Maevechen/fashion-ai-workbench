@@ -14,6 +14,8 @@ const AI_ENHANCE_PROMPT =
 // 优先用图片模型做真正的 AI 超分增强；模型失败时回退到确定性高清放大。
 async function aiEnhance(sku:string,imageUrl:string){
   const choice=await resolveWorkflowModel("recolor","quality","primary");
+  // FASHN / BFL 是服装编辑模型，不是超分模型；让它“变高清”会花积分并可能改动商品，直接用本地确定性放大。
+  if(choice.type==="fashn"||choice.type==="bfl")throw new Error(`${choice.name} 不提供高清放大，已改用本地放大`);
   const sourceBuffer=await localImage(imageUrl);
   const prepared=await prepareProviderInput(sourceBuffer);
   const generated=await generateImage({
@@ -26,7 +28,7 @@ async function aiEnhance(sku:string,imageUrl:string){
   },choice);
   const downloaded=generated.imageBase64
     ?{buffer:Buffer.from(generated.imageBase64,"base64"),mime:generated.mimeType||"image/jpeg"}
-    :await downloadImage(generated.temporaryImageUrl!);
+    :await downloadImage(generated.temporaryImageUrl!,undefined,generated.trustedImageHost);
   return downloaded.buffer;
 }
 

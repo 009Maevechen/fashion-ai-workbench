@@ -29,14 +29,31 @@
     }
   },
   "include": [
-    "**/*.ts",
-    "**/*.tsx",
     ".next-build/types/**/*.ts",
-    ".next-dev/types/**/*.ts",
+    ".next-dev/types/app/**/*.ts",
+    ".next-dev/types/cache-life.d.ts",
+    ".next-dev/types/routes.d.ts",
+    ".next-dev/types/validator.ts",
     ".next/types/**/*.ts",
-    "next-env.d.ts"
+    "next-env.d.ts",
+    "next.config.ts",
+    "src/**/*.ts",
+    "src/**/*.tsx",
+    "tests/**/*.ts",
+    ".next-dev/types/**/*.ts"
   ],
   "exclude": [
-    "node_modules"
+    "node_modules",
+    ".next/types/**/* *.ts",
+    ".next-build/types/**/* *.ts",
+    ".next-dev/types/**/* *.ts",
+    "desktop-runtime",
+    "out",
+    "release",
+    "outputs",
+    "uploads",
+    "data",
+    "logs",
+    "temp"
   ]
 }

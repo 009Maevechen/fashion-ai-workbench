@@ -9,25 +9,53 @@ import { resizeToJpeg } from "../image-limits";
 import { resolveRecolorConsistencyStatus } from "../recolor-structure";
 import { resolveTryonDetailStatus } from "../garment-detail-lock";
 import { resolveRecolorReferenceEvidence } from "../recolor-reference-source";
+import { poseConsistencyInputs, resolvePoseConsistencyStatus } from "../pose-task-contract";
+import { isTransientQcFailure, lenientList } from "../qc-parse";
 
-const checkSchema = z.object({
+const issueText = z
+  .string()
+  .min(1)
+  .max(1000)
+  .transform((value) => value.trim().slice(0, 200));
+
+const repairTarget = z.object({
+  type: z.enum([
+    "buttons",
+    "pockets",
+    "stripes",
+    "trim",
+    "stitching",
+    "print",
+    "embroidery",
+    "paneling",
+    "neckline",
+    "sleeve",
+    "hem",
+    "fabric",
+    "other",
+  ]),
+  description: z.string().min(1).max(300),
+  boundingBox: z
+    .object({
+      x: z.coerce.number().min(0).max(1),
+      y: z.coerce.number().min(0).max(1),
+      width: z.coerce.number().positive().max(1),
+      height: z.coerce.number().positive().max(1),
+    })
+    .optional(),
+  confidence: z.coerce.number().min(0).max(1),
+});
+
+export const checkSchema = z.object({
   consistent: z.boolean(),
   score: z.coerce.number().min(0).max(100),
   summary: z
     .string()
-    .min(1)
-    .max(2000)
-    .transform((value) => value.trim().slice(0, 500)),
-  issues: z
-    .array(
-      z
-        .string()
-        .min(1)
-        .max(1000)
-        .transform((value) => value.trim().slice(0, 200)),
-    )
-    .max(12)
-    .default([]),
+    .max(4000)
+    .optional()
+    .default("")
+    .transform((value) => value.trim().slice(0, 500) || "质检模型未给出结论说明"),
+  issues: lenientList(issueText, 12),
   checks: z.object({
     singleSourceGarment: z.boolean().optional().default(false),
     silhouette: z.boolean(),
@@ -48,49 +76,25 @@ const checkSchema = z.object({
     regionIsolation: z.boolean().optional(),
     person: z.boolean().optional(),
     composition: z.boolean().optional(),
+    poseView: z.boolean().optional(),
+    poseLimbs: z.boolean().optional(),
+    garmentFromModel: z.boolean().optional(),
     occlusion: z.boolean().optional(),
     cleanliness: z.boolean().optional(),
     toneIntegrity: z.boolean().optional(),
     artifactFree: z.boolean().optional(),
   }),
-  repairTargets: z
-    .array(
-      z.object({
-        type: z.enum([
-          "buttons",
-          "pockets",
-          "stripes",
-          "trim",
-          "stitching",
-          "print",
-          "embroidery",
-          "paneling",
-          "neckline",
-          "sleeve",
-          "hem",
-          "fabric",
-          "other",
-        ]),
-        description: z.string().min(1).max(300),
-        boundingBox: z
-          .object({
-            x: z.coerce.number().min(0).max(1),
-            y: z.coerce.number().min(0).max(1),
-            width: z.coerce.number().positive().max(1),
-            height: z.coerce.number().positive().max(1),
-          })
-          .optional(),
-        confidence: z.coerce.number().min(0).max(1),
-      }),
-    )
-    .max(8)
-    .default([]),
+  repairTargets: lenientList(repairTarget, 8),
 });
 
-async function compactImage(url: string) {
+async function compactImage(url: string, maxEdge = 1024, quality = 82) {
   const input = await localImage(url);
-  return toDataUrl(await resizeToJpeg(input, 1024, 82), "image/jpeg");
+  return toDataUrl(await resizeToJpeg(input, maxEdge, quality), "image/jpeg");
 }
+
+/** 让质检回答保持简短：回答越长，越容易撞上网关约 75 秒的等待上限。 */
+const CONCISE_QC_RULE =
+  "\n【回答长度】issues 最多 8 条，每条不超过 40 个字，只写最严重、最确定的问题；summary 不超过 80 个字；repairTargets 最多 5 条。";
 
 export async function checkGarmentConsistency(
   project: Project,
@@ -106,19 +110,17 @@ export async function checkGarmentConsistency(
         job.inputImages[0] ||
         project.confirmedTryonImage
       : undefined;
-  const poseGarmentSource =
-    job.workflow === "pose" ? project.assets.garmentImage : undefined;
   const source =
     job.workflow === "recolor"
       ? job.sourceModelImage ||
         job.inputImages[0] ||
         project.confirmedPoseImages?.[(job.slot || 1) - 1]
       : job.workflow === "tryon"
-        ? project.garmentDetailLock?.sourceImage ||
+        ? job.inputImages[1] ||
+          project.garmentDetailLock?.sourceImage ||
           project.assets.garmentCropImage ||
-          project.assets.garmentImage ||
-          job.inputImages[1]
-        : poseGarmentSource || posePersonSource;
+          project.assets.garmentImage
+        : posePersonSource;
   if (!source)
     throw new Error("找不到原产品服装基准图，请先保留产品图或输入图");
   if (job.workflow === "pose" && !posePersonSource)
@@ -136,8 +138,9 @@ export async function checkGarmentConsistency(
   const tryonDetailReferences =
     job.workflow === "tryon"
       ? job.detailReferenceImages ||
-        project.garmentDetailLock?.detailReferences ||
-        []
+        (project.garmentDetailLock?.sourceImage === source
+          ? project.garmentDetailLock.detailReferences
+          : [])
       : [];
   const inputs =
     job.workflow === "recolor"
@@ -148,21 +151,32 @@ export async function checkGarmentConsistency(
             ...tryonDetailReferences.map((reference) => reference.image),
             output,
           ]
-        : job.workflow === "pose" && poseGarmentSource
-          ? [poseGarmentSource, posePersonSource!, output]
-          : [source, output];
-  const parsed = checkSchema.parse(
-    await requestMultiVisionJson(
-      runtime,
-      await Promise.all(inputs.map(compactImage)),
-      "你是严格的电商服装质检员。必须基于可见证据判断，不得因人物姿势或背景不同而误判。",
-      garmentConsistencyPrompt(
-        job.workflow as "tryon" | "pose" | "recolor",
-        project,
-        job,
+        : poseConsistencyInputs(job, output);
+  const prompt =
+    garmentConsistencyPrompt(
+      job.workflow as "tryon" | "pose" | "recolor",
+      project,
+      job,
+    ) + CONCISE_QC_RULE;
+  const ask = async (maxEdge: number) =>
+    checkSchema.parse(
+      await requestMultiVisionJson(
+        runtime,
+        await Promise.all(inputs.map((url) => compactImage(url, maxEdge, job.workflow === "tryon" ? 94 : 82))),
+        job.workflow === "pose"
+          ? "你是严格的电商姿势与服装质检员。本次只有最后一张是待检结果，其他全是参考依据，不得评价三组结果。朝向、四肢和接触点必须匹配本张姿势参考；服装匹配本次模特底图。只判断可见证据，头脸在画外不得虚构脸型或发型差异。"
+          : "你是严格的电商服装质检员。必须基于可见证据判断，不得因人物姿势或背景不同而误判。",
+        prompt,
       ),
-    ),
-  );
+    );
+  let parsed: z.infer<typeof checkSchema>;
+  try {
+    parsed = await ask(job.workflow === "tryon" ? 2048 : 1024);
+  } catch (error) {
+    if (!isTransientQcFailure(error)) throw error;
+    await new Promise((resolve) => setTimeout(resolve, 4000));
+    parsed = await ask(job.workflow === "tryon" ? 1400 : 768);
+  }
   const recolorChecks = {
     ...parsed.checks,
     colorMapping: parsed.checks.colorMapping ?? false,
@@ -203,13 +217,7 @@ export async function checkGarmentConsistency(
               missingDesigns: parsed.checks.missingDesigns,
             },
           })
-        : parsed.checks.person === false
-          ? "failed"
-          : parsed.consistent &&
-              parsed.checks.person === true &&
-              parsed.score >= 85
-            ? "passed"
-            : "needs_review";
+        : resolvePoseConsistencyStatus(parsed);
   return {
     status,
     score: Math.round(parsed.score),

@@ -1,9 +1,14 @@
 import { NextResponse } from "next/server";
-import { getProject, updateProject } from "@/lib/db";
-import { localImage, saveOutput } from "@/lib/ai/storage";
+import { getProject, updateProject, type ProductDetailAssetKey } from "@/lib/db";
+import { localImage, moveFileToTrash, saveOutput } from "@/lib/ai/storage";
 import { rotatedDimensions, rotateAndExtract } from "@/lib/image-limits";
 
 type Region = { x: number; y: number; width: number; height: number };
+const AI_DETAIL_KEYS = [
+  "productFrontImage", "productBackImage", "productDetailImage", "printCloseupImage",
+  "buttonCloseupImage", "pocketCloseupImage", "necklineCloseupImage", "sleeveCloseupImage",
+  "hemCloseupImage", "stitchingCloseupImage", "fabricTextureImage", "colorReferenceImage",
+] as const satisfies readonly ProductDetailAssetKey[];
 
 export async function POST(request: Request, { params }: { params: Promise<{ id: string }> }) {
   try {
@@ -20,7 +25,22 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     const cropHeight = Math.min(height - top, Math.max(10, Math.round(region.height * height)));
     const output = await rotateAndExtract(input, { left, top, width: cropWidth, height: cropHeight }, 96);
     const url = await saveOutput(project.sku, "source", `garment-crop-${crypto.randomUUID()}.jpg`, output);
-    await updateProject(id, { assets: { ...project.assets, garmentCropImage: url, garmentCropRegion: region }, garmentDetailLock: undefined });
+    const assets = { ...project.assets, garmentCropImage: url, garmentCropRegion: region };
+    const assetEvidence = { ...(project.assetEvidence || {}) };
+    const stalePaths = new Set<string>([
+      ...(project.assets.garmentCropImage ? [project.assets.garmentCropImage] : []),
+      ...(project.productVisualAnalysis?.regions || []).flatMap((item) => [item.cropPath, item.upscalePath]),
+    ]);
+    for (const assetKey of AI_DETAIL_KEYS) {
+      if (assetEvidence[assetKey]?.source !== "ai_crop") continue;
+      const oldPath = assets[assetKey];
+      if (typeof oldPath === "string") stalePaths.add(oldPath);
+      delete assets[assetKey];
+      delete assetEvidence[assetKey];
+    }
+    await updateProject(id, { assets, assetEvidence, productVisualAnalysis: undefined, garmentDetailLock: undefined });
+    for (const stalePath of stalePaths) if (stalePath && stalePath !== url)
+      await moveFileToTrash(stalePath, id).catch(() => {});
     return NextResponse.json({ url, region });
   } catch (error) {
     return NextResponse.json({ error: error instanceof Error ? error.message : "保存服装框选区域失败" }, { status: 400 });

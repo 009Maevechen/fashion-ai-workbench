@@ -2,9 +2,22 @@ import type {Project} from "./db";
 import {duplicateColorNames} from "./color-sets";
 import {confirmedColorResults} from "./recolor-collection";
 
+/** 用户真实确认或独立上传的原色姿势图，不含补位图。 */
+export function confirmedOriginalPoseImages(project:Project){
+  const standalone=(project.assets.standaloneRecolorPoseImages||[]).filter(Boolean);
+  return standalone.length?standalone:(project.confirmedPoseImages||[]).filter(Boolean);
+}
+
+/** 交付用的原色图：不足 3 张时，用已确认的换装图补上缺的那一张。 */
+export function originalColorImages(project:Project){
+  const images=confirmedOriginalPoseImages(project);
+  const tryon=project.confirmedTryonImage;
+  return images.length>0&&images.length<3&&tryon&&!images.includes(tryon)?[...images,tryon]:images;
+}
+
 export function finalPackageIssues(project:Project){
   const colors=project.targetColors||[];
-  const poseCount=new Set((project.confirmedPoseImages||[]).filter(Boolean)).size;
+  const poseCount=new Set(confirmedOriginalPoseImages(project)).size;
   const emptyColors=colors.filter(color=>!confirmedColorResults(color).some(Boolean));
   const staleColors=colors.filter(color=>color.status==="stale");
   return [
@@ -21,7 +34,7 @@ export function finalPackageIssues(project:Project){
 export function finalPackagePhotoCount(project:Project){
   const urls=[
     project.confirmedTryonImage,
-    ...(project.confirmedPoseImages||[]),
+    ...originalColorImages(project),
     ...(project.targetColors||[]).flatMap(confirmedColorResults),
     ...(project.confirmedRecolorImages||[]),
   ].filter(Boolean) as string[];

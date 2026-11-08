@@ -32,6 +32,13 @@ test("桌面运行目录不得递归打包历史安装包", async () => {
   assert.match(script, /filter:includeStandaloneRuntime/);
 });
 
+test("桌面运行包忽略 iCloud 产生的依赖冲突副本", async () => {
+  const script = await readFile(new URL("../scripts/prepare-desktop.mjs", import.meta.url), "utf8");
+  assert.match(script, /includeCanonicalRuntimeFile/);
+  assert.match(script, /filter:includeCanonicalRuntimeFile/);
+  assert.match(script, /\\d\+/);
+});
+
 test("Electron 打包必须忽略输出目录和历史运行目录", async () => {
   const config = await readFile(new URL("../forge.config.cjs", import.meta.url), "utf8");
   const forge = require("../forge.config.cjs");

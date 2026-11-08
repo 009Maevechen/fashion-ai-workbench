@@ -1,12 +1,16 @@
 import "server-only";
 import type {
+  ApiProviderType,
   ModelCapability,
   ModelWorkflowType,
 } from "./provider-settings-types";
 
+import { genericImageWorkflowRequirement } from "../model-capability-utils";
+
 export {
   CAPABILITY_LABELS,
   capabilitiesMatch,
+  genericImageWorkflowRequirement,
   inferCapabilities,
   missingCapabilities,
 } from "../model-capability-utils";
@@ -19,7 +23,10 @@ export const WORKFLOW_REQUIRED_CAPABILITIES: Record<
   ModelCapability[]
 > = {
   product: ["vision"],
-  tryon: ["image-editing", "multi-image"],
+  // 严格换装不能只依赖通用多图编辑。通用生图模型会把模特原衣与
+  // 产品服装进行语义融合；只有明确提供 Virtual Try-On 能力的模型
+  // 才能作为正式换装模型。
+  tryon: ["image-editing", "multi-image", "virtual-tryon"],
   pose: ["image-editing", "multi-image"],
   recolor: ["image-editing"],
   qc: ["vision"],
@@ -28,6 +35,25 @@ export const WORKFLOW_REQUIRED_CAPABILITIES: Record<
   correction: ["text"],
   "prompt-optimize": ["prompt-optimization"],
 };
+
+/**
+ * 各工作流在指定服务商和模型上的能力要求。
+ *
+ * 通用图片服务商（SYC、OpenAI 兼容、自定义、火山、FLUX）上，换装、三姿势、复色不再按
+ * 模型名放行或拦截：名字没见过的图片模型可以直接选用，只有明确是纯文字/识别模型才拦截。
+ * FASHN、BFL 这类专用试衣服务仍沿用工作流默认要求（换装必须有 Virtual Try-On 能力）。
+ */
+export function requiredCapabilitiesForModel(
+  workflow: ModelWorkflowType,
+  providerType: ApiProviderType,
+  model: string,
+): ModelCapability[] {
+  if (workflow === "tryon" || workflow === "pose" || workflow === "recolor") {
+    const generic = genericImageWorkflowRequirement(providerType, model);
+    if (generic) return generic;
+  }
+  return WORKFLOW_REQUIRED_CAPABILITIES[workflow];
+}
 
 export const WORKFLOW_LABELS: Record<ModelWorkflowType, string> = {
   product: "商品视觉识别",

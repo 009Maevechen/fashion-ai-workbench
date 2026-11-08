@@ -1,10 +1,11 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import type { VisualReferenceManifest, VisualReferenceImage } from "@/lib/visual-reference";
 import type { Project } from "@/lib/db";
 import type { VisualProductionPlan } from "@/lib/visual-production-plan";
+import SheinPoseSkill from "@/components/SheinPoseSkill";
 
 function imageUrl(relativePath?: string): string | undefined {
   return relativePath ? `/api/visual-reference/file?path=${encodeURIComponent(relativePath)}` : undefined;
@@ -43,6 +44,18 @@ export default function VisualReferenceManager({
   }, [manifest.poseGroups, query, productType]);
 
   const reviewImages = useMemo(() => manifest.images.filter((image) => image.needsReview), [manifest.images]);
+
+  useEffect(() => {
+    const handler = (event: Event) => {
+      if ((event as CustomEvent<{ target?: string }>).detail?.target !== "visual") return;
+      void fetch("/api/visual-reference", { cache: "no-store" })
+        .then(response => response.json())
+        .then(data => { if (Array.isArray(data.images) && Array.isArray(data.poseGroups)) setManifest(data); })
+        .catch(() => {});
+    };
+    window.addEventListener("shein-reference:archived", handler);
+    return () => window.removeEventListener("shein-reference:archived", handler);
+  }, []);
 
   async function runScan(action: "scan" | "rebuild") {
     setBusy(action);
@@ -89,6 +102,8 @@ export default function VisualReferenceManager({
   return (
     <div className="settings-stack">
       {(error || notice) && <div className={error ? "error" : "notice"}>{error || notice}</div>}
+
+      <SheinPoseSkill surface="visual" />
 
       <section className="card">
         <div className="panel-head">

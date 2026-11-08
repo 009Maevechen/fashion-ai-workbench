@@ -2,7 +2,7 @@ import type { ColorVariantColorProfile } from "./db";
 import { colorDistance, readableColorName } from "./color-palette";
 
 export const COLOR_VARIANT_ANALYSIS_VERSION =
-  "color-variant-v3-single-active-reference";
+  "color-variant-v4-per-colorway-full-profile";
 
 export function colorVariantAnalysisSignature(
   images: Array<{ id: string; hash: string }>,
@@ -100,6 +100,8 @@ export function buildColorMap(
   for (const item of profile.trimColors || [])
     put(item.part, item.hex || item.colorName);
   for (const item of profile.secondaryColors || [])
+    put(item.part, item.hex || item.colorName);
+  for (const item of profile.printColors || [])
     put(item.part, item.hex || item.colorName);
   if (profile.buttonColors?.length)
     map.buttons = profile.buttonColors

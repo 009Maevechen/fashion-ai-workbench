@@ -1,3 +1,4 @@
+import { POSE_INSTRUCTION_MAX_LENGTH } from "@/lib/pose-analysis-version";
 import {NextResponse} from "next/server";
 import {z} from "zod";
 import {listPoseTemplateGroups} from "@/lib/db";
@@ -13,7 +14,7 @@ const schema=z.object({
   favorite:z.boolean().optional(),sourceProjectId:z.string().uuid().optional(),
   images:z.tuple([z.string().startsWith("/api/files/"),z.string().startsWith("/api/files/"),z.string().startsWith("/api/files/")]),
   poseNames:z.tuple([z.string().min(1).max(80),z.string().min(1).max(80),z.string().min(1).max(80)]),
-  poseDescriptions:z.tuple([z.string().min(1).max(500),z.string().min(1).max(500),z.string().min(1).max(500)]),
+  poseDescriptions:z.tuple([z.string().min(1).max(POSE_INSTRUCTION_MAX_LENGTH),z.string().min(1).max(POSE_INSTRUCTION_MAX_LENGTH),z.string().min(1).max(POSE_INSTRUCTION_MAX_LENGTH)]),
 });
 export const dynamic="force-dynamic";
 export async function GET(){return NextResponse.json(await listPoseTemplateGroups())}

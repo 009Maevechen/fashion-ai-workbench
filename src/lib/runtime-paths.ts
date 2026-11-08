@@ -25,6 +25,9 @@ function userDataBaseDir(): string {
   return path.join(os.homedir(), ".ai-fashion-workbench");
 }
 
+const legacySystemProjectProcessDir=()=>path.join(userDataBaseDir(),"product-process");
+const legacySystemOutputsDir=()=>path.join(userDataBaseDir(),"outputs");
+
 /**
  * 桌面安装版由 Electron 注入 AI_STUDIO_DATA_DIR 绝对目录；
  * 网页开发版回退到系统用户数据目录，不落源码目录。
@@ -73,6 +76,8 @@ export const runtimeProjectProcessSearchDirs = () => {
     ...(settings.previousProjectProcessDirs||[]).map(item=>path.resolve(item)),
     ...(settings.previousOutputDirs||[]).map(item=>path.resolve(item)),
     defaultRuntimeOutputsDir(),
+    legacySystemProjectProcessDir(),
+    legacySystemOutputsDir(),
     legacyRelativeOutputsDir(),
   ])].filter((item):item is string=>Boolean(item));
 };

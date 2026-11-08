@@ -43,6 +43,70 @@ test("正常简短 label 原样保留", () => {
   assert.equal(result.regions[0].reason, "边界清晰");
 });
 
+test("视觉区域坐标兼容百分比字符串", () => {
+  const result = parseProductVisualDetection({
+    regions: [{
+      ...region("detail", 0.9),
+      boundingBox: { x: "10%", y: "20%", width: "30%", height: "40%" },
+    }],
+    missing: [],
+  });
+  assert.deepEqual(result.regions[0]?.boundingBox, { x: 0.1, y: 0.2, width: 0.3, height: 0.4 });
+});
+
+test("视觉区域坐标兼容千分制与边界坐标", () => {
+  const result = parseProductVisualDetection({
+    regions: [{
+      ...region("detail", 0.9),
+      boundingBox: { x_min: "100", y_min: 200, x_max: 450, y_max: "700" },
+    }],
+    missing: [],
+  });
+  assert.deepEqual(result.regions[0]?.boundingBox, { x: 0.1, y: 0.2, width: 0.35, height: 0.5 });
+});
+
+test("缺少坐标或超出边界的定位仍会被拒绝", () => {
+  const missingCoordinate = parseProductVisualDetection({
+    regions: [{ ...region("detail", 0.9), boundingBox: { x: 0.8, y: 0.2, width: 0.4 } }],
+    missing: [],
+  });
+  const outsideImage = parseProductVisualDetection({
+    regions: [{ ...region("detail", 0.9), boundingBox: { x: 0.8, y: 0.2, width: 0.4, height: 0.4 } }],
+    missing: [],
+  });
+  assert.equal(missingCoordinate.regions.length, 0);
+  assert.equal(outsideImage.regions.length, 0);
+});
+
+test("单条错误区域不会拖垮同批有效细节", () => {
+  const result = parseProductVisualDetection({
+    regions: [
+      { ...region("detail", 0.9), boundingBox: { x: 0.2, y: 0.2, width: 0.3 } },
+      region("frontView", 0.96, "完整正面"),
+    ],
+    missing: [],
+  });
+  assert.deepEqual(result.regions.map((item) => item.type), ["frontView"]);
+});
+
+test("视觉区域兼容 bbox、蛇形字段和缺省说明字段", () => {
+  const result = parseProductVisualDetection({
+    regions: [{
+      type: "detail",
+      name: "蕾丝拼接",
+      score: "0.93",
+      bbox: [100, 200, 400, 500],
+      needs_review: true,
+      usable_for_generation: true,
+      visible_evidence: "蕾丝边界完整",
+      view_direction: "detail",
+      target_coverage: "0.8",
+    }],
+  });
+  assert.equal(result.regions[0]?.label, "蕾丝拼接");
+  assert.deepEqual(result.regions[0]?.boundingBox, { x: 0.1, y: 0.2, width: 0.4, height: 0.5 });
+});
+
 test("超过 16 个重复区域时会保留每类最可信的一处而不是让整次识别失败", () => {
   const regions = Array.from({ length: 20 }, (_, index) =>
     region(index % 2 === 0 ? "frontView" : "detail", 0.5 + index / 100),
@@ -104,6 +168,19 @@ test("高置信度且范围完整的有价值细节允许进入素材", () => {
   assert.equal(result.missing.length, 0);
 });
 
+test("几乎相同的裁图不能同时冒充两个不同细节槽位", () => {
+  const parsed = parseProductVisualDetection({
+    regions: [
+      { ...region("detail", 0.93, "衣身普通区域"), type: "detail" },
+      { ...region("detail", 0.96, "圆领完整边界"), type: "neckline" },
+    ],
+    missing: [],
+  });
+  const result = filterValuableProductVisualDetection(parsed);
+  assert.deepEqual(result.regions.map((item) => item.type), ["neckline"]);
+  assert.equal(result.missing.find((item) => item.type === "detail")?.reason.includes("几乎完全重叠"), true);
+});
+
 test("商品资料明确无口袋时不展示口袋裁图", () => {
   const parsed = parseProductVisualDetection({
     regions: [{
@@ -142,4 +219,20 @@ test("纯色商品不创建印花特写但不影响其他细节", () => {
   const result = applyExplicitAbsenceRules(parsed, { printType: "纯色" });
   assert.deepEqual(result.regions.map((item) => item.type), ["neckline"]);
   assert.equal(result.missing.find((item) => item.type === "print")?.label, "印花特写");
+});
+
+test("补充定位返回的规范化区域可以与第一轮候选合并", () => {
+  const first = parseProductVisualDetection({
+    regions: [{ ...region("detail", 0.9), type: "neckline", label: "偏移领口" }],
+    missing: [],
+  });
+  const recovery = parseProductVisualDetection({
+    regions: [region("frontView", 0.96, "完整服装正面")],
+    missing: [],
+  });
+  const merged = parseProductVisualDetection({
+    regions: [...first.regions, ...recovery.regions],
+    missing: [...first.missing, ...recovery.missing],
+  });
+  assert.deepEqual(merged.regions.map((item) => item.type), ["frontView", "neckline"]);
 });

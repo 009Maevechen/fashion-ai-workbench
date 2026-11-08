@@ -9,4 +9,5 @@ contextBridge.exposeInMainWorld("desktop",Object.freeze({
   copyImage:value=>ipcRenderer.invoke("desktop:copy-image",value),
   openProductSystemLogin:(systemId)=>ipcRenderer.invoke("desktop:product-system-login",systemId),
   lookupProduct:(sku)=>ipcRenderer.invoke("desktop:product-system-lookup",sku),
+  findSheinReferences:input=>ipcRenderer.invoke("desktop:shein-find-references",input),
 }));

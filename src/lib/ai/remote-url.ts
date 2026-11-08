@@ -14,12 +14,17 @@ function isPrivateAddress(address:string){
 }
 
 // Clash/Surge 等 TUN 代理的 Fake-IP 模式会把公共域名临时解析到
-// RFC 2544 的 198.18.0.0/15。它不是目标服务器的真实内网地址；只有当
+// RFC 2544 的 198.18.0.0/15，也可能同时返回 Clash 生成的
+// fdfe:dcba:9876::/48 IPv6。它们不是目标服务器的真实内网地址；只有当
 // URL 本身直接填写该 IP 时才必须拦截，公共域名的 DNS 结果可以继续交给代理。
 function isProxySyntheticAddress(address:string){
-  if(isIP(address)!==4)return false;
-  const [a,b]=address.split(".").map(Number);
-  return a===198&&(b===18||b===19);
+  const type=isIP(address);
+  if(type===4){
+    const [a,b]=address.split(".").map(Number);
+    return a===198&&(b===18||b===19);
+  }
+  if(type===6)return address.toLowerCase().split("%")[0].startsWith("fdfe:dcba:9876:");
+  return false;
 }
 
 function hostAllowed(hostname:string){

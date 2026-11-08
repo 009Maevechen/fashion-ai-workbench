@@ -13,22 +13,24 @@ export function isWorkflowGenerating(jobs: Job[], workflow: WorkflowType): boole
   return jobs.some((job) => job.workflow === workflow && isJobRunning(job));
 }
 
-// 取消标记：用于让正在执行中的 runOne 在出图前自检并中止，避免取消后仍把结果写回。
-type CancelRuntime = typeof globalThis & { __workbenchCancelGeneration?: Set<string> };
+// 取消标记按“任务编号”记录，而不是按项目+工作流：暂停只作用于当时已存在的任务，
+// 之后重新开始的一批有新的任务编号，不会被旧的取消影响，旧任务也不会因重新开始而恢复。
+type CancelRuntime = typeof globalThis & { __workbenchCancelledOperations?: Set<string> };
 
-const runtime = () => globalThis as CancelRuntime;
-const key = (projectId: string, workflow: WorkflowType) => `${projectId}:${workflow}`;
+const cancelled = () => {
+  const runtime = globalThis as CancelRuntime;
+  return (runtime.__workbenchCancelledOperations ??= new Set<string>());
+};
 
-export function markGenerationCancelled(projectId: string, workflow: WorkflowType) {
-  const set = runtime().__workbenchCancelGeneration ?? new Set<string>();
-  runtime().__workbenchCancelGeneration = set;
-  set.add(key(projectId, workflow));
+export function markOperationsCancelled(operationIds: Iterable<string>) {
+  for (const id of operationIds) cancelled().add(id);
 }
 
-export function isGenerationCancelled(projectId: string, workflow: WorkflowType) {
-  return Boolean(runtime().__workbenchCancelGeneration?.has(key(projectId, workflow)));
+export function isOperationCancelled(operationId?: string) {
+  return Boolean(operationId && cancelled().has(operationId));
 }
 
-export function clearGenerationCancellation(projectId: string, workflow: WorkflowType) {
-  runtime().__workbenchCancelGeneration?.delete(key(projectId, workflow));
+/** 任务彻底结束（或确认不会再执行）后释放标记，避免集合无限增长。 */
+export function releaseOperationCancellation(operationId: string) {
+  cancelled().delete(operationId);
 }

@@ -6,6 +6,7 @@ import type {
   ApiProviderType,
   SycConfigPublic,
 } from "@/lib/ai/provider-settings-types";
+import { inferCapabilities } from "@/lib/model-capability-utils";
 import SycSettingsDialog from "./SycSettingsDialog";
 
 type FormState = {
@@ -111,7 +112,7 @@ const PROVIDER_FORM_META: Record<
     modelPlaceholder: "tryon-max",
     defaultBaseUrl: "https://api.fashn.ai/v1",
     defaultModel: "tryon-max",
-    help: "适合 FASHN 虚拟试衣。工作台会使用 /run 提交任务并通过 /status 查询结果。",
+    help: "FASHN 专用服装模型。服装换装调用这里填写的试衣模型（默认 tryon-max；也可填 tryon-v1.6，每张 1 积分但清晰度较低）；三种姿势把服装直接穿到每张姿势参考图上（姿势和景别完全跟随参考图）；服装复色和局部重绘自动改用 FASHN Edit。工作台使用 /run 提交任务并通过 /status 查询结果。",
   },
   flux: {
     baseUrlLabel: "FLUX 兼容 API 根地址",
@@ -166,7 +167,7 @@ const CATALOG: CatalogItem[] = [
     model: "FASHN Try-On Max",
     defaultModel: "tryon-max",
     baseUrl: "https://api.fashn.ai/v1",
-    description: "用于精细服装换装",
+    description: "服装换装与三种姿势用 Try-On Max（三姿势直接穿到姿势参考图上）；服装复色和局部重绘用 FASHN Edit",
   },
   {
     id: "volcengine",
@@ -270,12 +271,22 @@ export default function ProviderSettingsManager({
   const editingProvider = providers.find(
     (provider) => provider.id === editingId,
   );
+  const editingProviderSupportsVision = Boolean(
+    editingProvider &&
+      inferCapabilities(
+        editingProvider.type,
+        editingProvider.visionModel || editingProvider.defaultModel,
+      ).includes("vision"),
+  );
   const activeEnvironmentConfigured =
     activeCatalog.id === "generic" ||
     activeCatalog.id === "deepseek" ||
     activeCatalog.id === "xiaomi"
       ? false
       : environmentStatus[activeCatalog.id];
+  const activePageConfigured = catalogProviders.some(
+    (provider) => provider.enabled && provider.hasApiKey,
+  );
   const environmentConfigured = (id: CatalogItem["id"]) =>
     id === "generic" || id === "deepseek" || id === "xiaomi"
       ? false
@@ -389,6 +400,7 @@ export default function ProviderSettingsManager({
         { method: editingId ? "PUT" : "POST", body: JSON.stringify(body) },
       );
       await reload();
+      window.dispatchEvent(new Event("workbench:model-settings-changed"));
       setDialog(null);
       setEditingId(undefined);
       setForm(emptyForm);
@@ -409,6 +421,7 @@ export default function ProviderSettingsManager({
         method: "DELETE",
       });
       await reload();
+      window.dispatchEvent(new Event("workbench:model-settings-changed"));
       setDialog(null);
       setEditingId(undefined);
       setMessage("API配置已删除");
@@ -637,8 +650,16 @@ export default function ProviderSettingsManager({
         <SycSettingsDialog
           config={syc}
           onClose={closeDialog}
-          onChanged={async () => {
-            await reload();
+          onChanged={async (next) => {
+            if (!next) {
+              await reload();
+              return;
+            }
+            // PUT 返回值就是服务端已经持久化的权威配置。先采用它，避免紧随
+            // 保存后的额外 GET 把弹窗瞬间还原成旧模型。
+            setSyc(next);
+            setProviders(await requestJson("/api/settings/providers"));
+            window.dispatchEvent(new Event("workbench:model-settings-changed"));
           }}
         />
       )}
@@ -674,9 +695,11 @@ export default function ProviderSettingsManager({
             <div className="settings-dialog-status">
               {activeCatalog.id !== "generic" && (
                 <span
-                  className={`badge ${activeEnvironmentConfigured ? "success" : "failed"}`}
+                  className={`badge ${activeEnvironmentConfigured || activePageConfigured ? "success" : "failed"}`}
                 >
-                  环境变量：{activeEnvironmentConfigured ? "已配置" : "未配置"}
+                  {activePageConfigured
+                    ? "页面配置：已生效"
+                    : `环境变量：${activeEnvironmentConfigured ? "已配置" : "未配置"}`}
                 </span>
               )}
               <span className="badge">
@@ -958,7 +981,7 @@ export default function ProviderSettingsManager({
                           : "测试图片生成"}
                       </button>
                     </article>
-                    {!['bfl', 'fashn'].includes(editingProvider.type) && (
+                    {editingProviderSupportsVision && (
                       <article>
                         <b>视觉模型</b>
                         <span>

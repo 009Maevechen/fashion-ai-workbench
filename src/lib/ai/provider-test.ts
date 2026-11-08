@@ -7,19 +7,26 @@ import {getProviderRuntime} from "./provider-settings";
 import {downloadImage,localImage,saveOutput,toDataUrl} from "./storage";
 import {safeSegment,validateOutput} from "./validators";
 import {listProjects} from "../db";
+import {fashnCreditsMessage} from "./provider-contracts";
 import {testVisionRuntime} from "./vision-test";
 
 function modelsEndpoint(baseUrl:string){const url=new URL(baseUrl);url.pathname=url.pathname.replace(/\/images\/(generations|edits)\/?$/i,"").replace(/\/$/,"")+"/models";url.search="";return url.toString()}
 function connectionHeaders(type:string,key:string):HeadersInit{return type==="bfl"?{"x-key":key,Accept:"application/json"}:{Authorization:`Bearer ${key}`,Accept:"application/json"}}
 
 export async function testProviderConnection(id:string){
-  const provider=await getProviderRuntime(id),url=provider.type==="bfl"?`${provider.baseUrl.replace(/\/$/,"")}/v1/get_result?id=codex-connection-test`:provider.type==="fashn"?`${provider.baseUrl.replace(/\/$/,"")}/status/codex-connection-test`:modelsEndpoint(provider.baseUrl);
+  // FASHN 用官方余额接口测试：既能确认 API Key 有效，又能显示剩余积分，不消耗积分。
+  const provider=await getProviderRuntime(id),url=provider.type==="bfl"?`${provider.baseUrl.replace(/\/$/,"")}/v1/get_result?id=codex-connection-test`:provider.type==="fashn"?`${provider.baseUrl.replace(/\/$/,"")}/credits`:modelsEndpoint(provider.baseUrl);
   let response:Response;
   try{response=await fetch(url,{headers:connectionHeaders(provider.type,provider.apiKey),signal:AbortSignal.timeout(Math.min(timeout(),30000))})}catch(error){if(error instanceof Error&&error.name==="TimeoutError")throw new Error("连接测试超时");throw new Error(`无法连接提供商：${error instanceof Error?error.message:"网络错误"}`)}
   if(response.status===401)throw new Error("连接失败：API Key 无效（HTTP 401）");
   if(response.status===403)throw new Error("连接失败：当前 API Key 没有访问权限（HTTP 403）");
   if(response.status>=500)throw new Error(`提供商服务异常（HTTP ${response.status}）`);
-  if(provider.type!=="bfl"&&provider.type!=="fashn"&&!response.ok)throw new Error(`连接测试失败（HTTP ${response.status}），请检查 Base URL 是否包含正确的 API 版本路径`);
+  if(provider.type==="fashn"){
+    if(!response.ok)throw new Error(`FASHN 连接测试失败（HTTP ${response.status}），Base URL 应为 https://api.fashn.ai/v1`);
+    const credits=fashnCreditsMessage(await response.json().catch(()=>null));
+    return {ok:true,message:`连接测试成功${credits}`,httpStatus:response.status};
+  }
+  if(provider.type!=="bfl"&&!response.ok)throw new Error(`连接测试失败（HTTP ${response.status}），请检查 Base URL 是否包含正确的 API 版本路径`);
   return {ok:true,message:"连接测试成功",httpStatus:response.status};
 }
 
@@ -48,7 +55,7 @@ export async function testProviderImage(id:string){
     workflow="tryon";images=[toDataUrl(modelImage),toDataUrl(garmentImage)];prompt="将第二张服装商品图准确穿到第一张模特图上，保持人物、姿势、背景和服装设计细节，生成一张无文字无水印的真实电商换装图";
   }
   const result=await generateImage({workflow,provider:provider.type,model:provider.model,images,prompt,options:{mode:"standard",sku:"provider-tests",seed:1}},provider);
-  const downloaded=result.imageBase64?{buffer:Buffer.from(result.imageBase64,"base64"),mime:result.mimeType||"image/jpeg"}:await downloadImage(result.temporaryImageUrl!);
+  const downloaded=result.imageBase64?{buffer:Buffer.from(result.imageBase64,"base64"),mime:result.mimeType||"image/jpeg"}:await downloadImage(result.temporaryImageUrl!,undefined,result.trustedImageHost);
   await validateOutput(downloaded.buffer,downloaded.mime);
   const jpeg=await sharp(downloaded.buffer).jpeg({quality:90}).toBuffer(),filename=`test-${Date.now()}-${crypto.randomUUID()}.jpg`;
   const url=await saveOutput("provider-tests",safeSegment(provider.id),filename,jpeg);

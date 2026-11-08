@@ -1,5 +1,8 @@
 import type { TargetColor } from "./db";
 import { colorDistance } from "./color-palette";
+import { familyFromHex } from "./color-count-audit";
+import { rewriteSurfaceFinishBaseColor } from "./surface-finish";
+import {isAutomaticStripeName,stripeVariantName} from "./color-shared-base";
 import {
   isButtonColorPart,
   isComplexColorPart,
@@ -26,6 +29,7 @@ export type AnalyzedGarmentColor = {
   structureDifferenceConfidence?: number;
   structureDifferences?: string[];
   needsReview?: boolean;
+  reviewReason?: string;
   cropImage?: string;
   cropRegion?: { x: number; y: number; width: number; height: number };
 };
@@ -127,6 +131,9 @@ export function mergeAnalyzedColorDetails(
             (candidate.confidence ?? 1) < 0.65 ||
             !(color.cropImage || candidate.cropImage),
           ),
+      designReviewReason: preserveManualStructure
+        ? undefined
+        : candidate.reviewReason || color.designReviewReason,
       cropImage: color.cropImage || candidate.cropImage,
       cropRegion: color.cropRegion || candidate.cropRegion,
     };
@@ -141,6 +148,139 @@ export function normalizedColorName(
   color: Pick<TargetColor, "name" | "userConfirmedName">,
 ) {
   return (color.userConfirmedName?.trim() || color.name?.trim() || "").trim();
+}
+
+/**
+ * 用户取色或在色板中改色后，新颜色整体接管当前色款。
+ * AI 旧名称、旧 HEX、旧局部配色、旧色彩档案和旧输出名全部失效；
+ * 参考图和款式结构仍保留，但参考图不再把旧颜色注入后续生成。
+ */
+export function userSelectedMainColorPatch(
+  color: Pick<TargetColor, "colorMap"> &
+    Partial<
+      Pick<
+        TargetColor,
+        | "structureMode"
+        | "structureDifferences"
+        | "materialFeatures"
+        | "designDetails"
+        | "colorRegions"
+        | "isUniformColor"
+        | "hex"
+        | "baseHex"
+      >
+    >,
+  selection: Pick<
+    TargetColor,
+    "name" | "baseHex" | "hex" | "colorAdjustment"
+  >,
+): Partial<TargetColor> {
+  const name = selection.name.trim();
+  const baseHex = selection.baseHex?.trim().toUpperCase() || "";
+  const hex = selection.hex?.trim().toUpperCase() || "";
+  if (!name) throw new Error("请先填写取色后的颜色名称");
+  if (!/^#[0-9A-F]{6}$/.test(hex))
+    throw new Error("取色结果不是有效的 6 位 HEX 颜色");
+  // 换主色之前的主体色：局部配色里和它同一种颜色的部位（条纹、领口、袖口、下摆）要一起换成新主色。
+  const previousMain = (color.colorMap?.mainBody || color.hex || color.baseHex || "").toUpperCase();
+  const previousMainHex = /^#[0-9A-F]{6}$/.test(previousMain) ? previousMain : undefined;
+  return {
+    name,
+    userConfirmedName: name,
+    outputName: name,
+    baseHex: /^#[0-9A-F]{6}$/.test(baseHex) ? baseHex : hex,
+    hex,
+    userConfirmedHex: hex,
+    colorAdjustment: selection.colorAdjustment,
+    colorSelectionMode: "uniform_override",
+    colorMap: unifyColorMapToMainColor(color.colorMap, hex, previousMainHex),
+    colorProfile: {
+      primaryColor: name,
+      primaryHex: hex,
+      secondaryColors: [],
+      trimColors: [],
+      buttonColors: [],
+      printColors: [],
+      confidence: 1,
+    },
+    trimColorName: undefined,
+    trimHex: undefined,
+    trimPart: undefined,
+    // 只替换主色，款式的其余部分保持原样：材质、设计细节、局部配色位置都是这件衣服的一部分，
+    // 不能因为换了主色就变成“普通纯色款”。特殊表面工艺（金箔、涂层等）更不能被抹掉。
+    colorRegions: unifyRegionsToMainColor(color.colorRegions, name, hex, previousMainHex),
+    isUniformColor: color.isUniformColor ?? true,
+    uniformColorConfidence: 1,
+    designDetails: color.designDetails ?? [],
+    designOverrides: [],
+    referenceNeedsReview: false,
+    referenceAnalysisSignature: undefined,
+    variantConfidence: 1,
+    occlusion: "none",
+    occlusionPolicy: "extend_uniform",
+    occlusionReason: undefined,
+    // 材质描述保留（织法、厚薄、光泽、金箔/涂层等），只把其中的“底布颜色”改成新取的颜色。
+    materialFeatures: rewriteSurfaceFinishBaseColor(color.materialFeatures, name, hex),
+    // 待确认原因和识别置信度是针对旧识别结果写的，取色后不再成立。
+    designReviewReason: undefined,
+    // “待确认”如果是因为旧颜色的像素色差或遮挡，用户取色后就不成立了；
+    // 但款式被标成“明确差异”却没写差异内容时，这是结构问题，吸色不能顺手放行。
+    designNeedsReview:
+      color.structureMode === "explicit_variant" &&
+      !color.structureDifferences?.length,
+    designConfidence: undefined,
+  };
+}
+
+/** 把待确认的颜色款和真实原因一起告诉用户，避免只报“还有1个”却无法定位。 */
+export function colorReferenceReviewMessage(
+  color: Pick<
+    TargetColor,
+    | "name"
+    | "userConfirmedName"
+    | "designReviewReason"
+    | "referenceNeedsReview"
+    | "occlusion"
+    | "occlusionReason"
+    | "designConfidence"
+  >,
+) {
+  const name = normalizedColorName(color) || "未命名颜色";
+  const reason = color.designReviewReason?.trim() || color.occlusionReason?.trim();
+  if (reason) return `${name}：${reason}`;
+  if (color.referenceNeedsReview)
+    return `${name}：主体色或局部配色证据存在冲突`;
+  if (color.occlusion === "heavy") return `${name}：参考图遮挡较重`;
+  if (color.occlusion === "partial") return `${name}：参考图存在局部遮挡`;
+  // 不显示“识别置信度 X%”：那个数字是模型自报值，并不是识别正确的概率。
+  return `${name}：参考规则尚未人工确认`;
+}
+
+/** 轻微挂拍遮挡但证据充分的普通同款，可安全沿用原款结构并延展主体色。 */
+export function canAutoAcceptPartialColorReference(
+  color: Pick<
+    TargetColor,
+    | "cropImage"
+    | "designConfidence"
+    | "occlusion"
+    | "structureMode"
+    | "structureDifferences"
+    | "trimPart"
+    | "trimColorName"
+    | "trimHex"
+    | "colorRegions"
+    | "referenceNeedsReview"
+  >,
+) {
+  return Boolean(
+    color.cropImage &&
+      color.occlusion === "partial" &&
+      (color.designConfidence ?? 0) >= 0.8 &&
+      !color.referenceNeedsReview &&
+      (color.structureMode || "same_style") === "same_style" &&
+      !color.structureDifferences?.length &&
+      !isComplexColorway(color),
+  );
 }
 /**
  * 只有真正经过人工改色/取色的色卡才拥有主体色最高优先级。
@@ -183,13 +323,21 @@ export function selectedRecolorMainColor(
 export function isComplexColorway(
   color: Pick<
     TargetColor,
-    "trimPart" | "colorRegions" | "structureMode" | "structureDifferences"
+    | "trimPart"
+    | "trimColorName"
+    | "trimHex"
+    | "colorRegions"
+    | "structureMode"
+    | "structureDifferences"
   >,
 ) {
   return (
     color.structureMode === "explicit_variant" ||
     Boolean(color.structureDifferences?.length) ||
-    isComplexColorPart(color.trimPart) ||
+    Boolean(
+      isComplexColorPart(color.trimPart) &&
+        (color.trimColorName?.trim() || color.trimHex?.trim()),
+    ) ||
     Boolean(
       color.colorRegions?.some((region) => isComplexColorPart(region.part)),
     )
@@ -199,9 +347,13 @@ export function recolorColorName(
   color: Pick<
     TargetColor,
     "name" | "trimColorName" | "trimPart" | "outputName"
-  >,
+  > & Partial<Pick<TargetColor,"sharedBase"|"colorRegions"|"trimHex"|"colorSelectionMode">>,
 ) {
   const manual = color.outputName?.trim();
+  const stripeName=color.sharedBase?stripeVariantName(color):undefined;
+  const mainName=normalizedColorName(color);
+  // 兼容已保存的旧识别名，保留用户另外填写的自定义输出名。
+  if(stripeName&&isAutomaticStripeName(manual,mainName,stripeName))return stripeName;
   if (isButtonColorPart(color.trimPart) || /扣子|纽扣|钮扣/.test(manual || ""))
     return normalizedColorName(color);
   if (manual) return manual;
@@ -319,4 +471,70 @@ export function colorSetIssue(
   if (color.status !== "confirmed")
     return color.status === "stale" ? "需要重新生成" : "等待确认";
   return "已完成";
+}
+
+/**
+ * 用户选定（或预设）了主体色之后，衣服上“本来和主体同一种颜色”的部位——条纹、领口、袖口、下摆、
+ * 罗纹——必须一起用这个主体色，不能还留着识别时测到的另一个深浅。例如目标是 #6A1022，
+ * 条纹和领口罗纹却还写着识别时的 #8B2F3A，模型同时收到两个红色，就会画出深浅不一的衣服。
+ *
+ * 判断标准：局部颜色与“旧主体色”同色系（或色差很小）才跟着换；白色条纹、黑色包边、
+ * 金属扣这类本来就是另一种颜色的部位保持不变。
+ */
+export function unifyRegionsToMainColor<
+  T extends { part: string; colorName: string; hex?: string },
+>(
+  regions: T[] | undefined,
+  mainName: string,
+  newMainHex: string,
+  previousMainHex?: string,
+): T[] {
+  const list = regions || [];
+  const target = newMainHex.trim().toUpperCase();
+  if (!/^#[0-9A-F]{6}$/.test(target)) return list;
+  const mainFamily = familyFromHex(target);
+  const previousFamily = previousMainHex ? familyFromHex(previousMainHex) : undefined;
+  const neutral = new Set(["white", "gray", "black"]);
+  const mainIsNeutral = Boolean(mainFamily && neutral.has(mainFamily));
+  // 找出“和主体色是同一种颜色”的局部：色系相同或接近。
+  // 主色是有彩色（红、蓝、卡其……）时，黑白灰的部位是对比色（白条纹、黑包边），不跟随；
+  // 主色本身就是黑/白/灰时，同一种灰的领口、袖口、下摆则必须和主色一致。
+  const follows = (hex?: string) => {
+    if (!hex || !/^#[0-9A-F]{6}$/i.test(hex)) return false;
+    const family = familyFromHex(hex);
+    if (!family) return false;
+    if (neutral.has(family)) {
+      // 白色条纹这类对比色：主色是灰色时，只有灰色部位跟随，白、黑仍保持。
+      return mainIsNeutral && family === mainFamily && colorDistance(hex, target) < 45;
+    }
+    if (family === mainFamily || family === previousFamily) return true;
+    return colorDistance(hex, target) < 28 || (previousMainHex ? colorDistance(hex, previousMainHex) < 28 : false);
+  };
+  return list.map((region) =>
+    follows(region.hex)
+      ? { ...region, hex: target, colorName: mainName }
+      : region,
+  );
+}
+
+/** 部位颜色映射同样处理：和主体同色系的部位跟着主体色走，其余（白色条纹、黑色包边等）保持原值。 */
+export function unifyColorMapToMainColor(
+  colorMap: Record<string, string> | undefined,
+  newMainHex: string,
+  previousMainHex?: string,
+): Record<string, string> {
+  const target = newMainHex.trim().toUpperCase();
+  const map = { ...(colorMap || {}) };
+  if (!/^#[0-9A-F]{6}$/.test(target)) return map;
+  const unified = unifyRegionsToMainColor(
+    Object.entries(map)
+      .filter(([part]) => part !== "mainBody" && part !== "buttons")
+      .map(([part, hex]) => ({ part, colorName: part, hex })),
+    "",
+    target,
+    previousMainHex,
+  );
+  for (const item of unified) if (item.hex) map[item.part] = item.hex;
+  map.mainBody = target;
+  return map;
 }

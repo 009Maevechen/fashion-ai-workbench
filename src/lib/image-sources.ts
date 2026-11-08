@@ -1,3 +1,5 @@
+import {DISPLAY_IMAGE_CACHE_VERSION} from "./image-url";
+
 /** One persisted image has one formal file and lightweight display derivatives. */
 export type ImageSourceVersions = {
   masterSource: string;
@@ -34,6 +36,7 @@ function derivativeUrl(url: string, key: "preview" | "thumbnail", width: number)
   parsed.searchParams.delete("preview");
   parsed.searchParams.delete("thumbnail");
   parsed.searchParams.set(key, String(Math.round(width)));
+  parsed.searchParams.set("imageVersion",DISPLAY_IMAGE_CACHE_VERSION);
   return `${parsed.pathname}${parsed.search}`;
 }
 

@@ -99,11 +99,13 @@ export async function analyzeColorVariantReferences(
   const dataUrl = toDataUrl(normalizedReference, "image/jpeg");
 
   const system =
-    "你是电商服装颜色识别助手。只允许分析当前这一张新上传的颜色参考图，识别其真实可见的主色、辅色、包边、条纹、拼接、印花和局部色区。禁止引用历史图片、旧色卡、文件名、标题或原款底图。参考图可能倾斜、悬挂、折叠或局部遮挡；先理解视角，再校正白平衡、曝光、阴影和高光对颜色的影响。只分析服装，忽略背景、皮肤、头发和道具。看不清的局部不得猜测。";
+    "你是电商服装单一颜色款档案识别助手。只允许分析当前这一张新上传的颜色参考图，并为这一颜色款独立建立完整档案；绝不能引用其他颜色款、历史图片、旧色卡、文件名、标题或原款底图补全。逐部位识别主体、领口、领座、袖口、下摆、门襟、包边、滚边、条纹、拼接、色块、口袋、印花、波点、刺绣、Logo、车线、扣子、拉链和五金的真实可见颜色，同时记录该颜色款可见的面料质感及表面设计关系。参考图可能倾斜、悬挂、折叠或局部遮挡；先理解视角，再校正白平衡、曝光、阴影和高光对颜色的影响。只分析服装，忽略背景、皮肤、头发和道具。看不清的局部不得猜测。";
   const prompt =
-    `当前只有这一张新独立参考图，它是本次颜色事实的唯一来源。输出 primaryColor 和 primaryHex 时观察服装主体面积最大的真实固有色；不要把背景、高光、阴影、衣架或小面积条纹当成主色。` +
-    `【视角归一】图片可能是正面、背面、侧面、细节特写、平铺、上身或倾斜视角：先判断可见范围；主体色按服装主体判断；条纹、包边、拼接、印花只记录真实可见的颜色与对应部位；同色的明暗变化不能拆成多个颜色；不可见区域不得猜测。` +
-    `输出：primaryColor、primaryHex、secondaryColors、trimColors、buttonColors、printColors、fabricAppearance、designDifferences、conflicts、confidence。designDifferences 只记录图片中可见的设计观察，不能授权复色改款；conflicts 必须为空数组，因为只有一张生效参考图。只返回 JSON：{"primaryColor":"","primaryHex":"#RRGGBB","secondaryColors":[{"part":"","colorName":"","hex":""}],"trimColors":[],"buttonColors":[],"printColors":[],"fabricAppearance":"","designDifferences":[],"conflicts":[],"confidence":0.9}`;
+    `当前只有这一张新独立参考图，它是本次这一颜色款所有颜色事实的唯一来源。输出 primaryColor 和 primaryHex 时观察服装主体面积最大的真实固有色；不要把背景、高光、阴影、衣架或小面积条纹当成主色。` +
+    `【逐部位颜色档案】这一款不能只记录主体色。secondaryColors 记录拼接、色块、口袋、车线及其他局部；trimColors 记录领口、领座、袖口、下摆、门襟、包边、滚边和每一道条纹；buttonColors 记录扣子、拉链与五金；printColors 记录波点、印花、刺绣、Logo、字母、花卉等图案中每一种可见颜色。part 必须写清实际部位或图案层，例如“白色波点”“领口包边”“下摆第2道条纹”，同一部位有多色时分别记录，不能合并成笼统辅色。` +
+    `【材质与设计档案】fabricAppearance 详细记录当前颜色款可见的面料类别、织法/针法、纹理方向与密度、厚薄、光泽、透明度、绒感、弹性观感、褶皱响应和垂感；designDifferences 记录当前颜色款真实可见的色区关系、波点/印花的大小密度与排列、包边/拼接/车线的颜色关系及其他表面设计观察。它们用于核对当前颜色款，但不能凭观察改变同款服装的版型、裁片、结构数量或区域边界。` +
+    `【视角归一】图片可能是正面、背面、侧面、细节特写、平铺、上身或倾斜视角：先判断可见范围；每个颜色只记录真实可见的对应部位；同色的明暗变化不能拆成多个颜色；不可见区域不得猜测。` +
+    `输出：primaryColor、primaryHex、secondaryColors、trimColors、buttonColors、printColors、fabricAppearance、designDifferences、conflicts、confidence。conflicts 必须为空数组，因为只有一张生效参考图。只返回 JSON：{"primaryColor":"","primaryHex":"#RRGGBB","secondaryColors":[{"part":"","colorName":"","hex":""}],"trimColors":[],"buttonColors":[],"printColors":[],"fabricAppearance":"","designDifferences":[],"conflicts":[],"confidence":0.9}`;
 
   const [raw, referenceColors] = await Promise.all([
     requestVisionJson(runtime, dataUrl, system, prompt),

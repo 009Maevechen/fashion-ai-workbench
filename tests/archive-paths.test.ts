@@ -1,6 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {uniqueArchivePath} from "../src/lib/archive-paths";
+import {archiveImagePath,uniqueArchivePath} from "../src/lib/archive-paths";
+
+test("ZIP 图片扩展名与保存内容一致",()=>{
+  assert.equal(archiveImagePath("pose/01.jpg",Buffer.from("89504e470d0a1a0a","hex")),"pose/01.png");
+  assert.equal(archiveImagePath("pose/02.jpg",Buffer.from("ffd8ff00","hex")),"pose/02.jpg");
+  assert.equal(archiveImagePath("pose/03.jpg",Buffer.from("524946460000000057454250","hex")),"pose/03.webp");
+  assert.throws(()=>archiveImagePath("pose/04.jpg",Buffer.from("invalid")),/不是受支持/);
+});
 
 test("ZIP路径首次使用时保持标准文件名",()=>{
   const used=new Set<string>();
