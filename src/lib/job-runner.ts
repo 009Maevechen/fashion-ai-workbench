@@ -11,7 +11,8 @@ import {isOperationCancelled,markOperationsCancelled,releaseOperationCancellatio
 import {usesCurrentWorkflowRuntime,withCurrentWorkflowRuntime} from "./workflow-runtime-version";
 import {explainWorkflowFailure} from "./generation-retry";
 import {refreshPoseReferencePayload} from "./pose-reference-refresh";
-import {usesPartRecolor} from "./part-recolor";
+import {refreshRecolorPayload} from "./recolor-task";
+import {assertRecolorRound} from "./recolor-round";
 import {runInOperation} from "./operation-context";
 import {findOperationForJob} from "./operation-lookup";
 
@@ -27,7 +28,7 @@ const jobRuntime=globalThis as JobRuntimeGlobal;
 // Windows 上再并行多个工作流会让 Node、Sharp 和 Electron 同时争抢内存。
 const MAX_CONCURRENT_RECOLOR_OPERATIONS=2;
 function activeOperationScope(workflow:WorkflowType,payload:Record<string,unknown>){
-  if(workflow==="recolor")return `${workflow}:${String(payload.targetColorId||payload.colorName||"unscoped").trim().toLocaleLowerCase("zh-CN")}:slot-${String(payload.slot||"batch")}`;
+  if(workflow==="recolor")return `${workflow}:${String(payload.recolorRoundId||"legacy")}:${String(payload.targetColorId||payload.colorName||"unscoped").trim().toLocaleLowerCase("zh-CN")}:slot-${String(payload.slot||"batch")}`;
   if(workflow==="inpaint")return `${workflow}:${String(payload.sourceImageId||payload.sourceImage||payload.maskImage||"unscoped")}`;
   // 换装和三姿势一次操作就是当前项目的一整组生成。跨标签页重复点击时
   // 必须复用正在运行的操作，不能再排一组相同的上游 API 调用。
@@ -126,7 +127,9 @@ function schedule(operation:Operation){
 }
 async function serializeEnqueue<T>(work:()=>Promise<T>){const previous=jobRuntime.__workbenchEnqueueTail||Promise.resolve();let release!:()=>void;jobRuntime.__workbenchEnqueueTail=new Promise<void>(resolve=>{release=resolve});await previous.catch(()=>{});try{return await work()}finally{release()}}
 export async function enqueueWorkflow(workflow:WorkflowType,payload:{projectId:string},idempotencyKey?:string){await initializeJobState();return serializeEnqueue(async()=>{const now=new Date().toISOString();
-    const currentPayload=withCurrentWorkflowRuntime(payload);
+    const project=workflow==="recolor"?await getProject(payload.projectId):undefined;
+    if(workflow==="recolor"&&!project)throw new Error("项目不存在");
+    const currentPayload:Record<string,unknown>=withCurrentWorkflowRuntime(project?refreshRecolorPayload(payload as Record<string,unknown>,project):payload);
     const existing=await listOperations(payload.projectId);
     // 第一层：显式幂等键可安全复用已成功请求。
     if(idempotencyKey){const dup=existing.find(item=>item.workflow===workflow&&usesCurrentWorkflowRuntime(item.payload)&&item.payload&&(item.payload as Record<string,unknown>).idempotencyKey===idempotencyKey&&["queued","running","success"].includes(item.status));if(dup)return dup}
@@ -134,6 +137,13 @@ export async function enqueueWorkflow(workflow:WorkflowType,payload:{projectId:s
     // 按项目+业务范围拦住重复活动操作。不同复色款仍保留各自独立范围。
     const scope=activeOperationScope(workflow,currentPayload),active=existing.find(item=>item.workflow===workflow&&usesCurrentWorkflowRuntime(item.payload)&&["queued","running"].includes(item.status)&&activeOperationScope(workflow,(item.payload||{}) as Record<string,unknown>)===scope);
     if(active)return active;
+    if(workflow==="recolor"&&existing.some(item=>{
+      const previous=(item.payload||{}) as Record<string,unknown>;
+      return item.workflow==="recolor"&&["queued","running"].includes(item.status)&&
+        previous.recolorRoundId===currentPayload.recolorRoundId&&
+        previous.targetColorId===currentPayload.targetColorId&&
+        (!previous.slot||!currentPayload.slot);
+    }))throw new Error("本轮这个色款还有任务在执行，请等它完成后再提交整组或单张，避免重复生成");
     const operation:Operation={id:crypto.randomUUID(),projectId:payload.projectId,workflow,status:"queued",payload:{...currentPayload,idempotencyKey:idempotencyKey||crypto.randomUUID()},jobIds:[],createdAt:now,updatedAt:now};await addOperation(operation);schedule(operation);return operation
   })}
 // 暂停某个项目工作流的生图：标记取消、中断未完成任务、从内存队列移除排队操作并对账项目状态。
@@ -153,10 +163,11 @@ export async function cancelGeneration(projectId:string,workflow:WorkflowType){
   for(const id of queuedIds)releaseOperationCancellation(id);
   return {cancelled:true}
 }
-export async function retryOperation(id:string){const operation=await getOperation(id);if(!operation)throw new Error("本地任务不存在");if(operation.status==="queued"||operation.status==="running")throw new Error("任务仍在执行中");return enqueueWorkflow(operation.workflow,operation.payload as {projectId:string})}
+export async function retryOperation(id:string){const operation=await getOperation(id);if(!operation)throw new Error("本地任务不存在");if(operation.status==="queued"||operation.status==="running")throw new Error("任务仍在执行中");if(operation.workflow==="recolor"){const project=await getProject(operation.projectId);if(!project)throw new Error("项目不存在");assertRecolorRound(project,(operation.payload as Record<string,unknown>).recolorRoundId)}return enqueueWorkflow(operation.workflow,operation.payload as {projectId:string})}
 export async function retryJob(id:string,modelPreference:ModelSlot="primary",correctionRequest?:string,confirmedPlan?:CorrectionCommandPlan){
   const job=await getJob(id);if(!job)throw new Error("生成任务不存在");
   if(job.phase&&!["success","failed","interrupted"].includes(job.phase))throw new Error("任务仍在执行中");
+  if(job.workflow==="recolor"){const project=await getProject(job.projectId);if(!project)throw new Error("项目不存在");assertRecolorRound(project,job.recolorRoundId)}
   const operations=await listOperations(job.projectId),operation=findOperationForJob(job,operations);
   if(!operation)throw new Error("找不到该任务的原始请求，无法安全重试");
   // 原始请求还在跑（例如整组图已出完、正在做生成后质检）时不能单张重试：
@@ -164,9 +175,8 @@ export async function retryJob(id:string,modelPreference:ModelSlot="primary",cor
   if(operation.status==="queued"||operation.status==="running")throw new Error("这组图片的原始任务还没结束（可能正在做生成后质检），请等它完成后再重新生成这一张");
   const payload:Record<string,unknown>={...(operation.payload as Record<string,unknown>),slot:job.slot,modelPreference};
   if(job.workflow==="pose"){const current=await getProject(job.projectId);if(current)Object.assign(payload,refreshPoseReferencePayload(payload,current))}
-  // 局部换色的部位以颜色款当前保存的为准；用户改过部位后重试不能沿用冻结的旧部位。
-  if(job.workflow==="recolor"){const current=await getProject(job.projectId),color=current?.targetColors?.find(item=>item.id===job.targetColorId);if(current&&color){if(usesPartRecolor(color))payload.variantPartOverrides=color.partRecolor!.parts;else delete payload.variantPartOverrides}}
-  payload.mode="quality";
+  // 复色在 enqueueWorkflow 统一重建当前清单，不能重放旧识别文字。
+  payload.mode=job.workflow==="recolor"?"fast":"quality";
   payload.correctionQualityBaseline=job.correctionQualityBaseline||job.outputImages[0]||job.inputImages[0];
   const correction=correctionRequest?.trim();
   if(correction&&!job.outputImages[0])throw new Error("没有已保存的生成结果，无法执行咒语修改，请先重新生成");
@@ -174,7 +184,7 @@ export async function retryJob(id:string,modelPreference:ModelSlot="primary",cor
     payload.correctionRequest=correction;
     // 咒语修改一律使用精细模式；连续修改始终继承第一次修改前的图片作为
     // 质量基线，不能一代接一代逐步变糊。
-    payload.mode="quality";
+    payload.mode=job.workflow==="recolor"?"fast":"quality";
     const plan=confirmedPlan?normalizeCorrectionCommandPlan(confirmedPlan,correction):await refineCorrectionRequest(correction);
     payload.correctionPlan=plan;
     if(job.workflow==="inpaint"){

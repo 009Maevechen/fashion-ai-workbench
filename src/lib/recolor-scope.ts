@@ -35,3 +35,16 @@ export function protectedClothingForArea(area:RecolorGarmentArea){
   if(area==="裙子")return "上衣、内搭、外套、鞋子、包袋及其他非裙装服饰";
   return "鞋子、包袋、帽子、首饰及非目标套装的其他物品";
 }
+
+/** 参考图只提供颜色，不得把上衣部位注入只改下装的任务或验收清单。 */
+export function recolorPartInArea(part: string, area: string) {
+  const upper = /上衣|背心|外套|领口|领边|领座|圆领|V领|袖|肩|胸|门襟|上摆|上装|collar|neck|sleeve|cuff|placket|bodice|upper/i.test(part);
+  const lower = /下装|裤|裙|腰头|腰围|腰带|裤脚|裙摆|内裆|裤裆|trouser|pant|skirt|waist|inseam|leg/i.test(part);
+  if (["下装", "裤子", "裙子"].includes(area)) return !upper;
+  if (area === "上衣") return !lower;
+  return true;
+}
+
+export function filterRecolorMapToArea(map: Record<string, string>, area: string) {
+  return Object.fromEntries(Object.entries(map).filter(([part]) => part === "mainBody" || recolorPartInArea(part, area)));
+}

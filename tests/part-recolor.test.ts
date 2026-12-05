@@ -91,13 +91,13 @@ test("复色接口在局部模式下跳过整件主体色要求并带上部位�
   assert.match(route, /!partMode &&\s*evidence\.images\.length &&\s*!\/\^#\[0-9A-Fa-f\]\{6\}\$\/\.test\(evidence\.promptHex\)/);
   assert.match(route, /variantPartOverrides: targetColor!\.partRecolor!\.parts/);
   const workflow = fs.readFileSync(new URL("../src/lib/workflow.ts", import.meta.url), "utf8");
-  assert.match(workflow, /recolorPartMode: Boolean\(v\.variantPartOverrides\?\.length\)/);
+  assert.match(workflow, /recolorPartMode: task\.partOnly/);
   assert.match(workflow, /args\.workflow === "recolor" && args\.recolorPartMode/);
-  assert.match(workflow, /!v\.variantPartOverrides\?\.length &&\s*\/\^#\[0-9A-F\]\{6\}\$\/\.test\(expectedMainHexCandidate\)/);
+  assert.match(workflow, /!task\.partOnly && \/\^#\[0-9A-F\]\{6\}\$\/i\.test\(task\.mainColor\.hex\)/);
 });
 
 test("单张重新生成使用颜色款当前保存的部位，而不是旧任务冻结的部位", () => {
   const runner = fs.readFileSync(new URL("../src/lib/job-runner.ts", import.meta.url), "utf8");
-  assert.match(runner, /payload\.variantPartOverrides=color\.partRecolor!\.parts/);
-  assert.match(runner, /else delete payload\.variantPartOverrides/);
+  assert.match(runner, /refreshRecolorPayload\(payload as Record<string,unknown>,project\)/);
+  assert.doesNotMatch(runner, /payload\.variantPartOverrides=color/);
 });

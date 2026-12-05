@@ -83,3 +83,17 @@ test("服务商审核错误保存来源、错误码和 Request ID", () => {
     assert.equal(result?.requestId, "0217abc");
     assert.equal(result?.retryProhibited, true);
 });
+
+test("XF01866 的本地待复核与服务商政策未确认显示各自具体原因和处理入口", () => {
+  const review = inferContentReview({ productName: "XF01866", productType: "上衣", garmentType: "前拉链工字背塑身连体衣", primaryCategory: "内搭", secondaryCategory: "塑身衣" });
+  const pending = evaluateProviderPolicy(review, "fashn");
+  assert.equal(pending.allowed, false);
+  assert.match(pending.reason || "", /紧身衣/);
+  assert.match(pending.reason || "", /识别为紧身连体服饰/);
+  assert.match(pending.reason || "", /人工审核通过并保存/);
+  const approved = { ...review, source: "manual" as const, localStatus: "approved" as const };
+  const policyPending = evaluateProviderPolicy(approved, "fashn");
+  assert.equal(policyPending.allowed, false);
+  assert.match(policyPending.reason || "", /本地审核已通过.*尚未完成人工政策确认/);
+  assert.equal(evaluateProviderPolicy({ ...approved, providerPolicyAcknowledgements: { fashn: { confirmedAt: "2026-11-26T08:00:00Z" } } }, "fashn").allowed, true);
+});

@@ -10,6 +10,7 @@ import {providerInputImageFilename} from "../../provider-contracts";
 import {sycImageRequestFields} from "./request-options";
 import {sycImageTransportOptions} from "./request-options";
 import {readSycImageStream} from "./image-stream";
+import {assertProviderImageMask} from "../../image-mask";
 
 function dataUrl(value:string){
   const match=value.match(/^data:(image\/(?:jpeg|png|webp));base64,(.+)$/s);
@@ -20,6 +21,7 @@ function dataUrl(value:string){
 export class SycImageProvider implements ImageProvider{
   constructor(private readonly config:ProviderRuntimeConfig){}
   async generate(input:GenerateInput,model:string):Promise<ProviderResult>{
+    assertProviderImageMask({type:this.config.type,model},input.mask);
     const configured=this.config.syc||{stream:false,partialImages:1,returnBase64:true,codexCliCompatible:false,timeoutSeconds:600};
     const options=sycImageTransportOptions(configured,input.images.length);
     const headers:HeadersInit={Authorization:`Bearer ${this.config.apiKey}`,Accept:options.stream?"text/event-stream":"application/json"};
@@ -56,7 +58,7 @@ export class SycImageProvider implements ImageProvider{
         const elapsedSeconds=((Date.now()-requestStartedAt)/1000).toFixed(1);
         const transport=`${options.stream?"流式":"非流式"}，${headersSeconds} 秒收到响应头，共等待 ${elapsedSeconds} 秒，${sycResponseTrace(response)}`;
         const diagnostic=input.images.length
-          ?`图片编辑，输入 ${input.images.length} 张 / ${(uploadBytes/1024/1024).toFixed(2)} MB，${transport}`
+          ?`图片编辑，输入 ${input.images.length} 张 / ${(uploadBytes/1024/1024).toFixed(2)} MB，蒙版 ${input.mask?1:0} 张，${transport}`
           :`图片生成，${transport}`;
         if(input.images.length&&error instanceof Error&&/not support|unsupported|image edit|multipart|不支持/i.test(error.message))throw new Error(`SYC 当前图片模型不支持当前工作流的多图编辑：${error.message}`);
         throw new Error(`${message}；请求诊断：${diagnostic}`);

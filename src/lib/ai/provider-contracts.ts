@@ -1,6 +1,13 @@
 import type {GenerateInput} from "./types";
 
 export const DEFAULT_SEEDREAM_MODEL="doubao-seedream-5-0-pro-260628";
+export const MIMO_API_ORIGIN = "https://api.xiaomimimo.com";
+
+export function mimoPayAsYouGoKeyError(baseUrl: string, key?: string) {
+  if (key && /^(?:tp|ttp)-/.test(key.trim()) && URL.canParse(baseUrl) && new URL(baseUrl).origin === MIMO_API_ORIGIN) {
+    return "小米 MiMo 认证失败：按量付费接口需要小米开放平台签发的 sk- 密钥，当前填的是 Token Plan 套餐密钥。请替换密钥并保存后再测试。";
+  }
+}
 
 export function providerInputImageFilename(workflow:GenerateInput["workflow"],index:number,extension:string,totalImages=2){
   if(workflow==="tryon")return index===0?`01-model-reference-keep-person-pose-scene.${extension}`:index===1?`02-garment-product-use-clothing-only.${extension}`:`${String(index+1).padStart(2,"0")}-garment-detail-reference.${extension}`;
@@ -16,7 +23,7 @@ export function providerInputImageFilename(workflow:GenerateInput["workflow"],in
 
 export type VolcengineImageResponse={
   data?:Array<{url?:string;b64_json?:string}>;
-  error?:{message?:string}|string;
+  error?:{code?:string;message?:string}|string;
   message?:string;
 };
 
@@ -42,7 +49,7 @@ export function buildVolcengineRequest(input:GenerateInput,model:string){
     // 响应，macOS 代理或服务端很容易在正文未传完时 ECONNRESET。URL 是
     // 方舟官方默认返回方式，下载重试不会再次调用模型，也不会重复计费。
     response_format:"url",
-    size:"2K",
+    size:input.workflow==="recolor"&&input.options.mode==="fast"?"1K":"2K",
     // 火山默认会在右下角添加“AI生成”明水印；工作台需要可直接交付的
     // 原始画面，因此在请求源头关闭明水印（不对成品做裁切或涂抹）。
     watermark:false,

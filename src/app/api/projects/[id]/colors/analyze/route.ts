@@ -20,11 +20,11 @@ export async function POST(
 ) {
   const startedAt = Date.now();
   try {
-    const body = await request.json().catch(() => ({})) as { force?: boolean };
+    const body = await request.json().catch(() => ({})) as { force?: boolean; wholeImage?: boolean };
     const project = await getProject((await params).id);
     if (!project) throw new Error("商品项目不存在");
     const reference =
-      project.assets.colorReferenceCropImage ||
+      (!body.wholeImage && project.assets.colorReferenceCropImage) ||
       project.assets.colorReferenceImage ||
       project.assets.garmentImage;
     if (!reference) throw new Error("请先上传颜色参考图或产品主图");

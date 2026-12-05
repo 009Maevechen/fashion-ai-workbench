@@ -33,7 +33,7 @@ test("模型分配允许 FASHN 用于三姿势和复色，BFL 仍只用于换装
   const workflow=readFileSync(new URL("../src/lib/workflow.ts",import.meta.url),"utf8");
   assert.match(workflow,/if \(choice\.type === "bfl"\)\n\s+throw new Error\(\n\s+`当前模型 \$\{choice\.name\} 不支持“商品图＋姿势参考图”/);
   assert.match(workflow,/: fashnPoseInstruction\(\{/);
-  assert.match(workflow,/editInstruction: fashnRecolorInstruction\(/);
+  assert.match(workflow,/editInstruction: currentRecolorEditInstruction\(task\)/);
   assert.match(workflow,/editInstruction: fashnInpaintInstruction\(/);
   const enhance=readFileSync(new URL("../src/app/api/projects/[id]/enhance-product/route.ts",import.meta.url),"utf8");
   assert.match(enhance,/choice\.type==="fashn"\|\|choice\.type==="bfl"/);

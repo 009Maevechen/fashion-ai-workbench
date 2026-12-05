@@ -14,11 +14,9 @@ test("清空素材时先持久化项目状态，再批量归档文件",async()=>
   assert.match(source,/assetImageVersions:\{\}/);
 });
 
-test("更换产品主图会清除旧主体裁图和旧 AI 细节，但保留人工细节证据",async()=>{
+test("更换产品主图先重置项目引用，再归档旧主图和派生图片",async()=>{
   const source=await readFile(new URL("../src/app/api/upload/route.ts",import.meta.url),"utf8");
-  assert.match(source,/delete assets\.garmentCropImage/);
-  assert.match(source,/assetEvidence\[detailKey\]\?\.source!=="ai_crop"/);
-  assert.match(source,/productVisualAnalysis:assetKey==="garmentImage"\?undefined/);
+  assert.match(source,/assetKey==="garmentImage"\?resetProductPhotoEvidence\(project\)/);
   assert.ok(source.indexOf("await updateProjectWith")<source.lastIndexOf("await moveFileToTrash"));
 });
 

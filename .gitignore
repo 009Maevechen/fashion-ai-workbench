@@ -28,3 +28,12 @@ Windows安装包/
 .DS_Store
 tmp/
 /生图工作台-最新代码.zip
+
+# 会话导出产物(含对话原文与截图,体积大,不入库)
+.claude-exports/
+.claude-exports
+
+# 本机配置备份可能包含密钥；停滞构建是可重建缓存。
+.backups/
+.next-stalled-*/
+.next-*-stalled-*/

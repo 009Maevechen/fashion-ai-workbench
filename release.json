@@ -1,7 +1,7 @@
 {
-  "appVersion": "1.52.0",
-  "releaseNumber": 52,
-  "releaseLabel": "V052",
-  "releaseDate": "2026-11-08",
-  "workflowRuntimeVersion": "workflow-runtime-v052-2026-11-08"
+  "appVersion": "1.81.0",
+  "releaseNumber": 81,
+  "releaseLabel": "V081",
+  "releaseDate": "2026-12-05",
+  "workflowRuntimeVersion": "workflow-runtime-v081-2026-12-05"
 }

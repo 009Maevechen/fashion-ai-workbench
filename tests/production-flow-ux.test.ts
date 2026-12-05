@@ -60,7 +60,10 @@ test("商品资料保存选择不被后台自动保存覆盖，刷新仍有保�
   const guard = source("../src/components/workbench/ProductionNavigationGuard.tsx");
   const layout = source("../src/app/layout.tsx");
   assert.doesNotMatch(details, /useProjectDraftAutosave/);
-  assert.match(details, /register\(\{dirty:!saved,save:/);
+  assert.match(details, /register\(\{dirty:!saved \|\| confirmedDraftDirty,save:/);
+  const confirmedEditor = source("../src/components/workbench/ConfirmedGarmentEditor.tsx");
+  assert.match(confirmedEditor, /onDirtyChange\(changed\)/);
+  assert.match(details, /if\(confirmedDraftDirty\)throw new Error/);
   for (const label of ["取消", "不保存并离开", "保存并离开"]) assert.match(guard, new RegExp(label));
   assert.match(guard, /beforeunload/);
   assert.match(layout, /<ProductionNavigationGuard><Suspense/);

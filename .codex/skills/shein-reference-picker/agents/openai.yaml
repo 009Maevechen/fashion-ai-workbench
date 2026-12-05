@@ -1,0 +1,6 @@
+interface:
+  display_name: "SHEIN 姿势参考选品"
+  short_description: "按服装图筛选三组 SHEIN 高销量姿势参考"
+  default_prompt: "使用 $shein-reference-picker 为当前商品查找三组 SHEIN 姿势参考，等我选择后再保存图片。"
+policy:
+  allow_implicit_invocation: true

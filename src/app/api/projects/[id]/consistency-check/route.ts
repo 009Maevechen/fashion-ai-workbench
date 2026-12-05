@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { getJob, getProject, patchJob } from "@/lib/db";
 import { checkGarmentConsistency } from "@/lib/ai/garment-consistency";
+import { poseConsistencyJobPatch } from "@/lib/pose-task-contract";
 
 export async function POST(request:Request,{params}:{params:Promise<{id:string}>}){
   try{
@@ -10,6 +11,12 @@ export async function POST(request:Request,{params}:{params:Promise<{id:string}>
     const job=await getJob(body.jobId);
     if(!job||job.projectId!==project.id)throw new Error("生成任务不存在或不属于当前项目");
     const result=await checkGarmentConsistency(project,job);
+    if(job.workflow==="pose"){
+      const current=await getJob(job.id);
+      const patch=current&&poseConsistencyJobPatch(current,result);
+      if(patch)await patchJob(job.id,patch);
+      return NextResponse.json({result:patch?.consistencyCheck||result});
+    }
     const label=job.workflow==="tryon"?"换装细节校验":job.workflow==="recolor"?"复色校验":"服装校验";
     const issues=result.status==="passed"?job.qualityIssues:[...(job.qualityIssues||[]),...result.issues.map(issue=>`${label}：${issue}`)];
     const blocking=result.status==="failed"||result.status==="needs_redo";

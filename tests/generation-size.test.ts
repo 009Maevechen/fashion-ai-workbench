@@ -126,9 +126,14 @@ test("提示词统一说：画面不够只补背景，不拉长人物，也不�
   assert.match(CANVAS_EXTEND_NOT_STRETCH_RULE, /只能把不够的那一边的背景自然延伸补上/);
   assert.match(CANVAS_EXTEND_NOT_STRETCH_RULE, /不得把模特拉长、压扁、变高变瘦或加长腿身/);
   const fs = await import("node:fs");
-  for (const file of ["tryon.ts", "recolor.ts", "pose.ts"]) {
+  for (const file of ["tryon.ts", "recolor.ts"]) {
     const source = fs.readFileSync(new URL(`../src/lib/ai/prompts/${file}`, import.meta.url), "utf8");
     assert.match(source, /CANVAS_EXTEND_NOT_STRETCH_RULE/, file);
     assert.doesNotMatch(source, /不缩放、不补边、不扩展/, file);
   }
+  const { posePrompt } = await import("../src/lib/ai/prompts/pose");
+  const pose = posePrompt("交叉迈步", "裤装", "全身", false, true, "");
+  assert.match(pose, /优先调整外围留白和背景/);
+  assert.match(pose, /保留参考图里的关节可见范围与自然身体比例，禁止拉长或压扁人物/);
+  assert.doesNotMatch(pose, /按人物原来的大小|不缩放、不补边、不扩展/);
 });

@@ -34,6 +34,10 @@ export function resolveRecolorConsistencyStatus(input:{
   consistent:boolean;
   score:number;
   checks:{
+    buttons?:boolean;
+    material?:boolean;
+    texture?:boolean;
+    details?:boolean;
     silhouette:boolean;
     construction:boolean;
     colorMapping:boolean;
@@ -46,6 +50,10 @@ export function resolveRecolorConsistencyStatus(input:{
   };
 }):RecolorConsistencyStatus{
   const criticalFailed=!input.checks.silhouette
+    ||input.checks.buttons===false
+    ||input.checks.material===false
+    ||input.checks.texture===false
+    ||input.checks.details===false
     ||!input.checks.construction
     ||!input.checks.colorMapping
     ||!input.checks.regionIsolation

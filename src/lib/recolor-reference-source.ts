@@ -2,6 +2,7 @@ import type { TargetColor } from "./db";
 import type { RecolorStructureMode } from "./recolor-structure";
 import { hasSpecialSurfaceFinish } from "./surface-finish";
 import {sharedStripeRecolorRule} from "./color-shared-base";
+import { currentReferenceRegionProfile, needsReferenceRegionAnalysis } from "./recolor-region-evidence";
 import {
   buildColorMap,
   isCurrentColorVariantAnalysis,
@@ -31,6 +32,7 @@ export type RecolorReferenceEvidence = {
   mainColorAuthority: "selected" | "reference";
   /** 复杂款完全没有任何图片颜色依据时禁止只凭名称猜色。 */
   requiresImageReference: boolean;
+  regionsAnalyzed?: boolean;
 };
 
 const unique = (values: Array<string | undefined>) => [
@@ -69,7 +71,7 @@ export function resolveRecolorReferenceEvidence(
   // 必须继续让模型看到参考图，否则材质只剩一句文字，会被画成普通纯色布。
   const keepsSpecialFinish = hasSpecialSurfaceFinish(color?.materialFeatures);
   const uniformOverride =
-    color?.colorSelectionMode === "uniform_override" && !keepsSpecialFinish;
+    color?.colorSelectionMode === "uniform_override" && !keepsSpecialFinish && !needsReferenceRegionAnalysis(color);
   const activeIndependent = uniformOverride
     ? undefined
     : activeIndependentReference(color);
@@ -88,6 +90,7 @@ export function resolveRecolorReferenceEvidence(
   );
   const profile =
     hasIndependent && hasCurrentAnalysis ? color?.colorProfile : undefined;
+  const observedRegions = currentReferenceRegionProfile(color, images[0]);
   // 用户人工取色/改色永远是主体色最高优先级。
   // 独立参考图仍负责刺绣、包边、条纹等局部配色与位置，但不得把主体改回旧识别色。
   const selectedMain = selectedRecolorMainColor(color);
@@ -146,7 +149,9 @@ export function resolveRecolorReferenceEvidence(
         ? profile?.primaryHex || ""
         : color?.hex || color?.baseHex || ""),
     colorMap:
-      hasIndependent && hasCurrentAnalysis
+      observedRegions
+        ? buildColorMap(observedRegions, selectedMain)
+        : hasIndependent && hasCurrentAnalysis
         ? buildColorMap(profile, selectedMain)
         : selectedMain
           ? {
@@ -171,5 +176,6 @@ export function resolveRecolorReferenceEvidence(
     structureDifferenceConfidence: 0,
     mainColorAuthority,
     requiresImageReference,
+    regionsAnalyzed: Boolean(observedRegions),
   };
 }

@@ -1,9 +1,11 @@
 import { NextResponse } from "next/server";
-import { createProject, listProjects, updateProjectWith } from "@/lib/db";
+import { createProject, listOperations, listProjects, updateProjectWith } from "@/lib/db";
 import { downloadAllowlistedImage, moveFileToTrash } from "@/lib/ai/storage";
 import { invalidateForAssetChange, persistProductUpload } from "@/lib/workflow";
 import { imageSourceVersions } from "@/lib/image-sources";
 import { z } from "zod";
+import { resetProductPhotoEvidence } from "@/lib/product-photo-replacement";
+import { initializeJobState } from "@/lib/job-runner";
 
 export const dynamic = "force-dynamic";
 
@@ -28,6 +30,13 @@ function assertProductSystemUrl(raw: string, source?: "cocomoda" | "tooerp-us") 
 export async function POST(request: Request) {
   try {
     const input = inputSchema.parse(await request.json());
+    let project = (await listProjects()).find((item) => item.sku.trim().toLocaleLowerCase() === input.sku.toLocaleLowerCase());
+    if (project) {
+      await initializeJobState();
+      if ((await listOperations(project.id)).some(op => op.status === "queued" || op.status === "running")) {
+        throw new Error("当前商品还有任务在排队或生成，请等任务完成或取消后再更换产品图");
+      }
+    }
     const remoteUrl = assertProductSystemUrl(input.url, input.source);
     const allowedHosts = input.source === "tooerp-us"
       ? ["us.tooerp.com", "usimg.k2049.com"]
@@ -36,7 +45,6 @@ export async function POST(request: Request) {
     const mime = downloaded.mime.startsWith("image/") ? downloaded.mime : "image/jpeg";
     const file = new File([downloaded.buffer], `${input.sku}-product.jpg`, { type: mime });
     const saved = await persistProductUpload(file, input.sku, `${input.source || "product-system"}-product`);
-    let project = (await listProjects()).find((item) => item.sku.trim().toLocaleLowerCase() === input.sku.toLocaleLowerCase());
     let projectCreated = false;
     if (!project) {
       try {
@@ -54,10 +62,12 @@ export async function POST(request: Request) {
         previous = current.assets.garmentImage;
         previousEnhanced = current.assets.garmentEnhancedImage;
         const now = new Date().toISOString();
+        const reset = resetProductPhotoEvidence(current);
         return {
-          assets: { ...current.assets, garmentImage: saved.url, garmentEnhancedImage: saved.enhancedUrl },
+          ...reset,
+          assets: { ...reset.assets, garmentImage: saved.url, garmentEnhancedImage: saved.enhancedUrl },
           assetImageVersions: {
-            ...(current.assetImageVersions || {}),
+            ...reset.assetImageVersions,
             garmentImage: imageSourceVersions(saved.url, saved.url),
             garmentEnhancedImage: imageSourceVersions(saved.enhancedUrl, saved.enhancedUrl),
           },

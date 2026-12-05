@@ -97,7 +97,9 @@ test("姿势设置只保存用户可编辑要求，不回写合成后的内部 p
 
 test("姿势生成使用严格参考模板且姿势参考图优先于文字",()=>{
   const prompt=posePrompt("自然站立","上衣","全身",false,true,"保持衣长");
-  assert.equal(POSE_PROMPT_VERSION,"pose-v19-view-model-garment");
+  assert.equal(POSE_PROMPT_VERSION,"pose-v23-reference-scene");
+  assert.match(prompt,/不要把分腿承重、前后脚错步和交叉迈步都画成双腿笔直并排/);
+  assert.match(prompt,/从产品图中框出的单人视图/);
   assert.match(prompt,/最后一张“姿势参考图”/);
   assert.match(prompt,/姿势、景别、裁切、构图和相机机位全部以姿势参考图为准/);
   assert.match(prompt,/不得左右镜像/);
@@ -114,6 +116,14 @@ test("姿势生成使用严格参考模板且姿势参考图优先于文字",()=
   assert.match(prompt,/主体色相、饱和度、明度/);
   assert.match(prompt,/姿势参考图、背景色、模特肤色和模型自动白平衡都不得污染/);
   assert.match(prompt,/只允许同一现场光线在褶皱上形成自然高光和阴影/);
+});
+
+test("有当前参考图的人工动作说明时，不再把冲突的自动姿势文字发送给生图", () => {
+  const prompt = posePrompt("双腿并排站立", "裤装", "全身", false, true, "", false, "", "front", false,
+    "画面右侧起腿向画面左下斜跨，挡住后腿，前脚近下缘。");
+  assert.match(prompt, /画面右侧起腿向画面左下斜跨，挡住后腿/);
+  assert.doesNotMatch(prompt, /双腿并排站立/);
+  assert.match(prompt, /不能覆盖参考图画面/);
 });
 
 test("三种姿势严格按照姿势参考图的景别、构图与镜头生成",()=>{
@@ -137,12 +147,13 @@ test("姿势生成支持侧重上半身或下半身重点展示",()=>{
   assert.doesNotMatch(none,/侧重展示/);
 });
 
-test("上半身景别强制以上半身细节为重点，不能被未选择侧重选项绕过",()=>{
+test("上半身设置突出上身细节，同时保留参考图可见腿部与取景",()=>{
   const upper=posePrompt("自然站立","上衣","上半身",false,true,"保持衣长");
-  assert.match(upper,/本次为上半身景别/);
+  assert.match(upper,/页面景别设置：上半身，用于服装展示重点/);
   assert.match(upper,/下摆、裤装、裙摆、裤脚不作为重点展示或细节核对对象/);
   assert.match(upper,/禁止为展示下半身而拉远镜头/);
-  assert.match(upper,/允许且必须以肩部至腰线上方构图/);
+  assert.match(upper,/参考图里可见的肢体和裁切位置仍全部保留/);
+  assert.doesNotMatch(upper,/必须以肩部至腰线上方构图/);
   assert.doesNotMatch(upper,/全流程服装完整性最高优先规则/);
 });
 
@@ -179,16 +190,32 @@ test("默认景别下取景和裁切只跟随姿势参考图，不再被“保�
   assert.match(prompt,/拼图里每一格的人物姿势、景别、裁切和多格排版都不得出现在输出里/);
 });
 
-test("用户明确选上半身或下半身时仍按所选景别",()=>{
+test("下半身设置不强制裁掉参考图内的上身动作",()=>{
   const lower=posePrompt("自然站立","半身裙","下半身",false,true,"保持裙长");
-  assert.match(lower,/页面景别设置：下半身/);
-  assert.match(lower,/【下半身取景规则】/);
+  assert.match(lower,/页面景别设置：下半身，用于服装展示重点/);
+  assert.match(lower,/上半身仍照参考图复刻可见动作/);
+  assert.doesNotMatch(lower,/必须以腰线以下构图/);
 });
 
 test("姿势识别文字可能有误时，景别、裁切、头脚是否入画和手臂位置一律照参考图画面",()=>{
   const prompt=posePrompt("景别与镜头：全身景别，从头顶到脚踝完整入画","半身裙","全身",false,true,"保持裙长");
   assert.match(prompt,/由识别模型写出，可能有误/);
-  assert.match(prompt,/包括景别、裁切位置、头和脚是否在画面内、手臂位置——一律照参考图画面，忽略文字/);
+  assert.match(prompt,/包括景别、裁切位置、头和脚是否在画面内、手臂和双腿位置在内，一律以本张参考图实际画面为准/);
+});
+
+test("本张交叉腿与支撑脚证据先于服装说明，道具不能代替完整人体动作",()=>{
+  const action="右手握杯、左腕垂下；左腿在前交叉，右脚在后承重，左脚脚尖点地。";
+  const prompt=posePrompt(action,"裤装","上半身",false,true,"保留原款裤长",true);
+  assert.ok(prompt.indexOf(action)>0 && prompt.indexOf(action)<prompt.indexOf("输入图职责"));
+  assert.equal(prompt.lastIndexOf(action),prompt.indexOf(action));
+  assert.match(prompt,/分清哪条腿在前或遮挡另一条、哪只脚领先或在后、哪只脚承重及落点/);
+  assert.match(prompt,/只改变手和上身，都不能代替双腿和重心的变化/);
+  assert.match(prompt,/按参考图移动可见肢体及人物在画面内的位置/);
+  assert.match(prompt,/关节位置和站立、坐姿等状态全部跟随参考图/);
+  assert.match(prompt,/腿部交叉、前后站位、支撑脚或迈步不同，哪怕手和道具正确/);
+  assert.match(prompt,/保持参考图的人体朝向和可见动作/);
+  assert.doesNotMatch(prompt,/自然背对镜头或由原有构图自然遮挡脸部/);
+  assert.doesNotMatch(prompt,/不得增加、删除或移动肢体|服装固有色、景别、场景/);
 });
 
 test("姿势识别规则：裁切边界按真实看到的身体部位写，看不到头脚时不得写全身；旧识别结果要重新识别",()=>{
@@ -199,4 +226,14 @@ test("姿势识别规则：裁切边界按真实看到的身体部位写，看�
   assert.match(analysis,/analysisVersion: POSE_ANALYSIS_VERSION/);
   const panel=readFileSync(new URL("../src/components/workbench/PosePanel.tsx",import.meta.url),"utf8");
   assert.match(panel,/analysis\.analysisVersion === POSE_ANALYSIS_VERSION/);
+});
+
+test("手动从产品图框选单人只保存到对应姿势槽，沿用上传区锁定",()=>{
+  const panel=readFileSync(new URL("../src/components/workbench/PosePanel.tsx",import.meta.url),"utf8");
+  const save=panel.slice(panel.indexOf("async function saveProductPoseCrop"),panel.indexOf("async function setReferenceLock"));
+  assert.match(panel,/disabled=\{busy \|\| locked\}[\s\S]*?setProductPoseCrop\(\{ index, source: productPoseSources\[0\] \}\)/);
+  assert.match(panel,/只框住一位真人，保留原图中可见的手臂、双腿和脚/);
+  assert.match(save,/pose-references\/crop`[\s\S]*poseIndex: index \+ 1,[\s\S]*sourceAssetKey: cropSource\.key,[\s\S]*sourceImage: cropSource\.image,[\s\S]*region,/);
+  assert.match(save,/otherIndex === index[\s\S]*setReferenceMode\("upload"\)/);
+  assert.doesNotMatch(save,/detail-assets|pose-analyze|enqueue\(/);
 });

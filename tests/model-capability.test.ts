@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { inferCapabilities, capabilitiesMatch, missingCapabilities } from "../src/lib/model-capability-utils";
+import { inferCapabilities, capabilitiesMatch, missingCapabilities, genericImageWorkflowRequirement } from "../src/lib/model-capability-utils";
 
 test("mix-gpt-5.4 应识别为具有视觉理解能力", () => {
   const caps = inferCapabilities("openai-compatible", "mix-gpt-5.4");
@@ -45,4 +45,28 @@ test("gpt-image 系列不应被当作视觉模型用于商品识别", () => {
 test("deepseek-r1 有 reasoning 能力", () => {
   const caps = inferCapabilities("openai-compatible", "deepseek-r1");
   assert.ok(caps.includes("reasoning"));
+});
+
+test("MiMo 2.6 支持视觉识别，不能分配给图片编辑工作流", () => {
+  for (const model of ["mimo-v2.6-flash", "mimo-v2.6-pro", "mimo-v2.6-pro-ultraspeed"]) {
+    const capabilities = inferCapabilities("openai-compatible", model);
+    assert.ok(capabilitiesMatch(capabilities, ["vision", "text", "reasoning"]));
+    assert.deepEqual(genericImageWorkflowRequirement("openai-compatible", model), ["image-editing"]);
+    assert.ok(!capabilities.includes("image-editing"));
+  }
+  assert.ok(!inferCapabilities("openai-compatible", "mimo-v2.5-tts").includes("vision"));
+});
+
+test("Doubao Seed 2.1 用于识别与质检，不能误配为生图模型", () => {
+  for (const type of ["volcengine", "openai-compatible"] as const) {
+    for (const model of ["doubao-seed-2-1-pro-260915", "doubao-seed-2-1-lite-260915", "doubao-seed-2-1-turbo-260628"]) {
+      const capabilities = inferCapabilities(type, model);
+      assert.ok(capabilitiesMatch(capabilities, ["text", "reasoning", "vision"]));
+      assert.ok(!capabilitiesMatch(capabilities, ["image-editing", "multi-image"]));
+      assert.deepEqual(genericImageWorkflowRequirement(type, model), ["image-editing"]);
+    }
+  }
+  const seedream = inferCapabilities("volcengine", "doubao-seedream-5-0-pro-260628");
+  assert.ok(capabilitiesMatch(seedream, ["image-editing", "multi-image"]));
+  assert.ok(!seedream.includes("vision"));
 });

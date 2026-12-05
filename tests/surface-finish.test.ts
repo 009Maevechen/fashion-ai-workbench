@@ -30,9 +30,9 @@ test("识别规则：涂层不是高光；涂层款不跑单色像素验收；�
   assert.match(analysis,/name 必须同时体现两者，例如“金箔蓝牛仔”/);
   assert.match(analysis,/isUniformColor=item\.isUniformColor&&!specialFinish/);
   const cache=readFileSync(new URL("../src/lib/color-analysis-cache.ts",import.meta.url),"utf8");
-  assert.match(cache,/color-analysis-v6-count-audit/);
+  assert.match(cache,/color-analysis-v7-stripe-pixels/);
   const workflow=readFileSync(new URL("../src/lib/workflow.ts",import.meta.url),"utf8");
-  assert.match(workflow,/!hasSpecialSurfaceFinish\(v\.variantMaterialFeatures\)/);
+  assert.match(workflow,/!task\.specialSurfaceFinish/);
   const lock=readFileSync(new URL("../src/lib/ai/garment-detail-lock.ts",import.meta.url),"utf8");
   assert.match(lock,/不得把这类涂层写成“轻微光泽”“微光泽”或水洗效果/);
   const lockLib=readFileSync(new URL("../src/lib/garment-detail-lock.ts",import.meta.url),"utf8");
@@ -56,10 +56,10 @@ test("服装细节识别写清袋盖与腰头关系，记录主图是哪一面�
   assert.match(lock,/不能只写“矩形贴袋”/);
   assert.match(lock,/primaryView: parsed\.primaryView/);
   const lockLib=readFileSync(new URL("../src/lib/garment-detail-lock.ts",import.meta.url),"utf8");
-  assert.match(lockLib,/rules-v6-edge-detail/);
+  assert.match(lockLib,/rules-v7-visual-evidence-scope/);
   assert.match(lockLib,/与产品图实际画面不一致时，一律照产品图画面/);
   const workflow=readFileSync(new URL("../src/lib/workflow.ts",import.meta.url),"utf8");
-  assert.match(workflow,/lock\.primaryView === "back" \? garmentSource : confirmedBackGarmentImage\(p, garmentSource\)/);
+  assert.match(workflow,/lock\.primaryView === "back" \? garmentSource : confirmedSpec\.detailKeys\.includes\("productBackImage"\) \? confirmedBackGarmentImage\(p, garmentSource\)/);
 });
 
 test("吸色后一整个颜色信息统一：色卡输入框随数据刷新，微调板应用时色值没变不重新起名",()=>{

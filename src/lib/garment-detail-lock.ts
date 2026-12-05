@@ -1,5 +1,7 @@
 import crypto from "node:crypto";
 import { GARMENT_DETAIL_NOTE_MAX_LENGTH, normalizeGarmentDetailNote } from "./garment-detail-note";
+import { GARMENT_VISUAL_EVIDENCE_RULE, garmentReferenceScope } from "./garment-evidence-policy";
+import { getConfirmedButtonCount } from "./garment-button-count";
 import type {
   GarmentDetailLock,
   GarmentDetailLockFieldKey,
@@ -224,7 +226,7 @@ export function assertGarmentDetailReferencesApplied(args: {
 }
 
 /** 识别规则版本；规则改动（例如新增涂层/箔面识别）后旧的识别结果要重新识别。 */
-export const GARMENT_DETAIL_RULES_VERSION = "rules-v6-edge-detail";
+export const GARMENT_DETAIL_RULES_VERSION = "rules-v7-visual-evidence-scope";
 
 export function garmentDetailSourceSignature(
   project: Project,
@@ -233,7 +235,7 @@ export function garmentDetailSourceSignature(
   const references = collectGarmentDetailReferences(project, primaryImage);
   return crypto
     .createHash("sha256")
-    .update(JSON.stringify({ primaryImage, productType: project.productType, references, rules: GARMENT_DETAIL_RULES_VERSION }))
+    .update(JSON.stringify({ primaryImage, productType: project.productType, references, confirmedButtonCount: getConfirmedButtonCount(project.profile), rules: GARMENT_DETAIL_RULES_VERSION }))
     .digest("hex");
 }
 
@@ -264,6 +266,7 @@ export function garmentDetailFieldFacts(lock: GarmentDetailLock) {
 export function buildGarmentDetailProtectedDetails(lock: GarmentDetailLock) {
   return [
     "【服装细节锁定层 · 最高服装约束】以下逐项事实来自产品主图和对应特写；自然穿着形变可以发生，但数量、相对位置、形状、比例、材质关系不得改变。",
+    GARMENT_VISUAL_EVIDENCE_RULE,
     ...garmentDetailFieldFacts(lock),
     ...lock.protectedDetails.map((item) => `必须保护：${item}`),
     "禁止新增产品证据中不存在的扣子、口袋、条纹、包边、车线、印花、刺绣、拼接或其他装饰；不可见项不得猜测。",
@@ -278,7 +281,7 @@ export function buildGarmentDetailProtectedDetails(lock: GarmentDetailLock) {
  */
 export function garmentDetailUserNoteLines(lock: GarmentDetailLock) {
   const notes = lock.detailReferences.flatMap((reference) =>
-    reference.note ? [`${reference.label}：${reference.note}`] : [],
+    reference.note ? [`${reference.label}（${garmentReferenceScope(reference)}）：${reference.note}`] : [],
   );
   if (!notes.length) return [];
   return [

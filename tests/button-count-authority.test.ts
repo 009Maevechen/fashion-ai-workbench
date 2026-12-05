@@ -45,10 +45,11 @@ test("不改动原始资料对象", () => {
   assert.deepEqual(profile, copy);
 });
 
-test("换装、姿势、复色的服务端入口都把细节锁交给提示词构建", () => {
+test("换装使用确认资料；姿势保留旧锁兼容，复色使用底图与本次清单", () => {
   const workflow = fs.readFileSync(new URL("../src/lib/workflow.ts", import.meta.url), "utf8");
-  // 换装/姿势/复色三处都把细节锁（没有咒语时即原锁）交给商品保护提示词。
-  assert.equal((workflow.match(/buildProductProtectionPrompt\([^)]*garmentProfile, (?:promptLock|poseLock|recolorLock), (?:correctionActions|poseCorrectionActions|recolorCorrectionActions)\)/g) || []).length, 3);
+  assert.match(workflow, /buildConfirmedTryOnEditTask\(confirmedSpec, correctionActions\)/);
+  // 复色不再拼入旧细节锁，以免旧颜色回流；姿势兼容分支保留。
+  assert.equal((workflow.match(/buildProductProtectionPrompt\([^)]*garmentProfile, (?:promptLock|poseLock|recolorLock), (?:correctionActions|poseCorrectionActions|recolorCorrectionActions)\)/g) || []).length, 1);
   const pose = fs.readFileSync(new URL("../src/app/api/pose/route.ts", import.meta.url), "utf8");
   assert.match(pose, /project\.garmentProfile,project\.garmentDetailLock\)/);
 });

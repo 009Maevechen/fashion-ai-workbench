@@ -1,27 +1,24 @@
 import "server-only";
-import { z } from "zod";
 import type { PoseReferenceAnalysis } from "@/lib/db";
 import { resolveProductAnalysisModel } from "./provider-settings";
 import { localImage, toDataUrl } from "./storage";
-import { requestVisionJson } from "./vision-chat";
-import { resizeToJpeg } from "../image-limits";
+import { requestMultiVisionJson } from "./vision-chat";
+import { resizeToJpeg, rotateAndExtract, rotatedDimensions } from "../image-limits";
 import { POSE_ANALYSIS_VERSION } from "../pose-analysis-version";
 import { runPoseAnalysisBatch } from "../pose-analysis-batch";
+import { parsePoseReferenceResult, POSE_REFERENCE_JSON_FORMAT } from "./pose-reference-result";
 
-const shortText = (maximum: number) =>
-  z
-    .string()
-    .min(1)
-    .transform((value) => value.trim().slice(0, maximum));
-const schema = z.object({
-  shotType: z.enum(["全身", "上半身", "下半身"]),
-  poseDescription: shortText(400),
-  framingDescription: shortText(240),
-  compositionDescription: shortText(240),
-  orientationEvidence: shortText(240),
-  limbPlacement: shortText(400),
-  garmentSide: z.enum(["front", "back", "side", "unknown"]).optional().default("unknown"),
-});
+/** 细节图保留整幅横向像素，只裁上下；同一组视图共享画面左右。 */
+export async function preparePoseReferenceViews(input: Buffer) {
+  const full = await resizeToJpeg(input, 1600, 90);
+  const { width, height } = await rotatedDimensions(full);
+  const lowerTop = Math.floor(height * 0.32);
+  const [upper, lower] = await Promise.all([
+    rotateAndExtract(full, { left: 0, top: 0, width, height: Math.ceil(height * 0.64) }, 92),
+    rotateAndExtract(full, { left: 0, top: lowerTop, width, height: height - lowerTop }, 92),
+  ]);
+  return [full, upper, lower] as const;
+}
 
 export async function analyzePoseReferences(
   images: string[],
@@ -33,35 +30,24 @@ export async function analyzePoseReferences(
   if (images.length !== 3 || images.some((image) => !image))
     throw new Error("请先准备完整的3张姿势参考图");
   const runtime = await resolveProductAnalysisModel();
-    return runPoseAnalysisBatch(images, async (referenceImage, index) => {
-        const input = await localImage(referenceImage),
-          normalized = await resizeToJpeg(input, 1024, 82);
-        const result = schema.parse(
-          await requestVisionJson(
-            runtime,
-            toDataUrl(normalized, "image/jpeg"),
-            "你是专业电商人像姿势与构图分析师。只分析人物姿势、镜头景别和画面构图，不描述或复制参考图中的服装款式、人物身份和文字。必须只返回合法 JSON。",
-            `分析第${index + 1}张姿势参考图。精确提取：景别和裁切边界；相机距离、高度、俯仰与左右角度；头部朝向、视线、肩线、躯干、骨盆；左右手臂、手腕、手指、腿、膝、脚的位置和角度；身体重心、转身幅度；人物在画面中的大小、居中位置、四周留白和背景透视。
+  return runPoseAnalysisBatch(images, async (referenceImage, index) => {
+    const views = await preparePoseReferenceViews(await localImage(referenceImage));
+    const raw = await requestMultiVisionJson(
+      runtime,
+      views.map(view => toDataUrl(view, "image/jpeg")),
+      "你是专业电商人像姿势与构图分析师。只分析人物姿势、镜头景别和画面构图，不描述或复制参考图中的服装款式、人物身份和文字。",
+      `分析姿势槽${index + 1}。下面三张是同一张参考照片的三个视图。第1张是完整画面，唯一用于判断景别、原图裁切、机位和身体朝向；第2张是原图上部全宽裁切，检查手、手腕、肘部及接触；第3张是原图下部全宽裁切，检查两腿从髋到脚的路径和落点。两张裁切都保留原图左右方向、没有镜像。所有“画面左／右”都是看图者眼中的左／右，始终用这个坐标，禁止根据人物朝向、镜头或自拍假设翻转或改称人物自身左右。
+先在第3张找两只可见鞋或脚的实际落点：分别记录相对画面中心的左／右、画面较高／较低，以及相对另一脚的前／后关系。接着从两侧髋沿各自腿轮廓，经膝、踝一直追到鞋；重叠时写哪条腿挡住另一条和交叠高度，遮挡使路径不清时写不确定。若一条腿从画面右侧髋起、跨到画面左侧而且在另一腿前方，即使两个膝盖看似接近，也不能写成同侧分开或普通错步；反向交叉同理。区分前后错步、投影交叉、真实遮挡和步幅，按照这张照片的可见证据判断，不套用例子。脚跟、脚尖和重心只记录能核实的接地、抬起或支撑；看不清就注明，不能凭脚更靠镜头推断承重。两脚位置检查完，先填 limbPlacement 的“双腿关系”和两个腿分项，再检查手臂，最后总结 poseDescription。
+“画面左起腿／右起腿”标签按原图髋部的左右起点分项，不按鞋在画面哪边分项。同理，“画面左起臂／右起臂”按可见肩、上臂起点分项，不按手或杯所在侧分项；若起点被裁掉就注明，以可见上臂轨迹记录，不猜人体自身左右。第2张先记录杯、包或其他接触物在原图画面哪一侧，再追对应手腕、前臂、肘与肩。分开写手的画面左右、抬起高度和具体握／扶／拉／插的接触位置；道具只作为该动作的证据。四肢画外或完全遮挡须逐项写不可见。
 裁切边界必须只写画面里真实看到的：先判断头顶、脸、脚是否在画面内，再写“画面上边缘落在人物的哪个身体部位、下边缘落在哪个身体部位”（例如“上边缘在下巴，下边缘在小腿中部”）。头顶和双脚都完整可见时才算全身；看不到头或脸时，不得描述头部朝向、视线或下颌，写“头部在画面外”；看不到脚时，不得写“到脚踝完整入画”。
-只描述画面里看得见的手、手臂和腿；看不清的写“不可见”，不得猜测。手和衣服或身体有接触时必须写清：是左手还是右手、碰的是哪个部位、是拉起、提着、按住、扶着还是插入，拉起时写大致抬到什么高度（例如“右手捏住裙摆右侧边缘向上提到大腿中部”）；不得把拉起裙摆写成手放在大腿上。
-garmentSide 必须先独立判断躯干与骨盆主要展示的朝向：front（胸腹/前腰朝向镜头）、back（后背/臀部/后腰朝向镜头）、side（以侧腰和身体侧面为主）、unknown。不能因为脸不在画面里就默认正面；下半身图要看骨盆、臀部轮廓、膝盖与脚尖朝向，不能仅凭衣服有无抽绳判断。头转向镜头不代表躯干是正面。orientationEvidence 写可见的朝向证据，不确定写明不确定，禁止猜测。
-limbPlacement 分别写人物自身左臂、右臂、左腿、右腿的位置与接触点；另标明对应画面左/右。明确哪条腿支撑、哪条腿抬起，膝盖向前抬还是脚跟向后勾、弯曲方向和高度；扶台面、扶后腰、手背对镜头等不可写成泛泛扶腰。左右无法确定时保留画面左右且写明不确定，不得镜像。
-输出 JSON：shotType 只能是“全身/上半身/下半身”（大半身、对镜半身等构图按画面主体更接近的一项填写，真实裁切写在 framingDescription）；poseDescription 是可直接用于生图的精确中文姿势咒语；framingDescription 第一句必须是“上边缘在……，下边缘在……”，再写镜头；compositionDescription 是人物位置、留白和构图咒语。不要提取服装外观。`,
-          ),
-        );
-        return {
-          ...result,
-          referenceImage,
-          analysisVersion: POSE_ANALYSIS_VERSION,
-          instruction: [
-            `朝向：${result.garmentSide}；依据：${result.orientationEvidence}`,
-            `四肢与接触点：${result.limbPlacement}`,
-            `姿势：${result.poseDescription}`,
-            `景别与镜头：${result.framingDescription}`,
-            `构图：${result.compositionDescription}`,
-          ]
-            .join("；")
-            .slice(0, 1500),
-        };
-      }, { ...options, model: runtime.model, providerId: runtime.id });
+garmentSide 单独判断躯干与骨盆主要展示的朝向：front（胸腹/前腰朝向镜头）、back（后背/臀部/后腰朝向镜头）、side（以侧腰和身体侧面为主）、unknown。按骨盆或躯干可见证据判断，不能仅凭脸、衣服抽绳或单个脚尖判断。orientationEvidence 写证据，不确定就注明。
+输出 JSON：shotType 只能是“全身/上半身/下半身”（大半身、对镜半身等构图按画面主体更接近的一项填写，真实裁切写在 framingDescription）；poseDescription 在 limbPlacement 写完后概括全身姿势，不能改变证据里的画面左右、交叉和前后关系；framingDescription 第一句必须是“上边缘在……，下边缘在……”，再写镜头距离、高度、俯仰与方向；compositionDescription 写人物位置和留白。不要提取服装外观。
+${POSE_REFERENCE_JSON_FORMAT}`,
+    );
+    return {
+      ...parsePoseReferenceResult(raw, { requireScreenPlacement: true }),
+      referenceImage,
+      analysisVersion: POSE_ANALYSIS_VERSION,
+    };
+  }, { ...options, model: runtime.model, providerId: runtime.id });
 }

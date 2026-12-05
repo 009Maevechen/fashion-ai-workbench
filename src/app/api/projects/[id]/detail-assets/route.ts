@@ -29,6 +29,7 @@ const DETAIL_CROP_KEYS = [
 const assetKeySchema = z.enum(DETAIL_CROP_KEYS);
 const cropSchema = z.object({
   assetKey: assetKeySchema,
+  sourceImage: z.string().startsWith("/api/files/").optional(),
   boundingBox: z.object({
     x: z.number().min(0).max(1),
     y: z.number().min(0).max(1),
@@ -50,29 +51,37 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     if (!project) throw new Error("商品项目不存在");
     const source = project.assets.garmentEnhancedImage || project.assets.garmentImage;
     if (!source) throw new Error("请先上传并保存产品主图");
+    if (input.sourceImage && input.sourceImage !== source)
+      throw new Error("产品主图已更新，请刷新页面后重新框选");
     const previous = project.assets[input.assetKey];
     const note = normalizeGarmentDetailNote(input.note);
     const cropped = await cropAndUpscaleRegion(project.sku, source, input.boundingBox);
     const now = new Date().toISOString();
-    const updated = await updateProjectWith(id, (current) => ({
-      assets: { ...current.assets, [input.assetKey]: cropped.upscalePath },
-      assetEvidence: {
-        ...(current.assetEvidence || {}),
-        [input.assetKey]: {
-          source: "manual_crop",
-          sourceImage: source,
-          confidence: 1,
-          boundingBox: input.boundingBox,
-          needsReview: false,
-          confirmed: true,
-          reason: "用户从产品主图手动框选并确认",
-          ...(note ? { note } : {}),
-          createdAt: now,
-          reviewedAt: now,
+    const updated = await updateProjectWith(id, (current) => {
+      if ((current.assets.garmentEnhancedImage || current.assets.garmentImage) !== source)
+        throw new Error("裁剪期间产品主图已更新，请刷新页面后重新框选");
+      if (current.assets[input.assetKey] !== previous)
+        throw new Error("裁剪期间该特写已更新，请刷新页面后重新框选");
+      return {
+        assets: { ...current.assets, [input.assetKey]: cropped.upscalePath },
+        assetEvidence: {
+          ...(current.assetEvidence || {}),
+          [input.assetKey]: {
+            source: "manual_crop",
+            sourceImage: source,
+            confidence: 1,
+            boundingBox: input.boundingBox,
+            needsReview: false,
+            confirmed: true,
+            reason: "用户从产品主图手动框选并确认",
+            ...(note ? { note } : {}),
+            createdAt: now,
+            reviewedAt: now,
+          },
         },
-      },
-      garmentDetailLock: undefined,
-    }));
+        garmentDetailLock: undefined,
+      };
+    });
     await invalidateForAssetChange(id, input.assetKey);
     if (previous && previous !== cropped.upscalePath) await moveFileToTrash(previous, id);
     return NextResponse.json({ project: updated, url: cropped.upscalePath, evidence: updated.assetEvidence?.[input.assetKey] });

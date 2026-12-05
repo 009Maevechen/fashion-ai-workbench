@@ -1,5 +1,7 @@
 import "server-only";
 import type { ProviderRuntimeConfig } from "./provider-settings-types";
+import { isDoubaoSeed21Model, isMimo26Model } from "../model-capability-utils";
+import { MIMO_API_ORIGIN } from "./provider-contracts";
 import { isSafePreRequestFailure } from "./provider-retry-policy";
 import { parseOpenAiChatStream } from "./openai-stream";
 import { freshVisionFetch, visionStreamEnabled, visionTimeoutMs, type VisionTransportTiming } from "./vision-transport";
@@ -242,10 +244,24 @@ async function requestProviderBody(
   return send();
 }
 
-async function requestChatText(runtime: ProviderRuntimeConfig, messages: unknown[]) {
+export type VisionJsonSchema = { name: string; schema: Record<string, unknown> };
+
+async function requestChatText(runtime: ProviderRuntimeConfig, messages: unknown[], jsonSchema?: VisionJsonSchema) {
   const stream = visionStreamEnabled(runtime);
+  // 官方 MiMo 2.6 在默认思考模式下使用服务端的采样参数。
+  const usesMimoDefaults = isMimo26Model(runtime.model) &&
+    new URL(runtime.baseUrl).origin === MIMO_API_ORIGIN;
+  // Seed 2.1 默认深度思考可能让服装配色/质检在返回正文前超时。
+  // 仅在火山 Seed 2.1 的看图请求关闭思考，纯文本及其他服务商保留原配置。
+  const seedVision = runtime.type === "volcengine" && isDoubaoSeed21Model(runtime.model) &&
+    messages.some(message => {
+      const content = message && typeof message === "object" ? (message as { content?: unknown }).content : undefined;
+      return Array.isArray(content) && content.some(part => part && typeof part === "object" && part.type === "image_url");
+    });
   const { response, raw } = await requestProviderBody(runtime, "chat/completions", {
-    model: runtime.model, temperature: 0, messages, stream,
+    model: runtime.model, ...(usesMimoDefaults || seedVision ? {} : { temperature: 0 }),
+    ...(seedVision ? { thinking: { type: "disabled" } } : {}), messages, stream,
+    ...(jsonSchema ? { response_format: { type: "json_schema", json_schema: { ...jsonSchema, strict: true } } } : {}),
   }, stream);
   let data: ApiError & {
     choices?: Array<{ message?: { content?: unknown } }>;
@@ -344,6 +360,7 @@ async function requestResponses(
   imageDataUrl: string,
   system: string,
   prompt: string,
+  jsonSchema?: VisionJsonSchema,
 ) {
   let raw: string;
   try {
@@ -359,7 +376,7 @@ async function requestResponses(
             ],
           },
         ],
-        text: { format: { type: "json_object" } },
+        text: { format: jsonSchema ? { type: "json_schema", ...jsonSchema, strict: true } : { type: "json_object" } },
         stream: false,
       }, false));
   } catch (error) {
@@ -388,10 +405,13 @@ export async function requestVisionJson(
   imageDataUrl: string,
   system: string,
   prompt: string,
+  jsonSchema?: VisionJsonSchema,
 ) {
   // 与 requestChatText 共用设置驱动的请求链路：不发送 response_format json_object，
   // 避免 grok 等 OpenAI 兼容模型/中转站不支持该参数时直接重置连接（ECONNRESET）。
   // JSON 由提示词约束 + parseJsonText 兜底解析，兼容 Markdown 代码块。
+  // 只对明确支持的火山 Seed 2.1 定位任务启用；其余识别调用及中转站保持原协议。
+  const supportedSchema = runtime.type === "volcengine" && isDoubaoSeed21Model(runtime.model) ? jsonSchema : undefined;
   const messages = [
     { role: "system", content: `${system} 只输出一个合法 JSON 对象，不要使用 Markdown。` },
     {
@@ -404,13 +424,13 @@ export async function requestVisionJson(
   ];
   let content: string;
   try {
-    content = await requestChatText(runtime, messages);
+    content = await requestChatText(runtime, messages, supportedSchema);
   } catch (error) {
     if (
       error instanceof ChatCompletionsError &&
       shouldTryResponses(error.status, error.message)
     )
-      return requestResponses(runtime, imageDataUrl, system, prompt);
+      return requestResponses(runtime, imageDataUrl, system, prompt, supportedSchema);
     throw error;
   }
   try {

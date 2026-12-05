@@ -20,5 +20,5 @@ test("服务端校验基准图属于当前颜色款并作为最后一张参考�
   assert.match(route, /job\.outputImages\.includes\(input\.approvedResultImage!\)/);
   const workflow = read("src/lib/workflow.ts");
   assert.match(workflow, /refs = approved \? \[\.\.\.baseRefs, approved\] : baseRefs/);
-  assert.match(workflow, /recolorApprovedResultRule\(refs\.length\)/);
+  assert.match(workflow, /currentRecolorPrompt\(task, confirmedSpec\?\.buttonCount, approved \? refs\.length : undefined\)/);
 });

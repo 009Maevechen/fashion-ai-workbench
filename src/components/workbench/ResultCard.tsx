@@ -41,6 +41,7 @@ export default function ResultCard({
   imageUrl,
   label,
   pending,
+  failure,
   selected,
   onSelect,
   onPreview,
@@ -55,6 +56,7 @@ export default function ResultCard({
   imageUrl?: string;
   label: string;
   pending?: boolean;
+  failure?: string;
   selected?: boolean;
   onSelect?: () => void;
   onPreview?: () => void;
@@ -112,9 +114,15 @@ export default function ResultCard({
     }
   }
   const url = imageUrl || job?.outputImages[0],
-    status = job?.status || (pending ? "queued" : "idle"),
+    status = job?.status || (failure && !url ? "failed" : pending ? "queued" : "idle"),
+    poseDuplicate = job?.workflow === "pose" && status === "needs_redo" && Boolean(job.poseDuplicateOfSlot),
+    poseMismatch = job?.workflow === "pose" && status === "needs_redo" && job.consistencyCheck?.poseAnatomy?.status === "failed",
+    sceneMismatch = job?.workflow === "pose" && status === "needs_redo" && job.consistencyCheck?.checks?.poseScene === false,
     labelText =
-      job?.correctionQualityCheck && !job.correctionQualityCheck.passed
+      poseDuplicate ? "姿势重复·需要重做"
+        : poseMismatch ? "姿势不符·需要重做"
+        : sceneMismatch ? "场景不符·需要重做"
+        : job?.correctionQualityCheck && !job.correctionQualityCheck.passed
         ? "画质下降·需要重做"
         : job?.phase && !["success", "failed"].includes(job.phase)
         ? PHASES[job.phase]
@@ -123,7 +131,7 @@ export default function ResultCard({
     <article className={selected ? "result-card selected" : "result-card"}>
       <div className="result-title">
         <b>{label}</b>
-        {job&&!(job.correctionQualityCheck&&!job.correctionQualityCheck.passed)?<TaskStatus job={job}/>:<span
+        {job&&!poseMismatch&&!sceneMismatch&&!poseDuplicate&&!(job.correctionQualityCheck&&!job.correctionQualityCheck.passed)?<TaskStatus job={job}/>:<span
           className={`badge ${status === "failed" || status === "interrupted" || status === "needs_redo" ? "failed" : status === "confirmed" || status === "success" ? "success" : "wait"}`}
         >
           {labelText}
@@ -157,7 +165,9 @@ export default function ResultCard({
         <details className="quality-issues result-evidence">
           <summary>
             <b>
-              {job?.correctionQualityCheck && !job.correctionQualityCheck.passed
+              {poseMismatch || poseDuplicate ? "人体姿势未通过"
+                : sceneMismatch ? "参考场景未通过"
+                : job?.correctionQualityCheck && !job.correctionQualityCheck.passed
                 ? "生成画质未通过"
                 : job?.correctionCheck && !job.correctionCheck.passed
                 ? "咒语命令未通过"
@@ -279,6 +289,7 @@ export default function ResultCard({
             <b>{job.correctionQualityCheck.passed ? "画质保持通过" : "画质下降"}</b>
             <span>查看指标</span>
           </summary>
+          <small>这里只检查清晰度与画面质量；衣服是否还原，请看服装一致性结果。</small>
           <p>
             分辨率：{job.correctionQualityCheck.baselineWidth}×
             {job.correctionQualityCheck.baselineHeight} →{" "}
@@ -337,10 +348,10 @@ export default function ResultCard({
           {job.modelSlot === "fallback" ? "（备用）" : ""}
         </small></details>
       )}
-      {(job?.error || job?.errorMessage) && (
+      {(job?.error || job?.errorMessage || failure) && (
         <details className="error">
           <summary>查看错误原因</summary>
-          {normalizeStoredGenerationError(job.error || job.errorMessage || "")}
+          {normalizeStoredGenerationError(job?.error || job?.errorMessage || failure || "")}
         </details>
       )}
       {url && onCorrect && (

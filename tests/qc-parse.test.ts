@@ -46,8 +46,8 @@ test("两项质检都改用宽松列表、要求简短回答，并在网关中�
     assert.match(source,/issues: lenientList\(/);
     assert.doesNotMatch(source,/\.max\(12\)\n\s+\.default\(\[\]\)/);
     if(file.includes("garment-consistency")){
-      assert.match(source,/parsed = await ask\(job\.workflow === "tryon" \? 2048 : 1024\);/);
-      assert.match(source,/parsed = await ask\(job\.workflow === "tryon" \? 1400 : 768\);/);
+      assert.match(source,/await ask\(job\.workflow === "tryon" \? 2048 : 1024\);/);
+      assert.match(source,/return ask\(job\.workflow === "tryon" \? 1400 : 768\);/);
     }else{
       assert.match(source,/parsed = await ask\(1024\);/);
       assert.match(source,/parsed = await ask\(768\);/);

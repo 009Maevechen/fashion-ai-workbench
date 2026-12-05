@@ -38,6 +38,11 @@ function stringList(value:unknown):string[]{
   return value.split(/[\n；;、]+/u).map(item=>item.trim()).filter(Boolean);
 }
 
+/** 仅兼容模型把文字列表返回为一段文字；其他不合法类型继续交给校验报告。 */
+export function normalizeColorTextList(value: unknown): unknown {
+  return typeof value === "string" ? stringList(value) : value;
+}
+
 function normalizedHex(value:unknown):string{
   if(typeof value!=="string")return "";
   const compact=value.trim().replace(/^0x/i,"");
@@ -52,12 +57,27 @@ function normalizedConfidence(value:unknown,fallback=0.5):number{
   return Math.max(0,Math.min(1,numeric>1?numeric/100:numeric));
 }
 
-function normalizedBox(value:unknown):unknown{
+export type ColorAnalysisImageSize = { width: number; height: number };
+
+function normalizedBox(value:unknown,imageSize?:ColorAnalysisImageSize,defaultUnit?:unknown):unknown{
   if(!value||typeof value!=="object")return undefined;
   const box=value as Record<string,unknown>;
-  const number=(item:unknown)=>typeof item==="number"?item:typeof item==="string"?Number(item):Number.NaN;
-  const x=number(box.x??box.left),y=number(box.y??box.top),width=number(box.width??box.w),height=number(box.height??box.h);
-  return [x,y,width,height].every(Number.isFinite)?{x,y,width,height}:undefined;
+  const unit=String(box.unit??box.coordinateUnit??defaultUnit??"normalized").trim().toLowerCase();
+  const scale=unit==="percent"||unit==="percentage"||unit==="%"||unit==="0-100"?100
+    :unit==="0-1000"?1000
+    :["normalized","ratio","0-1"].includes(unit)?1
+    :["pixel","pixels","px"].includes(unit)?"pixels":undefined;
+  if(scale===undefined||scale==="pixels"&&(!imageSize||imageSize.width<=0||imageSize.height<=0))return undefined;
+  const number=(item:unknown,axis:"x"|"y")=>{
+    const text=typeof item==="string"?item.trim():undefined;
+    if(text?.endsWith("%"))return text.slice(0,-1).trim()?Number(text.slice(0,-1))/100:Number.NaN;
+    const numeric=typeof item==="number"?item:text?Number(text):Number.NaN;
+    return numeric/(scale==="pixels"?(axis==="x"?imageSize!.width:imageSize!.height):scale);
+  };
+  const x=number(box.x??box.left,"x"),y=number(box.y??box.top,"y"),width=number(box.width??box.w,"x"),height=number(box.height??box.h,"y");
+  // 没有明确单位时不猜像素/百分比，也不强行夹紧到图片边缘，避免裁到邻款。
+  return [x,y,width,height].every(Number.isFinite)&&x>=0&&y>=0&&x<=1&&y<=1&&width>0&&height>0&&width<=1&&height<=1&&x+width<=1.01&&y+height<=1.01
+    ?{x,y,width,height}:undefined;
 }
 
 function normalizedBoolean(value:unknown,fallback=false):boolean{
@@ -82,7 +102,7 @@ function normalizedOcclusion(value:unknown):"none"|"partial"|"heavy"{
  * 视觉模型常会把数组压成一句话、把 colorName 写成 color，或用 boolean
  * 表示遮挡。先做语义兼容再进入严格 schema，避免可用识别结果整批报废。
  */
-export function normalizeColorAnalysisPayload(value:unknown):unknown{
+export function normalizeColorAnalysisPayload(value:unknown,imageSize?:ColorAnalysisImageSize):unknown{
   const root=Array.isArray(value)?{colors:value}:value;
   if(!root||typeof root!=="object")return root;
   const record=root as Record<string,unknown>;
@@ -122,7 +142,10 @@ export function normalizeColorAnalysisPayload(value:unknown):unknown{
         trimHex:normalizedHex(item.trimHex??item.secondaryHex??item.accentHex),
         trimPart:item.trimPart??item.secondaryPart??item.accentPart??"",
         confidence:normalizedConfidence(item.confidence),
-        boundingBox:normalizedBox(item.boundingBox??item.box),
+        boundingBox:normalizedBox(item.boundingBox??item.box,imageSize,record.coordinateUnit),
+        stripeSampleBoxes: Array.isArray(item.stripeSampleBoxes)
+          ? item.stripeSampleBoxes.map(box=>normalizedBox(box,imageSize,record.coordinateUnit)).filter(Boolean).slice(0, 6)
+          : [],
         designDetails:stringList(item.designDetails??item.details),
         materialFeatures:item.materialFeatures??item.material??item.fabricFeatures??"",
         colorRegions,

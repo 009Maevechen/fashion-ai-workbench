@@ -70,16 +70,18 @@ const BLUR_THRESHOLD = 180;
 
 export async function assessImageQuality(
   buffer: Buffer,
+  minimum?: { width: number; height: number },
 ): Promise<ImageQualityAssessment> {
   const meta = await sharp(buffer).metadata();
   const width = meta.width || 0;
   const height = meta.height || 0;
   const issues: string[] = [];
 
-  const lowResolution = width < MIN_WIDTH || height < MIN_HEIGHT;
+  const minimumWidth = minimum?.width ?? MIN_WIDTH, minimumHeight = minimum?.height ?? MIN_HEIGHT;
+  const lowResolution = width < minimumWidth || height < minimumHeight;
   if (lowResolution) {
     issues.push(
-      `分辨率不足（${width}x${height}，低于 ${MIN_WIDTH}x${MIN_HEIGHT}）`,
+      `分辨率不足（${width}x${height}，低于 ${minimumWidth}x${minimumHeight}）`,
     );
   }
 

@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { enqueueWorkflow } from "@/lib/job-runner";
-import { getProject, listJobs } from "@/lib/db";
+import { getProject, listJobs, listOperations } from "@/lib/db";
 import { recolorColorName, unifyRegionsToMainColor } from "@/lib/color-sets";
 import { z } from "zod";
 import { assertFormalImageSource } from "@/lib/image-sources";
@@ -10,6 +10,8 @@ import { resolveRecolorReferenceEvidence } from "@/lib/recolor-reference-source"
 import { explainPreSubmissionError } from "@/lib/generation-retry";
 import { resolveWorkflowModel } from "@/lib/ai/provider-settings";
 import { unconfirmedPartOverrides, usesPartRecolor } from "@/lib/part-recolor";
+import { buildRecolorTask, isButtonPart } from "@/lib/recolor-task";
+import { assertRecolorRound } from "@/lib/recolor-round";
 const image = z.string().startsWith("/api/files/");
 const optionalHex = z
   .string()
@@ -20,6 +22,7 @@ const optionalHex = z
   );
 const schema = z.object({
   projectId: z.string().uuid(),
+  recolorRoundId: z.string().uuid().optional(),
   colorReferenceImage: image.optional(),
   colorReferenceCrop: image.optional(),
   referenceImages: z.array(image).min(1).max(6).optional(),
@@ -51,6 +54,17 @@ export async function POST(request: Request) {
     const input = schema.parse(await request.json()),
       project = await getProject(input.projectId);
     if (!project) throw new Error("项目不存在");
+    assertRecolorRound(project, input.recolorRoundId);
+    if (!input.slot) {
+      const completed = (await listOperations(project.id)).some(o => {
+        const payload = o.payload as Record<string, unknown>;
+        return o.workflow === "recolor" && payload.recolorRoundId === input.recolorRoundId &&
+          payload.targetColorId === input.targetColorId && !payload.slot &&
+          ["success", "failed", "interrupted"].includes(o.status) &&
+          !(input.idempotencyKey && payload.idempotencyKey === input.idempotencyKey);
+      });
+      if (completed) throw new Error("本轮这个色款已经执行完成；请重试需要处理的单张，或点击“开始新一轮复色”重新识别后再整轮生成");
+    }
     // 在创建后台操作前完成无费用的本地模型状态检查。这样已知欠费、额度
     // 不足或权限失效会直接返回给按钮，而不是先显示“已提交”再留下空卡片。
     await resolveWorkflowModel(
@@ -73,9 +87,10 @@ export async function POST(request: Request) {
       targetColor,
       input.colorReferenceCrop,
     );
-    const partMode = usesPartRecolor(targetColor);
-    if (partMode) {
-      const pending = unconfirmedPartOverrides(targetColor);
+    const task = targetColor && buildRecolorTask(targetColor, input.garmentArea);
+    const partMode = Boolean(task?.partOnly);
+    if (usesPartRecolor(targetColor) && !task?.sampledStripe) {
+      const pending = unconfirmedPartOverrides(targetColor).filter((item) => !isButtonPart(item.part));
       if (pending.length)
         throw new Error(
           `局部换色有 ${pending.length} 个部位的识别置信度偏低，请先在“只改部分颜色”里逐项确认或修改后再生成，系统不会带着不确定的部位继续复色`,
@@ -119,7 +134,7 @@ export async function POST(request: Request) {
       throw new Error(
         `颜色款“${input.colorName}”尚未取得可靠的主体色值；请先对当前颜色款执行颜色分析或重新分析，确认主体色后再复色`,
       );
-    evidence.images.forEach((url) =>
+    (task?.sampledStripe ? task.referenceImages : evidence.images).forEach((url) =>
       assertFormalImageSource(url, "复色颜色参考"),
     );
     const poseImages =
@@ -136,6 +151,7 @@ export async function POST(request: Request) {
       const owned = ownJobs.some(
         (job) =>
           job.targetColorId === input.targetColorId &&
+          job.recolorRoundId === project.recolorRound?.id &&
           job.outputImages.includes(input.approvedResultImage!),
       );
       if (!owned)
@@ -199,7 +215,9 @@ export async function POST(request: Request) {
       variantStructureDifferenceConfidence:
         evidence.structureDifferenceConfidence,
       variantMainColorAuthority: evidence.mainColorAuthority,
-      ...(partMode ? { variantPartOverrides: targetColor!.partRecolor!.parts } : {}),
+      ...(usesPartRecolor(targetColor) && !task?.sampledStripe
+        ? { variantPartOverrides: targetColor!.partRecolor!.parts }
+        : {}),
     };
     const operation = await enqueueWorkflow(
       "recolor",

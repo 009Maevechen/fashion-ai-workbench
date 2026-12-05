@@ -19,7 +19,7 @@ import {
 } from "../volcengine-transport";
 
 function apiError(data:VolcengineImageResponse){
-  return typeof data.error==="string"?data.error:data.error?.message||data.message||"未知错误";
+  return typeof data.error==="string"?data.error:[data.error?.code,data.error?.message||data.message||"未知错误"].filter(Boolean).join("：");
 }
 
 function sdkBaseUrl(baseUrl:string){

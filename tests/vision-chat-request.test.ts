@@ -88,6 +88,32 @@ test("空499只提交一次，保留模型、流式配置、请求编号和真�
   });
 });
 
+test("火山 Seed 2.1 看图关闭默认深度思考，纯文本和其他提供商不受影响", async () => {
+  const { requestVisionJson, requestTextJson } = await import("../src/lib/ai/vision-chat");
+  const payloads: Array<{ thinking?: { type: string }; temperature?: number }> = [];
+  await localProbe(async (req, res) => {
+    let raw = ""; for await (const chunk of req) raw += chunk;
+    payloads.push(JSON.parse(raw));
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ choices: [{ message: { content: '{"ok":true}' } }] }));
+  }, async runtime => {
+    runtime.type = "volcengine"; runtime.model = "doubao-seed-2-1-pro-260915";
+    assert.deepEqual(await requestVisionJson(runtime, "offline", "system", "prompt"), { ok: true });
+    assert.deepEqual(await requestTextJson(runtime, "system", "prompt"), { ok: true });
+    runtime.type = "syc-openai-compatible";
+    assert.deepEqual(await requestVisionJson(runtime, "offline", "system", "prompt"), { ok: true });
+    runtime.type = "volcengine"; runtime.model = "unrelated-vision";
+    assert.deepEqual(await requestVisionJson(runtime, "offline", "system", "prompt"), { ok: true });
+    assert.equal(payloads.length, 4, "每张只提交一次");
+    assert.deepEqual(payloads[0].thinking, { type: "disabled" });
+    assert.equal(payloads[0].temperature, undefined);
+    for (const payload of payloads.slice(1)) {
+      assert.equal(payload.thinking, undefined);
+      assert.equal(payload.temperature, 0);
+    }
+  });
+});
+
 test("流式选项开启但服务端返回JSON时直接解析，不再请求一次", async () => {
   const { requestVisionJson } = await import("../src/lib/ai/vision-chat");
   let calls = 0;

@@ -4,15 +4,15 @@
  * 人物、服装细节和背景的保留由 FASHN 自身负责，生成后仍走工作台原有的质检。
  */
 
-export function fashnPoseInstruction(options: { face: boolean; background: boolean }) {
+export function fashnPoseInstruction(options: { face: boolean; background: boolean; sceneSource?: "reference" | "base" }) {
   return [
     "Change only the model's pose to exactly match the pose, body angle, framing and camera viewpoint of the reference image.",
     "Crop the image at the same body parts as the reference image; if the reference does not show the head or feet, do not show them either, and do not zoom out to a full-body shot.",
     "Keep the same person, face, hair, skin tone and body shape from the base image.",
     "Keep the garment exactly the same: same color, fabric, fit, length, pockets, seams, buttons and every design detail.",
-    options.background ? "Keep the background and lighting from the base image." : "Keep a clean, similar background and lighting.",
+    options.sceneSource === "reference" ? "Match the pose reference's background, room layout, lighting and framing." : options.background ? "Keep the background and lighting from the base image." : "Keep a clean, similar background and lighting.",
     options.face ? "The face may be visible and must stay the same person." : "Do not show the face; keep it out of frame or turned away.",
-    "Never copy the person, clothing or background from the reference image.",
+    options.sceneSource === "reference" ? "Never copy the person or clothing from the reference image." : "Never copy the person, clothing or background from the reference image.",
   ].join(" ");
 }
 

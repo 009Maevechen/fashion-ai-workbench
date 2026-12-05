@@ -28,7 +28,8 @@ export async function POST(request:Request,{params}:{params:Promise<{id:string}>
     }))throw new Error("只有已生成并保存的当前图片可以人工确认；过期历史图必须仍明确保留在当前颜色结果中");
     async function confirmSelected(){
       for(const [index,job] of selected.entries()){
-        const manuallyOverrodeAiReview=!CONFIRMABLE.has(job!.status);
+        const manuallyOverrodeAiReview=!CONFIRMABLE.has(job!.status)||
+          (value.workflow==="pose"&&job!.consistencyCheck?.poseAnatomy?.status==="failed");
         const approved=value.images[index];
         await patchJob(job!.id,{
           status:"confirmed",
@@ -52,9 +53,9 @@ export async function POST(request:Request,{params}:{params:Promise<{id:string}>
       const selectedSlots=selected.map(job=>job!.slot).filter((slot):slot is number=>Boolean(slot));
       if(new Set(selectedSlots).size!==value.images.length)throw new Error("每个姿势位置只能确认一张结果图");
       if(selectedSlots.some(slot=>project.poseReviewStates?.[String(slot)]!=="approved"))throw new Error("选中的姿势结果必须逐张人工审核通过后才能确认");
-      await confirmSelected();
       const confirmedPoseImages=mergeConfirmedPoseImages(project.confirmedPoseImages||[],allJobs,selected.map((job,index)=>({slot:job!.slot!,url:value.images[index]})));
       if(confirmedPoseImages.length<2)throw new Error("进入复色至少需要两张已审核姿势；可保留旧姿势并只替换本次重做的姿势");
+      await confirmSelected();
       const hasRecolor=Boolean((project.targetColors||[]).some(color=>color.poseResults?.length));
       return NextResponse.json(await updateProject(id,{confirmedPoseImages,currentStep:Math.max(project.currentStep,4),status:hasRecolor?"需要重新审核":"已确认",dependencyStatus:hasRecolor?"needs_review":"current",stepStatuses:{...project.stepStatuses,"3":"confirmed","4":hasRecolor?"stale":"ready","5":hasRecolor?"stale":"not_started"}}));
     }

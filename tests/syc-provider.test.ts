@@ -74,6 +74,24 @@ test("SYC 图片流不能把中间图冒充最终结果",async()=>{
   await assert.rejects(()=>readSycImageStream(response),/没有返回最终完成图片.*中间图/);
 });
 
+test("SYC 命名错误事件保留蒙版拒绝、HTTP 状态及上游原因",async()=>{
+  const cases = [
+    'event: error\ndata: {"message":"蒙版最多 0 张，请减少后重试。","status_code":400}\n\n',
+    'data: {"status_code":400,"message":"蒙版最多 0 张，请减少后重试。"}\n\n',
+    'event: error\ndata: 蒙版最多 0 张，请减少后重试。\n\n',
+    'event: response.failed\ndata: {"response":{"error":{"message":"蒙版最多 0 张，请减少后重试。"}}}\n\n',
+  ];
+  for(const body of cases) await assert.rejects(readSycImageStream(new Response(body)),/蒙版最多 0 张/);
+  await assert.rejects(readSycImageStream(new Response(cases[0])),/HTTP 400/);
+  await assert.rejects(readSycImageStream(new Response('event: error\ndata: {"message":"system cpu overloaded","status_code":503}\n\n')),/HTTP 503.*system cpu overloaded/);
+});
+
+test("仅 SSE event 标记的中间图不能被当成最终图，错误 HTTP 不能冒充成功",async()=>{
+  const data=Buffer.alloc(140,2).toString("base64");
+  await assert.rejects(readSycImageStream(new Response(`event: image_edit.partial_image\ndata: {"b64_json":"${data}"}\n\n`)),/仅收到 1 个中间图/);
+  await assert.rejects(readSycImageStream(new Response(`data: {"b64_json":"${data}"}\n\n`,{status:503})),/HTTP 503/);
+});
+
 test("SYC 空 499 响应显示图片网关中断而不是 JSON 误报",async()=>{
   const response=new Response(null,{status:499,headers:{"x-oneapi-request-id":"request-123"}});
   await assert.rejects(()=>readSycResponse(response),/HTTP 499.*request-123/);

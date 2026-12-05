@@ -1,3 +1,4 @@
+import { CONFIRMED_NECKLINE_STRUCTURE_RULE, confirmedGarmentFacts, type ConfirmedGarmentSpec } from "./confirmed-garment";
 import type {
   GarmentConsistencyCheck,
   GarmentDetailLock,
@@ -5,8 +6,10 @@ import type {
   TryonSubjectFidelityCheck,
 } from "./db";
 import { GARMENT_DETAIL_FIELD_LABELS, garmentDetailFieldFacts, garmentDetailUserNoteLines } from "./garment-detail-lock";
-import { CORRECTION_TOPICS, type CorrectionAction } from "./correction-actions";
+import { CORRECTION_TOPICS, dropCorrectionConflictSentences, type CorrectionAction } from "./correction-actions";
 import { GARMENT_NO_MODEL_FOLDS_RULE, GARMENT_NO_PHOTO_LIGHTING_RULE, GARMENT_REPLACE_NOT_EDIT_RULE } from "./ai/prompts/garment-one-to-one";
+import { GARMENT_VISUAL_EVIDENCE_RULE } from "./garment-evidence-policy";
+import { lockConfirmedButtonCount, confirmedButtonCountPrompt } from "./garment-button-count";
 
 export type ModelReferenceAnalysis = {
   version: "tryon-model-analysis-v2";
@@ -38,6 +41,7 @@ export function shouldPersistCanonicalModelReferenceAnalysis(input: {
 }
 
 export type GarmentProtectionRules = {
+  confirmedButtonCount?: number;
   protectedDetails: string[];
   forbiddenChanges: string[];
   riskWarnings: string[];
@@ -45,6 +49,9 @@ export type GarmentProtectionRules = {
 };
 
 export type TryOnEditTask = {
+  replacementScope?: { target: string; preserve: string };
+  confirmedGarmentSpec?: ConfirmedGarmentSpec;
+  confirmedButtonCount?: number;
   version: "tryon-edit-task-v1";
   task: string;
   sourceOfTruth: {
@@ -119,6 +126,10 @@ export function buildGarmentProtectionRules(
   correctionActions: CorrectionAction[] = [],
 ): GarmentProtectionRules {
   const visibleFacts = garmentDetailFieldFacts(lock);
+  const buttonCorrection = correctionActions.find((action) => action.topic === "button");
+  const confirmedCount = buttonCorrection
+    ? buttonCorrection.kind === "remove" ? 0 : buttonCorrection.count
+    : lockConfirmedButtonCount(lock);
   const uncertainFacts = Object.entries(lock.fields).flatMap(([key, field]) =>
     field?.visibility === "not_visible" || field?.confidence < 0.7
       ? [
@@ -127,7 +138,9 @@ export function buildGarmentProtectionRules(
       : [],
   );
   return {
+    ...(confirmedCount === undefined ? {} : { confirmedButtonCount: confirmedCount }),
     protectedDetails: unique([
+      ...(confirmedCount === undefined ? [] : [confirmedButtonCountPrompt(confirmedCount)]),
       ...visibleFacts,
       ...lock.protectedDetails,
       ...garmentDetailUserNoteLines(lock),
@@ -148,6 +161,39 @@ export function buildGarmentProtectionRules(
   };
 }
 
+/** 保存本次唯一资料快照；质检读取同一份快照，不再重新解释旧属性。 */
+export function buildConfirmedTryOnEditTask(spec: ConfirmedGarmentSpec, correctionActions: CorrectionAction[] = []): TryOnEditTask {
+  const effective = structuredClone(spec);
+  for (const key of ["mainColor", "neckline", "sleeve", "hem", "pockets", "construction", "material", "notes"] as const)
+    effective[key] = dropCorrectionConflictSentences(effective[key], correctionActions) || "";
+  const button = correctionActions.find(action => action.topic === "button");
+  if (button) effective.buttonCount = button.kind === "remove" ? 0 : button.count;
+  const scope = effective.productType === "上衣"
+    ? { target: "上衣", preserve: "第1张模特图的裤子、短裤、半身裙等下装及其穿着位置、长度和覆盖范围原样保留。" }
+    : effective.productType === "裤装" || effective.productType === "半身裙"
+      ? { target: effective.productType, preserve: "第1张模特图的上衣及其穿着位置、领口、衣长和覆盖范围原样保留。" }
+      : { target: effective.productType, preserve: "选定商品实际覆盖范围以外的原有穿搭原样保留；鞋子、配饰和道具不变。" };
+  return {
+    version: "tryon-edit-task-v1", confirmedGarmentSpec: effective, confirmedButtonCount: effective.buttonCount,
+    replacementScope: scope,
+    task: `在第1张模特图的同一画面上，只将${scope.target}替换为第2张产品图中的选定商品，输出完整穿着的单张电商照片。`,
+    sourceOfTruth: { garment: "本次确认资料与产品图片", personAndScene: "第1张模特图", replaceTarget: `仅选定的${scope.target}` },
+    mustPreservePerson: ["保持第1张图的人物身份、姿势、身材、构图、背景和光线。", scope.preserve],
+    mustReplaceGarment: [
+      `仅编辑选定的${scope.target}及其真实穿着所需的相邻遮挡区域，其他衣物不参与替换。`,
+      "产品图决定目标商品的真实面料、轮廓、开口和穿着覆盖范围，不扩大开口或额外改变覆盖范围；直接完成服装替换并保持完整穿着。",
+      "第2张只提供选定商品的设计和颜色，不复制其中的人物、其他衣物、其他颜色款或画面布局。",
+    ],
+    garmentProtectedDetails: confirmedGarmentFacts(effective), forbiddenChanges: [],
+    qualityRequirements: [
+      "按产品图保留可见结构、材质纹理、图案、颜色及相对比例，只允许随姿势产生自然透视、遮挡和褶皱；不复制产品照片的环境阴影，不编造看不清的细节。",
+      CONFIRMED_NECKLINE_STRUCTURE_RULE,
+      "输出单张清晰完整实拍图，人物皮肤、手脚与衣物边缘自然。",
+    ],
+    reviewWarnings: [],
+  };
+}
+
 export function buildTryOnEditTask(input: {
   garmentRules: GarmentProtectionRules;
   modelAnalysis: ModelReferenceAnalysis;
@@ -155,6 +201,7 @@ export function buildTryOnEditTask(input: {
   const { garmentRules, modelAnalysis } = input;
   return {
     version: "tryon-edit-task-v1",
+    ...(garmentRules.confirmedButtonCount === undefined ? {} : { confirmedButtonCount: garmentRules.confirmedButtonCount }),
     task: "以参考模特图为基础图片，把模特原服装整体替换为产品图中的选定服装，新服装的形状和覆盖范围完全按产品图，不受原服装轮廓限制，全程保持人物身体由完整服装覆盖。",
     sourceOfTruth: {
       garment:
@@ -221,8 +268,16 @@ export function tryOnEditTaskPrompt(
   task: TryOnEditTask,
   garmentDescription?: string,
 ) {
+  if (task.confirmedGarmentSpec) return [
+    task.task,
+    ...task.mustPreservePerson, ...task.mustReplaceGarment,
+    `【本次确认资料 · 第${task.confirmedGarmentSpec.revision}版】`,
+    ...confirmedGarmentFacts(task.confirmedGarmentSpec),
+    ...task.qualityRequirements,
+  ].join("\n");
   return [
     "【服装换装结构化编辑任务】",
+    GARMENT_VISUAL_EVIDENCE_RULE,
     `task\n- ${task.task}`,
     section("sourceOfTruth", [
       `garment: ${task.sourceOfTruth.garment}`,

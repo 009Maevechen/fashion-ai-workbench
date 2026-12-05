@@ -127,6 +127,16 @@ test("姿势库模式使用快照里的参考图", () => {
   assert.deepEqual(result.poseReferenceImages, ["/x1.jpg", "/lib2.jpg", "/x3.jpg"]);
 });
 
+test("库图改成商品图框选后，历史任务重试读取当前上传槽位和参考模式", () => {
+  const result = refreshPoseReferencePayload(
+    { poseReferenceImages: ["/x1.jpg", "/old-library.jpg", "/x3.jpg"], poseInstructions: ["一", "原来的站姿", "三"], referenceMode: "library" },
+    { assets: { poseReferenceImages: ["/x1.jpg", "/product-crop.jpg", "/x3.jpg"] }, settings: { pose: { referenceMode: "upload" } } },
+  );
+  assert.equal(result.referenceMode, "upload");
+  assert.deepEqual(result.poseReferenceImages, ["/x1.jpg", "/product-crop.jpg", "/x3.jpg"]);
+  assert.deepEqual(result.poseInstructions, ["一", NEUTRAL_POSE_INSTRUCTION, "三"]);
+});
+
 test("姿势提示词把姿势复刻放在最前并在结尾复核，且要求丢弃底图原姿势", () => {
   const prompt = posePrompt("自然站立", "连衣裙", "上半身", false, true, "保持结构");
   const first = prompt.indexOf("姿势复刻 · 本任务第一目标");

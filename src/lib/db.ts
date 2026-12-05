@@ -8,6 +8,7 @@ import type {
   WorkflowType,
 } from "./ai/types";
 import type { ApiProviderType, ModelSlot } from "./ai/provider-settings-types";
+import type { ConfirmedGarmentSpec } from "./confirmed-garment";
 import type { ColorAdjustment } from "./color-adjustment";
 import type { CorrectionCommandPlan } from "./correction-command";
 import type { CorrectionQualityCheck } from "./correction-quality";
@@ -33,6 +34,7 @@ import type {
 import { runtimeDataDir, runtimeProjectProcessDir } from "./runtime-paths";
 import { findProjectByRouteKey } from "./project-lookup";
 import { safeSegment } from "./ai/validators";
+import { resetColorForRecolorRound, type RecolorRound } from "./recolor-round";
 import {
   durableWriteJson,
   readJsonWithBackups,
@@ -331,6 +333,12 @@ export type GarmentDetailLock = {
   primaryView?: "front" | "back" | "side" | "unknown";
   /** 主图是否实际包含多件/多色商品，独立于自由文本 issues 记录。 */
   hasMultipleGarments?: boolean;
+  freshProduct?: {
+    productType?: ProductType | null;
+    mainColor?: string;
+    usable?: boolean;
+    buttonCountFullyVisible?: boolean;
+  };
   detailReferences: GarmentDetailReference[];
   issues: string[];
   lockedAt: string;
@@ -389,6 +397,12 @@ export type ColorReferenceImage = {
   uploadedAt: string;
 };
 export type ColorVariantColorProfile = {
+  referenceEvidence?: {
+    targetIsolation: "isolated" | "separable" | "ambiguous";
+    fabricColors: "uniform" | "mapped" | "uncertain";
+    observations?: string[];
+  };
+  isUniformColor?: boolean;
   primaryColor?: string;
   primaryHex?: string;
   secondaryColors?: Array<{ part: string; colorName: string; hex?: string }>;
@@ -418,8 +432,11 @@ export type PartColorOverride = {
   confirmed?: boolean;
 };
 export type TargetColor = {
+  recolorRoundId?: string;
   id: string;
   name: string;
+  /** 默认不改纽扣；开启后只使用本次人工指定色。 */
+  buttonColorChange?: import("./recolor-task").ButtonColorChange;
   /** 局部换色：enabled 时只改 parts 里列出的部位，其余（含衣身主体色）全部锁定为底图。 */
   partRecolor?: { enabled: boolean; parts: PartColorOverride[]; detectedAt?: string };
   /**
@@ -445,6 +462,15 @@ export type TargetColor = {
   referenceNeedsReview?: boolean;
   /** 参考图集合签名（各图 id+hash），未变化时跳过重复分析。 */
   referenceAnalysisSignature?: string;
+  /** 生成前只观察当前单一色款参考图的分区配色；独立于人工主体取色。 */
+  referenceRegionAnalysis?: {
+    version: string;
+    image: string;
+    signature: string;
+    profile: ColorVariantColorProfile;
+    analyzedAt: string;
+  };
+  referenceRegionReview?: { roundId?: string; image: string; model?: string; area?: string; profile: ColorVariantColorProfile; issues: string[]; analyzedAt: string };
   outputName?: string;
   baseHex?: string;
   hex?: string;
@@ -455,6 +481,8 @@ export type TargetColor = {
   /** 条纹单独取色/微调，不能复用衣身底色的微调参数。 */
   stripeBaseHex?: string;
   stripeColorAdjustment?: ColorAdjustment;
+  /** 参考图像素验证后的条纹色及允许修改的原有条纹区域。 */
+  sampledStripe?: { name: string; hex: string; regions: string[]; source?: "automatic" };
   designDetails?: string[];
   materialFeatures?: string;
   colorRegions?: VariantColorRegion[];
@@ -486,6 +514,8 @@ export type TargetColor = {
     | "confirmed"
     | "stale";
   generationStartedAt?: string;
+  /** 生成前失败时可能尚无单张任务；保留当前色款操作的真实错误。 */
+  generationError?: string;
   poseResults?: string[];
   /** 按姿势槽位保存人工确认结果；空字符串表示该槽位尚未确认。 */
   confirmedPoseResults?: string[];
@@ -526,6 +556,7 @@ export type WorkflowSettings = {
     /** 三张姿势图各自的露脸开关（长度3），缺省时回退到 face。 */
     faces?: boolean[];
     background: boolean;
+    sceneSource?: "reference" | "base";
     detailRequirements: string;
     poseInstructions: string[];
     referenceAnalyses?: PoseReferenceAnalysis[];
@@ -552,6 +583,9 @@ export type WorkflowSettings = {
   [key: string]: unknown;
 };
 export type Project = {
+  recolorRound?: RecolorRound;
+  confirmedGarmentSpec?: ConfirmedGarmentSpec;
+  confirmedGarmentAiDraft?: import("./confirmed-garment").ConfirmedGarmentAiDraft;
   id: string;
   sku: string;
   productName: string;
@@ -635,6 +669,11 @@ export type JobPhase =
   | "failed"
   | "interrupted";
 export type GarmentConsistencyCheck = {
+  regionChecks?: import("./recolor-region-evidence").RecolorRegionCheck[];
+  poseAnatomy?: import("./pose-anatomy").PoseAnatomyCheck;
+  expectedButtonCount?: number;
+  observedButtonCount?: number;
+  buttonCountFullyVisible?: boolean;
   status: "passed" | "needs_review" | "needs_redo" | "failed";
   score?: number;
   summary: string;
@@ -664,6 +703,7 @@ export type GarmentConsistencyCheck = {
     composition?: boolean;
     poseView?: boolean;
     poseLimbs?: boolean;
+    poseScene?: boolean;
     garmentFromModel?: boolean;
     occlusion?: boolean;
     cleanliness?: boolean;
@@ -702,6 +742,12 @@ export type CorrectionInstructionCheck = {
   model?: string;
 };
 export type Job = {
+  recolorTask?: import("./recolor-task").RecolorTask;
+  /** 连续修改也追溯最初姿势底图，不能把旧结果里染错的纽扣当作原色。 */
+  recolorButtonSourceImage?: string;
+  recolorButtonRegions?: import("./recolor-button-regions").ButtonRegions;
+  recolorButtonProtectionIssue?: string;
+  confirmedGarmentSpec?: ConfirmedGarmentSpec;
   id: string;
   projectId: string;
   sku: string;
@@ -732,6 +778,9 @@ export type Job = {
   poseIndex?: number;
   poseInstruction?: string;
   poseReferenceImage?: string;
+  poseSceneSource?: "reference" | "base";
+  /** 同组三姿势里与另一槽位保存了完全相同的成片。 */
+  poseDuplicateOfSlot?: number;
   /** 本次生成实际使用的参考图识别与服装证据，不随项目后续换图变化。 */
   poseReferenceAnalysis?: PoseReferenceAnalysis;
   poseGarmentModelImage?: string;
@@ -741,6 +790,7 @@ export type Job = {
   targetColorId?: string;
   colorName?: string;
   batchId?: string;
+  recolorRoundId?: string;
   garmentDetailLockVersion?: GarmentDetailLock["version"];
   detailReferenceImages?: GarmentDetailReference[];
   tryonEditTask?: TryOnEditTask;
@@ -1074,6 +1124,43 @@ export const updateProjectWith = (
     },
     [id],
   );
+/** 替换单张姿势参考，保留已确认图与历史文件，只让该槽位未确认的结果过期。 */
+export const updatePoseReferenceSlotWith = (id: string, slot: 1 | 2 | 3, updater: (project: Project) => Partial<Project>) =>
+  mutate((store) => {
+    const project = store.projects.find(item => item.id === id);
+    if (!project) throw new Error("商品项目不存在");
+    if (store.operations.some(operation => operation.projectId === id && operation.workflow === "pose" &&
+      (operation.status === "queued" || operation.status === "running")))
+      throw new Error("当前还有姿势任务在运行或排队，请等任务结束后再替换参考图");
+    const patch = updater(normalize(project));
+    const confirmed = new Set(project.confirmedPoseImages || []);
+    for (const job of store.jobs) {
+      if (job.projectId !== id || job.slot !== slot || (job.workflow !== "pose" && job.inpaint?.sourceStep !== "pose")) continue;
+      if (["confirmed", "failed", "stale", "interrupted"].includes(job.status) || !job.outputImages.length ||
+        job.outputImages.some(image => confirmed.has(image))) continue;
+      job.status = "stale";
+      job.dependencyStatus = "stale";
+    }
+    Object.assign(project, patch, { id, updatedAt: new Date().toISOString() });
+    return normalize(project);
+  }, [id]);
+/** 原子开启新轮次：不删除历史任务/图片，旧标签页和活动任务不能跨轮写入。 */
+export const startRecolorRound = (id: string) => mutate((store) => {
+  const p = store.projects.find(item => item.id === id);
+  if (!p) throw new Error("商品项目不存在");
+  if (store.operations.some(o => o.projectId === id && o.workflow === "recolor" && ["queued", "running"].includes(o.status)))
+    throw new Error("当前还有复色任务在运行或排队，请等本轮结束后再开启新一轮");
+  const round: RecolorRound = { id: crypto.randomUUID(), number: (p.recolorRound?.number || 0) + 1, startedAt: new Date().toISOString() };
+  p.recolorRound = round;
+  p.targetColors = (p.targetColors || []).map(color => resetColorForRecolorRound(color, round));
+  p.confirmedRecolorImages = [];
+  p.currentStep = 4;
+  p.settings = { ...p.settings, recolor: p.settings.recolor ? { ...p.settings.recolor, mode: "fast", colorsLocked: false } : undefined };
+  p.stepStatuses = { ...p.stepStatuses, "4": "ready", "5": "not_started" };
+  p.status = "新一轮复色待确认";
+  p.updatedAt = round.startedAt;
+  return normalize(p);
+}, [id]);
 export const clearWorkflowResultRecords = (
   id:string,
   workflow:WorkflowType,
@@ -1161,6 +1248,10 @@ export const markInterruptedJobs = () =>
 export const addOperation = (operation: Operation) =>
   mutate(
     (s) => {
+      if (operation.workflow === "recolor") {
+        const round = s.projects.find(p => p.id === operation.projectId)?.recolorRound;
+        if (round && (operation.payload as Record<string,unknown>)?.recolorRoundId !== round.id) throw new Error("复色轮次已变化，旧请求未提交，请刷新后重试");
+      }
       s.operations.push(operation);
       return operation;
     },

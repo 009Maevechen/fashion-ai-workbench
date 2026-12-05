@@ -63,3 +63,11 @@ test("画面明显变暗、发灰和层次下降时必须标记重做",()=>{
   assert.match(result.issues.join("；"),/变暗/);
   assert.match(result.issues.join("；"),/发灰|色彩活力/);
 });
+
+test("更换场景后保留尺寸和锐度门槛，整图色调与旧背景无须一致", () => {
+  const baseline = { ...quality(1536, 2048, 420), meanSaturation: 39 };
+  const output = { ...quality(1536, 2048, 410), meanSaturation: 26 };
+  assert.equal(resolveCorrectionQualityCheck(baseline, output).passed, false);
+  assert.equal(resolveCorrectionQualityCheck(baseline, output, true).passed, true);
+  assert.equal(resolveCorrectionQualityCheck(baseline, quality(1536, 2048, 150), true).passed, false);
+});

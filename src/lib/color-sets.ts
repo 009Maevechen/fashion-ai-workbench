@@ -193,6 +193,7 @@ export function userSelectedMainColorPatch(
     userConfirmedHex: hex,
     colorAdjustment: selection.colorAdjustment,
     colorSelectionMode: "uniform_override",
+    sampledStripe: undefined,
     colorMap: unifyColorMapToMainColor(color.colorMap, hex, previousMainHex),
     colorProfile: {
       primaryColor: name,
@@ -347,9 +348,10 @@ export function recolorColorName(
   color: Pick<
     TargetColor,
     "name" | "trimColorName" | "trimPart" | "outputName"
-  > & Partial<Pick<TargetColor,"sharedBase"|"colorRegions"|"trimHex"|"colorSelectionMode">>,
+  > & Partial<Pick<TargetColor,"sharedBase"|"colorRegions"|"trimHex"|"colorSelectionMode"|"sampledStripe">>,
 ) {
   const manual = color.outputName?.trim();
+  if (color.sampledStripe) return manual || `${color.sampledStripe.name}条纹`;
   const stripeName=color.sharedBase?stripeVariantName(color):undefined;
   const mainName=normalizedColorName(color);
   // 兼容已保存的旧识别名，保留用户另外填写的自定义输出名。
@@ -511,7 +513,7 @@ export function unifyRegionsToMainColor<
     return colorDistance(hex, target) < 28 || (previousMainHex ? colorDistance(hex, previousMainHex) < 28 : false);
   };
   return list.map((region) =>
-    follows(region.hex)
+    !/纽扣|鈕扣|扣子|buttons?|五金|拉链|zipper|hardware/i.test(region.part) && follows(region.hex)
       ? { ...region, hex: target, colorName: mainName }
       : region,
   );

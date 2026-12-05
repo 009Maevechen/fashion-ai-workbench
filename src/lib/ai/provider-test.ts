@@ -9,6 +9,7 @@ import {safeSegment,validateOutput} from "./validators";
 import {listProjects} from "../db";
 import {fashnCreditsMessage} from "./provider-contracts";
 import {testVisionRuntime} from "./vision-test";
+import {isMimo26Model} from "../model-capability-utils";
 
 function modelsEndpoint(baseUrl:string){const url=new URL(baseUrl);url.pathname=url.pathname.replace(/\/images\/(generations|edits)\/?$/i,"").replace(/\/$/,"")+"/models";url.search="";return url.toString()}
 function connectionHeaders(type:string,key:string):HeadersInit{return type==="bfl"?{"x-key":key,Accept:"application/json"}:{Authorization:`Bearer ${key}`,Accept:"application/json"}}
@@ -46,6 +47,7 @@ export async function listProviderModels(id:string){
 export async function testProviderImage(id:string){
   const provider=await getProviderRuntime(id);
   if(provider.type==="deepseek")throw new Error("DeepSeek 只用于文本理解与推理，不支持图片生成或图片编辑，无需图片能力测试");
+  if (isMimo26Model(provider.model)) throw new Error("MiMo 2.6 支持图片理解，请使用视觉模型测试");
   let workflow:"tryon"|"pose"="pose",images:string[]=[],prompt="一件白色基础款服装的简洁电商产品摄影，白色背景，单张图片，无文字，无水印";
   if(provider.type==="bfl"||provider.type==="fashn"){
     const project=(await listProjects()).find(item=>item.assets.garmentImage&&(item.assets.modelReferenceImage||item.assets.modelImage));

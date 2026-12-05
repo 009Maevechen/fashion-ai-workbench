@@ -153,14 +153,12 @@ test("验收要求逐处核对、残留一处就不通过；解析失败原因�
   assert.match(refine, /解析模型返回的内容格式不对/);
   assert.match(refine, /“没有X\/不要X\/去掉X”这类否定或口语命令必须改写成明确的动作/);
   const workflow = fs.readFileSync(new URL("../src/lib/workflow.ts", import.meta.url), "utf8");
-  assert.match(workflow, /lockForCorrection\(lock, correctionActions\)/);
-  assert.match(workflow, /buildGarmentProtectionRules\(promptLock, correctionActions\)/);
-  assert.match(workflow, /buildProductProtectionPrompt\(v\.productType, p\.profile, p\.garmentProfile, promptLock, correctionActions\)/);
+  assert.match(workflow, /buildConfirmedTryOnEditTask\(confirmedSpec, correctionActions\)/);
   assert.match(workflow, /garmentLock \? lockForCorrection\(garmentLock, poseCorrectionActions\)/);
-  assert.match(workflow, /p\.garmentDetailLock \? lockForCorrection\(p\.garmentDetailLock, recolorCorrectionActions\)/);
+  assert.match(workflow, /currentRecolorPrompt\(task, confirmedSpec\?\.buttonCount/);
   assert.match(workflow, /if \(!args\.prompt\.startsWith\(preface\)\) args\.prompt = `\$\{preface\}\\n\$\{args\.prompt\}`/);
-  // 写回项目的仍是原始细节锁，不是为咒语调整过的副本。
-  assert.match(workflow, /garmentDetailLock: lock,/);
+  // 新换装把确认资料快照存进任务；不会把本次咒语反写成商品标准。
+  assert.match(workflow, /confirmedGarmentSpec: args\.confirmedGarmentSpec \|\| args\.tryonEditTask\?\.confirmedGarmentSpec/);
   const card = fs.readFileSync(new URL("../src/components/workbench/ResultCard.tsx", import.meta.url), "utf8");
   assert.match(card, /job\.correctionPlan\.refinement\.reason \? `：\$\{job\.correctionPlan\.refinement\.reason\}`/);
 });

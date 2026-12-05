@@ -1,3 +1,4 @@
+import { CONFIRMED_SUBJECT_QC_SYSTEM, confirmedSubjectQcPrompt } from "./prompts/confirmed-garment-qc";
 import "server-only";
 import { z } from "zod";
 import type { Job, Project } from "@/lib/db";
@@ -77,7 +78,10 @@ export async function checkTryonSubjectFidelity(
 ): Promise<TryonSubjectFidelity> {
   const output = job.outputImages[0];
   if (!output) throw new Error("该任务还没有可检测的生成结果");
+  const separateGarmentCheck = Boolean(job.tryonEditTask?.confirmedGarmentSpec);
   const modelImage =
+    job.sourceModelImage ||
+    job.inputImages[0] ||
     project.assets.modelReferenceImage ||
     project.assets.modelImage ||
     job.inputImages[0];
@@ -92,11 +96,11 @@ export async function checkTryonSubjectFidelity(
       runtime,
       await Promise.all([
         compactImage(modelImage, maxEdge),
-        compactImage(garmentImage, maxEdge),
+        ...(separateGarmentCheck ? [] : [compactImage(garmentImage, maxEdge)]),
         compactImage(output, maxEdge),
       ]),
-      "你是严格的电商服装换装质检员。必须基于可见证据判断，不得猜测。核心判断有四点：生成结果里的“人”是否就是参考模特图里的那个人（同一个人、同一个姿势、同一个景别）；结果服装是否只来自产品图；结果服装是否残留了参考模特原服装的特征；结果的皮肤质感与画质是否明显低于参考模特图。",
-      `图片顺序：第1张是参考模特图，第2张是服装产品图，第3张是生成结果图。\n` +
+      separateGarmentCheck ? CONFIRMED_SUBJECT_QC_SYSTEM : "你是严格的电商服装换装质检员。必须基于可见证据判断，不得猜测。核心判断有四点：生成结果里的“人”是否就是参考模特图里的那个人（同一个人、同一个姿势、同一个景别）；结果服装是否只来自产品图；结果服装是否残留了参考模特原服装的特征；结果的皮肤质感与画质是否明显低于参考模特图。",
+      separateGarmentCheck ? confirmedSubjectQcPrompt(job) : `图片顺序：第1张是参考模特图，第2张是服装产品图，第3张是生成结果图。\n` +
         `判断要点：\n` +
         `1. 第3张结果里的模特形象、姿势、身体姿态、站位、景别（全身/半身/特写）、镜头视角、构图，是否与第1张参考模特图一致或高度接近？\n` +
         `2. 第3张结果是否更像是“第2张产品图”的商品展示方式（人物、姿势、展示方式、构图沿用了产品图，而不是把服装穿到参考模特身上）？\n` +
@@ -122,6 +126,11 @@ export async function checkTryonSubjectFidelity(
 
   // 核心主体错误继续标记为 failed，以便醒目提示并参与后续质量统计；
   // 最终是否采用由用户人工审核决定，确认层不会让 AI 质检替用户作最终裁决。
+  if (separateGarmentCheck) {
+    parsed.closerToProduct = false;
+    parsed.productPersonLeak = false;
+    parsed.originalGarmentLeak = false;
+  }
   const coreFailed =
     parsed.closerToProduct ||
     parsed.productPersonLeak ||

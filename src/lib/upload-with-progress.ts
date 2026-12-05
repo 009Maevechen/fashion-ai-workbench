@@ -1,5 +1,5 @@
 /** Browser transport: reports bytes actually uploaded, then server processing. */
-export function uploadWithProgress(form:FormData):Promise<{url:string}>{
+export function uploadWithProgress(form:FormData):Promise<{url:string;enhancedUrl?:string}>{
   const file=form.get("file");
   const notify=(loaded:number,total:number,processing=false)=>window.dispatchEvent(new CustomEvent("workbench:upload-progress",{detail:{file,loaded,total,processing}}));
   return new Promise((resolve,reject)=>{

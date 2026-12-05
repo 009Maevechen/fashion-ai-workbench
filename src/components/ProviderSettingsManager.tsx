@@ -6,7 +6,8 @@ import type {
   ApiProviderType,
   SycConfigPublic,
 } from "@/lib/ai/provider-settings-types";
-import { inferCapabilities } from "@/lib/model-capability-utils";
+import { inferCapabilities, isMimo26Model } from "@/lib/model-capability-utils";
+import { MIMO_API_ORIGIN, mimoPayAsYouGoKeyError } from "@/lib/ai/provider-contracts";
 import SycSettingsDialog from "./SycSettingsDialog";
 
 type FormState = {
@@ -55,6 +56,18 @@ const TYPE_LABEL: Record<ApiProviderType, string> = {
   flux: "FLUX兼容接口",
   custom: "自定义兼容接口",
   deepseek: "DeepSeek 文本模型",
+};
+const MIMO_BASE_URL = `${MIMO_API_ORIGIN}/v1`;
+const LEGACY_MIMO_BASE_URL = "https://api.xiaomi.com/v1";
+const MIMO_DEFAULT_MODEL = "mimo-v2.6-flash";
+const TEST_STATUS_LABEL = {
+  success: "成功",
+  failed: "测试失败",
+  auth_failed: "认证失败",
+  rate_limited: "限流或额度不足",
+  model_not_found: "模型不可用",
+  incomplete: "配置不完整",
+  untested: "未测试",
 };
 const PROVIDER_FORM_META: Record<
   Exclude<ApiProviderType, "syc-openai-compatible">,
@@ -148,6 +161,16 @@ const PROVIDER_FORM_META: Record<
     help: "DeepSeek 只用于文本理解与推理（Prompt优化、咒语改写、商品规则整理、负面约束生成、QC报告总结、爆款研究），不作为图片生成或图片编辑模型。",
   },
 };
+
+const MIMO_FORM_META = {
+  baseUrlLabel: "MiMo API 根地址",
+  baseUrlPlaceholder: MIMO_BASE_URL,
+  keyLabel: "MiMo 按量付费 API Key",
+  keyPlaceholder: "小米 MiMo 开放平台签发的 sk-…",
+  modelLabel: "视觉模型 ID",
+  modelPlaceholder: MIMO_DEFAULT_MODEL,
+  help: "填写按量付费 API Key。MiMo 可用于商品识别和 QC 质量检查。",
+};
 const CATALOG: CatalogItem[] = [
   {
     id: "bfl",
@@ -214,10 +237,10 @@ const CATALOG: CatalogItem[] = [
     label: "小米模型",
     types: ["openai-compatible"],
     newType: "openai-compatible",
-    model: "MiMo",
-    defaultModel: "MiMo-7B",
-    baseUrl: "https://api.xiaomi.com/v1",
-    description: "OpenAI 兼容文本模型，用于文本分析",
+    model: "MiMo 2.6",
+    defaultModel: MIMO_DEFAULT_MODEL,
+    baseUrl: MIMO_BASE_URL,
+    description: "图片理解与文本分析 · 按量付费",
   },
 ];
 const GENERIC_CATALOG: CatalogItem = {
@@ -230,6 +253,13 @@ const GENERIC_CATALOG: CatalogItem = {
   baseUrl: "",
   description: "添加任意 OpenAI 兼容中转站或自定义图片接口",
 };
+
+function matchesCatalog(provider: ApiProviderPublic, catalog: CatalogItem) {
+  if (!catalog.types.includes(provider.type)) return false;
+  if (catalog.id !== "xiaomi") return true;
+  const baseUrl = provider.baseUrl.replace(/\/$/, "");
+  return baseUrl === MIMO_BASE_URL || baseUrl === LEGACY_MIMO_BASE_URL;
+}
 const ALL_CATALOG = [...CATALOG, GENERIC_CATALOG];
 
 async function requestJson(url: string, init?: RequestInit) {
@@ -266,11 +296,14 @@ export default function ProviderSettingsManager({
   const activeCatalog =
     ALL_CATALOG.find((item) => item.id === activeCatalogId) || GENERIC_CATALOG;
   const catalogProviders = providers.filter((provider) =>
-    activeCatalog.types.includes(provider.type),
+    matchesCatalog(provider, activeCatalog),
   );
   const editingProvider = providers.find(
     (provider) => provider.id === editingId,
   );
+  const isMimoForm = activeCatalog.id === "xiaomi" && form.type === "openai-compatible";
+  const mimoKeyError = mimoPayAsYouGoKeyError(form.baseUrl, form.apiKey || editingProvider?.apiKeyMasked);
+  const editingMimoModel = Boolean(editingProvider && isMimo26Model(editingProvider.defaultModel));
   const editingProviderSupportsVision = Boolean(
     editingProvider &&
       inferCapabilities(
@@ -331,6 +364,8 @@ export default function ProviderSettingsManager({
   function startNew(item = activeCatalog) {
     setEditingId(undefined);
     setForm(formForCatalog(item));
+    setProviderModels([]);
+    setTestImage("");
     clearFeedback();
   }
   function edit(provider: ApiProviderPublic) {
@@ -344,6 +379,7 @@ export default function ProviderSettingsManager({
       enabled: provider.enabled,
       notes: provider.notes || "",
     });
+    setProviderModels([]);
     setTestImage("");
     clearFeedback();
   }
@@ -355,7 +391,7 @@ export default function ProviderSettingsManager({
       return;
     }
     const first = providers.find((provider) =>
-      item.types.includes(provider.type),
+      matchesCatalog(provider, item),
     );
     if (first) edit(first);
     else startNew(item);
@@ -519,7 +555,7 @@ export default function ProviderSettingsManager({
         <div className="settings-provider-grid">
           {CATALOG.map((item) => {
             const saved = providers.filter((provider) =>
-              item.types.includes(provider.type),
+              matchesCatalog(provider, item),
             );
             const configured =
               item.id === "custom"
@@ -533,12 +569,6 @@ export default function ProviderSettingsManager({
                 provider.lastTestStatus !== "untested" &&
                 provider.lastTestStatus !== "success",
             );
-            const FAILED_LABEL: Record<string, string> = {
-              auth_failed: "认证失败",
-              rate_limited: "限流",
-              model_not_found: "模型不存在",
-              failed: "测试失败",
-            };
             const worstStatus = saved
               .map((provider) => provider.lastTestStatus)
               .find((status) => status !== "untested" && status !== "success");
@@ -601,7 +631,7 @@ export default function ProviderSettingsManager({
                           ).slice(0, 22)
                         : "查看配置 →"
                       : worstStatus
-                        ? (FAILED_LABEL[worstStatus] || "测试失败") +
+                        ? TEST_STATUS_LABEL[worstStatus] +
                           (saved.find((provider) => provider.lastTestStatus === worstStatus)?.lastError
                             ? " · " +
                               saved
@@ -721,9 +751,7 @@ export default function ProviderSettingsManager({
                       {provider.enabled ? "已启用" : "已停用"} ·{" "}
                       {provider.lastTestStatus === "success"
                         ? "测试成功"
-                        : provider.lastTestStatus === "failed"
-                          ? "测试失败"
-                          : "未测试"}
+                        : TEST_STATUS_LABEL[provider.lastTestStatus]}
                     </small>
                   </button>
                 ))}
@@ -786,17 +814,13 @@ export default function ProviderSettingsManager({
                   </select>
                 </label>
                 {(() => {
-                  const meta =
-                    PROVIDER_FORM_META[
-                      form.type as Exclude<
-                        ApiProviderType,
-                        "syc-openai-compatible"
-                      >
-                    ] || PROVIDER_FORM_META.custom;
+                  const meta = isMimoForm ? MIMO_FORM_META :
+                    PROVIDER_FORM_META[form.type as Exclude<ApiProviderType, "syc-openai-compatible">] ||
+                    PROVIDER_FORM_META.custom;
                   return (
                     <>
                       <div className="provider-form-guide full">
-                        <b>{TYPE_LABEL[form.type]}</b>
+                        <b>{isMimoForm ? "小米 MiMo" : TYPE_LABEL[form.type]}</b>
                         <span>{meta.help}</span>
                       </div>
                       <label className="field full">
@@ -822,6 +846,7 @@ export default function ProviderSettingsManager({
                             editingId ? "留空表示不修改" : meta.keyPlaceholder
                           }
                         />
+                        {mimoKeyError && <small className="danger-text">{mimoKeyError}</small>}
                       </label>
                       <label className="field">
                         {meta.modelLabel}
@@ -854,7 +879,7 @@ export default function ProviderSettingsManager({
                             }}
                           >
                             <option value="">从列表选择模型…</option>
-                            {providerModels.map((model) => (
+                            {providerModels.filter((model) => !isMimoForm || isMimo26Model(model)).map((model) => (
                               <option key={model} value={model}>{model}</option>
                             ))}
                           </select>
@@ -890,7 +915,9 @@ export default function ProviderSettingsManager({
                   <div>
                     <h3>连接测试</h3>
                     <small>
-                      每个 API 配置都需要完成基础连接与真实图片能力测试。
+                      {isMimoForm || editingMimoModel
+                        ? "保存后可测试连接，再用测试图片验证视觉识别。"
+                        : "每个 API 配置都需要完成基础连接与真实图片能力测试。"}
                     </small>
                   </div>
                 </div>
@@ -899,11 +926,7 @@ export default function ProviderSettingsManager({
                     <article>
                       <b>基础连接</b>
                       <span>
-                        {editingProvider.lastTestStatus === "success"
-                          ? "成功"
-                          : editingProvider.lastTestStatus === "failed"
-                            ? "失败"
-                            : "未测试"}
+                        {TEST_STATUS_LABEL[editingProvider.lastTestStatus]}
                       </span>
                       <small>
                         {editingProvider.lastTestAt
@@ -939,14 +962,12 @@ export default function ProviderSettingsManager({
                         </p>
                       </article>
                     ) : (<>
-                    <article>
+                    {!editingMimoModel && <article>
                       <b>真实图片能力</b>
                       <span>
                         {editingProvider.lastImageTestStatus === "success"
                           ? "可用"
-                          : editingProvider.lastImageTestStatus === "failed"
-                            ? "失败"
-                            : "未测试"}
+                          : TEST_STATUS_LABEL[editingProvider.lastImageTestStatus || "untested"]}
                       </span>
                       <small>
                         {editingProvider.lastImageTestAt
@@ -980,16 +1001,14 @@ export default function ProviderSettingsManager({
                           ? "生成中…"
                           : "测试图片生成"}
                       </button>
-                    </article>
+                    </article>}
                     {editingProviderSupportsVision && (
                       <article>
                         <b>视觉模型</b>
                         <span>
                           {editingProvider.lastVisionTestStatus === "success"
                             ? "视觉模型正常"
-                            : editingProvider.lastVisionTestStatus === "failed"
-                              ? "失败"
-                              : "未测试"}
+                            : TEST_STATUS_LABEL[editingProvider.lastVisionTestStatus || "untested"]}
                         </span>
                         <small>
                           {editingProvider.lastVisionTestAt
@@ -1015,7 +1034,7 @@ export default function ProviderSettingsManager({
                   </div>
                 ) : (
                   <div className="notice">
-                    请先保存当前 API 配置，再运行连接、图片和视觉测试。
+                    {isMimoForm ? "请先保存当前 API 配置。" : "请先保存当前 API 配置，再运行连接、图片和视觉测试。"}
                   </div>
                 )}
               </section>
@@ -1055,10 +1074,10 @@ export default function ProviderSettingsManager({
                       : "保存配置"}
                 </button>
               </div>
-              <div className="notice">
+              {!isMimoForm && <div className="notice">
                 填写 API
                 根地址时，兼容接口会自动使用图片生成端点；也可以填写完整图片编辑端点。保存后无需把完整密钥显示在网页上。
-              </div>
+              </div>}
             </div>
           </section>
         </div>

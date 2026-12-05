@@ -19,3 +19,12 @@ test("没有对话模型时不得用图片模型冒充咒语模型",()=>{
   const imageOnly={...provider,chatModel:undefined} as ApiProviderPublic;
   assert.equal(modelForWorkflow(imageOnly,"correction"),undefined);
 });
+
+test("只填写默认模型的 MiMo 页面配置可用于商品识别和 QC", () => {
+  const mimo = { defaultModel: "mimo-v2.6-flash" } as ApiProviderPublic;
+  assert.equal(modelForWorkflow(mimo, "product"), mimo.defaultModel);
+  assert.equal(modelForWorkflow(mimo, "qc"), mimo.defaultModel);
+  for (const workflow of ["tryon", "pose", "recolor"] as const) {
+    assert.equal(modelForWorkflow(mimo, workflow), undefined);
+  }
+});

@@ -45,12 +45,14 @@ test("通用图片服务商上换装/三姿势/复色不按模型名拦截，只
     assert.equal(genericImageWorkflowRequirement(type, "任意"), undefined);
 });
 
-test("换装生成必须把用户额外细节要求送入最终保护规则", async () => {
+test("换装生成使用唯一确认资料，不再叠加旧额外要求", async () => {
   const source = await import("node:fs/promises").then((fs) =>
     fs.readFile(new URL("../src/lib/workflow.ts", import.meta.url), "utf8"),
   );
   assert.match(
     source,
-    /composeTryonDetailRequirements\([\s\S]*?detailRequirements,\s*editableDetails,\s*\)/,
+    /buildConfirmedTryOnEditTask\(confirmedSpec, correctionActions\)/,
   );
+  const tryon = source.slice(source.indexOf("export async function executeTryon"), source.indexOf("async function autoCheckPose"));
+  assert.doesNotMatch(tryon, /optimizePrompt\(|composeTryonDetailRequirements\(|buildProductProtectionPrompt\(/);
 });

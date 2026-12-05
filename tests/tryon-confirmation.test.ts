@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {canConfirmTryonSelection,isSameTryonConfirmation,tryonCompletionPatch,tryonSubjectFidelityFailurePatch} from "../src/lib/tryon-confirmation";
-import type {Job,Project} from "../src/lib/db";
+import {canConfirmTryonSelection,canManuallyConfirmJob,isSameTryonConfirmation,tryonCompletionPatch,tryonSubjectFidelityFailurePatch} from "../src/lib/tryon-confirmation";
+import type {GarmentConsistencyCheck,Job,Project} from "../src/lib/db";
 
 const image="/api/files/SKU-1/tryon/SKU-1_tryon_02.jpg";
 const job=(status:Job["status"],overrides:Partial<Job>={}):Job=>({
@@ -78,8 +78,7 @@ test("尚未确认时按候选完成情况更新换装步骤",()=>{
   assert.equal(patch.status,"等待人工确认");
 });
 
-test("所有生图阶段的已保存 AI 失败结果均允许人工确认，未完成和过期结果仍受保护", async()=>{
-  const {canManuallyConfirmJob}=await import("../src/lib/tryon-confirmation");
+test("没有明确姿势不符的已保存结果仍允许人工确认，未完成和过期结果受保护",()=>{
   for(const workflow of ["tryon","pose","recolor","inpaint"] as const){
     for(const status of ["success","needs_review","needs_redo","failed","confirmed"] as const){
       assert.equal(canManuallyConfirmJob(job(status,{workflow}),image),true);
@@ -89,4 +88,25 @@ test("所有生图阶段的已保存 AI 失败结果均允许人工确认，未�
     assert.equal(canManuallyConfirmJob(job("generating",{workflow}),image),false);
     assert.equal(canManuallyConfirmJob(job("success",{workflow}),"/api/files/unrelated.png"),false);
   }
+});
+
+test("AI 判断姿势不符时，已保存的当前候选仍可人工确认",()=>{
+  const check={
+    status:"failed",summary:"结果没有跟随参考姿势",issues:[],checkedAt:"2026-12-04T00:00:00Z",
+    poseAnatomy:{status:"failed",issues:["参考图双腿交叉，结果双腿并排站立"]},
+  } satisfies GarmentConsistencyCheck;
+  const failedPose=job("needs_redo",{workflow:"pose",consistencyCheck:check});
+  assert.equal(canManuallyConfirmJob(failedPose,image),true);
+  assert.equal(canManuallyConfirmJob({...failedPose,status:"success"},image),true);
+  assert.equal(canManuallyConfirmJob({...failedPose,dependencyStatus:"stale"},image),false);
+  assert.equal(canManuallyConfirmJob({...failedPose,workflow:"tryon"},image),true);
+  assert.equal(canManuallyConfirmJob({...failedPose,workflow:"recolor"},image),true);
+
+  const unclear={...check,status:"needs_review",poseAnatomy:{status:"needs_review",issues:["脚部证据不足"]}} satisfies GarmentConsistencyCheck;
+  assert.equal(canManuallyConfirmJob({...failedPose,status:"needs_review",consistencyCheck:unclear},image),true);
+});
+
+test("同组三姿势返回的重复成片无法作为不同动作确认", () => {
+  assert.equal(canManuallyConfirmJob(job("needs_redo", { workflow: "pose", poseDuplicateOfSlot: 1 }), image), false);
+  assert.equal(canManuallyConfirmJob(job("needs_redo", { workflow: "tryon", poseDuplicateOfSlot: 1 }), image), true);
 });

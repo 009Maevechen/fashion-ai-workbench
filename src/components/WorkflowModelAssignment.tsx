@@ -8,7 +8,7 @@ import type {
   WorkflowModelBindings,
   WorkflowRuntimeSummary,
 } from "@/lib/ai/provider-settings-types";
-import { inferCapabilities, CAPABILITY_LABELS } from "@/lib/model-capability-utils";
+import { inferCapabilities, CAPABILITY_LABELS, isMimo26Model } from "@/lib/model-capability-utils";
 
 const TYPE_LABEL: Record<ApiProviderType, string> = {
   "openai-compatible": "OpenAI兼容中转站",
@@ -38,6 +38,7 @@ const WORKFLOWS: {
 ];
 
 function supportsWorkflow(provider: ApiProviderPublic, workflow: ModelWorkflowType) {
+  if (isMimo26Model(provider.defaultModel) && ["tryon", "pose", "recolor"].includes(workflow)) return false;
   // DeepSeek 只做文本/推理，绝不参与图片生成或图片编辑工作流。
   if (provider.type === "deepseek") {
     return ["research", "assistant", "correction", "prompt-optimize"].includes(workflow);
@@ -131,11 +132,12 @@ export default function WorkflowModelAssignment({
     return `${provider.name} · ${provider.defaultModel || TYPE_LABEL[provider.type]}`;
   }
   function capabilityHint(provider: ApiProviderPublic, workflow: ModelWorkflowType, slot: "primary" | "fallback") {
+    const mimo = isMimo26Model(provider.defaultModel) ? provider.defaultModel : undefined;
     const model =
       workflow === "product"
-        ? slot === "primary" ? provider.visionModel : provider.chatModel
+        ? (slot === "primary" ? provider.visionModel : provider.chatModel) || mimo
         : workflow === "qc"
-          ? provider.visionModel || provider.chatModel
+          ? provider.visionModel || provider.chatModel || mimo
           : workflow === "research" || workflow === "assistant" || workflow === "correction" || workflow === "prompt-optimize"
             ? provider.chatModel || provider.defaultModel
             : provider.defaultModel;
@@ -145,12 +147,13 @@ export default function WorkflowModelAssignment({
     return labels.length ? ` · [${labels.join(" / ")}]` : "";
   }
   function workflowProviderOptionLabel(provider: ApiProviderPublic, workflow: ModelWorkflowType, slot: "primary" | "fallback") {
+    const mimo = isMimo26Model(provider.defaultModel) ? provider.defaultModel : undefined;
     if (workflow === "product") {
       const model = slot === "primary" ? provider.visionModel : provider.chatModel;
-      return `${provider.name} · ${model || (slot === "primary" ? "未配置图片识别模型" : "未配置对话模型")}`;
+      return `${provider.name} · ${model || mimo || (slot === "primary" ? "未配置图片识别模型" : "未配置对话模型")}`;
     }
     if (workflow === "qc") {
-      const model = provider.visionModel || provider.chatModel;
+      const model = provider.visionModel || provider.chatModel || mimo;
       return `${provider.name} · ${model || "未配置视觉模型"}`;
     }
     if (workflow === "research" || workflow === "assistant" || workflow === "correction" || workflow === "prompt-optimize") {

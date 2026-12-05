@@ -1,5 +1,7 @@
 # 跨境电商服装 AI 美工工作台
 
+[下载 Windows / macOS 安装包](https://github.com/009Maevechen/fashion-ai-workbench/releases/latest) · [V081 发布说明与修改记录](docs/releases/V081.md) · [完整版本清单](docs/工作台版本清单.md)
+
 Next.js 全栈工作台，支持商品项目、真实换装、三姿势生成、逐图复色、人工确认、历史记录和持久化下载。
 
 ## 启动

@@ -3,8 +3,20 @@ import assert from "node:assert/strict";
 import {readFile} from "node:fs/promises";
 import {DEFAULT_FASHN_TRYON_MODEL,fashnCreditsPerImage,fashnCreditsMessage,buildBflRequest,buildFashnEditRequest,buildFashnRequest,buildOpenAiCompatibleRequest,buildVolcengineRequest,parseOpenAiCompatibleImage,parseVolcengineImage,providerInputImageFilename,volcengineImagesEndpoint} from "../src/lib/ai/provider-contracts";
 import type {GenerateInput} from "../src/lib/ai/types";
+import {mimoPayAsYouGoKeyError} from "../src/lib/ai/provider-contracts";
 
 const input:GenerateInput={workflow:"tryon",images:["data:model","data:garment"],prompt:"keep details",options:{mode:"standard",sku:"SKU-1",seed:123}};
+
+test("小米按量付费接口会识别套餐密钥，提示不包含密钥内容", () => {
+  const baseUrl = "https://api.xiaomimimo.com/v1";
+  for (const key of ["tp-example", "ttp-example"]) {
+    const error = mimoPayAsYouGoKeyError(baseUrl, key);
+    assert.match(error ?? "", /认证失败.*sk-/);
+    assert.ok(!error?.includes(key));
+  }
+  assert.equal(mimoPayAsYouGoKeyError(baseUrl, "sk-example"), undefined);
+  assert.equal(mimoPayAsYouGoKeyError("https://token-plan-cn.xiaomimimo.com/v1", "tp-example"), undefined);
+});
 
 test("火山桌面桥接默认使用官方REST单次请求并保持无明水印",async()=>{
   const source=await readFile(new URL("../scripts/volcengine-seedream.py",import.meta.url),"utf8");

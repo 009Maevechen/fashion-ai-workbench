@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import type {
   Job,
@@ -26,6 +26,9 @@ import type { GarmentProductionProfile } from "@/lib/sku-production";
 import { GARMENT_TAXONOMY, GARMENT_CATEGORIES, isGarmentCategory, type GarmentClassificationField, legacyProductType } from "@/lib/garment-classification";
 import { PRODUCT_VISUAL_ANALYSIS_VERSION } from "@/lib/product-visual-version";
 import { CONTENT_CATEGORY_LABELS, PROVIDER_CONTENT_POLICIES, inferContentReview, type CommerceContentCategory, type ContentReviewRecord } from "@/lib/content-policy";
+
+import ConfirmedGarmentEditor from "./ConfirmedGarmentEditor";
+import { CONFIRMED_DETAIL_KEYS, confirmedGarmentUsesCurrentPhoto } from "@/lib/confirmed-garment";
 
 const TYPES: ProductType[] = ["上衣", "裤装", "连衣裙", "半身裙", "套装"];
 const PRODUCTION_TASK_TYPES: ProductionTaskType[] = ["换装", "复色", "三姿势", "白底图", "高清优化", "局部修改", "产品展示图"];
@@ -297,9 +300,9 @@ function isProductDetailAssetKey(key: keyof ProjectAssets): key is ProductDetail
 type ProductTab = "basic" | "attributes" | "assets" | "description" | "tags";
 const PRODUCT_TABS: { id: ProductTab; label: string; description: string }[] = [
   { id: "basic", label: "基础信息", description: "SKU、名称与项目安排" },
-  { id: "attributes", label: "AI识别与保护", description: "AI回填，用户确认" },
+  { id: "attributes", label: "AI识别草稿", description: "辅助核对，不直接用于换装" },
   { id: "assets", label: "图片素材", description: "商品图、细节图与参考图" },
-  { id: "description", label: "细节要求", description: "提供给生成模型的约束" },
+  { id: "description", label: "历史说明", description: "旧资料保留，仅供参考" },
   { id: "tags", label: "标签与备注", description: "检索标签、项目备注与统计" },
 ];
 
@@ -313,6 +316,8 @@ export default function ProductDetailsPanel({
   clearSourceAssets,
   saveProject,
   onNext,
+  refreshProject,
+  autoTryon,
 }: {
   p: Project;
   jobs: Job[];
@@ -328,8 +333,11 @@ export default function ProductDetailsPanel({
   clearSourceAssets: () => Promise<Project>;
   saveProject: (patch: Partial<Project>) => Promise<Project>;
   onNext: () => void;
+  refreshProject: () => Promise<void>;
+  autoTryon: () => Promise<void>;
 }) {
   const {register}=useProductionNavigation();
+  const [confirmedDraftDirty, setConfirmedDraftDirty] = useState(false);
   const searchParams=useSearchParams();
   const initialProfile = p.profile || {};
   const [sku, setSku] = useState(p.sku),
@@ -438,6 +446,30 @@ export default function ProductDetailsPanel({
       ],
     ]),
   );
+  const lastProductPhoto = useRef({ image: p.assets.garmentImage, spec: p.confirmedGarmentSpec, assets: p.assets });
+  useEffect(() => {
+    const before = lastProductPhoto.current;
+    lastProductPhoto.current = { image: p.assets.garmentImage, spec: p.confirmedGarmentSpec, assets: p.assets };
+    if (before.image === p.assets.garmentImage && !(before.spec && !p.confirmedGarmentSpec &&
+        CONFIRMED_DETAIL_KEYS.some(key => before.assets[key] && !p.assets[key]))) return;
+    setAssets(current => {
+      const next = { ...current };
+      for (const key of ["garmentImage", ...CONFIRMED_DETAIL_KEYS] as const) {
+        const url = p.assets[key];
+        next[key] = { url, name: url ? "已保存素材" : undefined, status: url ? "saved" : "idle" };
+      }
+      return next;
+    });
+    setAssetEvidence(p.assetEvidence);
+    setVisualAnalysisVersion(p.productVisualAnalysis?.version);
+    setVisualNotice("");
+    setGarmentProfile(p.garmentProfile);
+    setProfile(current => ({
+      ...current, attributes: p.profile?.attributes || {}, detailDescription: p.profile?.detailDescription,
+      manualAttributeKeys: p.profile?.manualAttributeKeys, manualProtectionEdited: p.profile?.manualProtectionEdited,
+      protectionItems: p.profile?.protectionItems || DEFAULT_PROTECTION_ITEMS, reviewStatus: p.profile?.reviewStatus || "draft",
+    }));
+  }, [p]);
   const changeProfile = (patch: Partial<ProductProfile>) => {
     setProfile((value) => ({ ...value, ...patch }));
     setSaved(false);
@@ -628,9 +660,12 @@ export default function ProductDetailsPanel({
     setProfile(next.profile || profile);
     setGarmentProfile(next.garmentProfile);
     setSaved(true);
-    if (advance) onNext();
+    if (advance) {
+      if (confirmedDraftDirty) throw new Error("服装确认资料有未保存修改，请先在页面顶部确认并保存");
+      onNext();
+    }
   }
-  useEffect(()=>{register({dirty:!saved,save:()=>persist(false)})});
+  useEffect(()=>{register({dirty:!saved || confirmedDraftDirty,save:async()=>{if(confirmedDraftDirty)throw new Error("请先在页面顶部核对并保存服装确认资料，再切换页面");await persist(false)}})});
   useEffect(()=>()=>register(null),[register]);
   async function enhanceProduct() {
     if (!assets.garmentImage?.url)
@@ -868,7 +903,9 @@ export default function ProductDetailsPanel({
     setGarmentProfile(next);
   }
   async function persistContentReview(next: ContentReviewRecord) {
-    await saveProject({ contentReview: next });
+    await saveProject({ contentReview: next,
+      ...(p.status === "需要内容复核" && next.localStatus === "approved" ? { status: "资料已确认" } : {}),
+    });
     setContentReview(next);
   }
   async function setLocalContentReview(approved: boolean) {
@@ -947,6 +984,20 @@ export default function ProductDetailsPanel({
           <div className="actions"><button type="button" className="primary" disabled={planBusy || planConfirmed || !selectedTaskTypes.length} onClick={() => void confirmProductionPlan()}>{planBusy ? "确认中…" : planConfirmed ? "生产方案已确认" : "确认生产方案"}</button>{planNotice && <small>{planNotice}</small>}</div>
         </section>
       )}
+      <ConfirmedGarmentEditor key={p.id + ":" + (p.confirmedGarmentSpec?.revision || 0) + ":" + JSON.stringify(p.assets)} project={p} onSaved={refreshProject} onNext={onNext} onDirtyChange={setConfirmedDraftDirty}/>
+      {p.assets.garmentImage && !confirmedGarmentUsesCurrentPhoto(p) && p.status !== "需要框选单件服装" && <div className="actions"><button type="button" className="secondary" disabled={busy} onClick={()=>run(autoTryon)}>按当前产品图重新识别并换装</button></div>}
+            <section id="content-review" className="card product-classification" aria-label="商品内容审核与模型政策">
+              <div className="panel-head"><div><h3>商品内容审核与模型政策</h3><small>确认服装资料后，请在这里核对商品分类与素材并保存审核结论。生成前会检查此状态；最终是否接受由服务商审核。</small></div><span className={`badge ${contentReview.localStatus === "approved" ? "success" : "wait"}`}>{contentReview.localStatus === "approved" ? "本地审核通过" : contentReview.localStatus === "rejected" ? "本地不通过" : "等待人工复核"}</span></div>
+              <div className="product-basic-grid">
+                <label className="field">商品内容分类<select value={contentReview.category} onChange={(event) => { const category = event.target.value as CommerceContentCategory; setContentReview((current) => ({ ...current, category, localStatus: "needs_review", source: "manual", reason: "人工修改了商品分类，等待确认", reviewedAt: new Date().toISOString() })); setSaved(false); }}>{Object.entries(CONTENT_CATEGORY_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
+                <label className="field">人工复核备注<input value={contentReview.notes || ""} placeholder="例如：合法在售女装商品，成年人模特" onChange={(event) => { setContentReview((current) => ({ ...current, notes: event.target.value, source: "manual", reviewedAt: new Date().toISOString() })); setSaved(false); }}/></label>
+              </div>
+              <p className="notice">{contentReview.reason}</p>
+              <div className="actions"><button type="button" className="secondary" disabled={busy} onClick={() => run(() => setLocalContentReview(true))}>人工审核通过并保存</button><button type="button" disabled={busy} onClick={() => run(() => setLocalContentReview(false))}>保留待复核并保存</button></div>
+              <div className="check-list">{PROVIDER_CONTENT_POLICIES.map((policy) => { const confirmed = Boolean(contentReview.providerPolicyAcknowledgements?.[policy.providerType]); const needsConfirmation = policy.confirmationCategories.includes(contentReview.category); return <div className={confirmed || !needsConfirmation ? "ok" : "missing"} key={policy.providerType}><label><input type="checkbox" checked={confirmed} disabled={busy || !needsConfirmation} onChange={(event) => run(() => setProviderPolicyAcknowledgement(policy.providerType, event.target.checked))}/><span>{confirmed || !needsConfirmation ? "✓" : "!"}</span>{policy.label}：{needsConfirmation ? "特殊品类需人工核对政策" : "标准服装品类可调用"}；服务商拒绝后禁止自动换模型或重提</label>{policy.policyUrl ? <span> · <a href={policy.policyUrl} target="_blank" rel="noreferrer">查询政策</a>{policy.supportUrl ? <> · <a href={policy.supportUrl} target="_blank" rel="noreferrer">联系服务商</a></> : null}</span> : null}</div>; })}</div>
+              {p.contentAuditLog?.length ? <details><summary>查看最近审核记录（{p.contentAuditLog.length}）</summary><div className="check-list">{p.contentAuditLog.slice(-8).reverse().map((event) => <div key={event.id} className={event.status === "rejected" ? "missing" : "ok"}><span>{event.source === "provider" ? "服务商" : "本地"}</span>{event.message}{event.requestId ? ` · Request ID：${event.requestId}` : ""}</div>)}</div></details> : null}
+            </section>
+      <details className="studio-disclosure legacy-product-tools"><summary><b>商品管理、AI草稿与图片素材</b><span>按需展开</span></summary><p className="notice">这里保留原有管理工具。AI识别、旧属性与旧说明仅供整理参考，新换装只使用上方确认资料。</p>
       <nav className="product-tabs" aria-label="商品资料分区" role="tablist">
         {PRODUCT_TABS.map((tab) => (
           <button
@@ -1081,17 +1132,7 @@ export default function ProductDetailsPanel({
                 {([ ["garmentType", "具体服装名称"], ["fit", "版型"], ["length", "长度"], ["silhouette", "廓形"], ["style", "风格"], ["material", "材质"], ["season", "季节"], ["gender", "性别定位"], ["displayFocus", "展示重点"] ] as const).map(([field, label]) => <label className="field" key={field}>{label}<input value={garmentProfile?.[field] || ""} placeholder="无法从图片确认" onChange={(e) => changeGarmentField(field, e.target.value)} /></label>)}
               </div>
             </div>
-            <div className="product-classification">
-              <div className="panel-head"><div><h3>商品内容审核与模型政策</h3><small>本地判断与服务商审核分开记录；露肤、蕾丝和贴身版型本身不会被本地规则判为违规。</small></div><span className={`badge ${contentReview.localStatus === "approved" ? "success" : "wait"}`}>{contentReview.localStatus === "approved" ? "本地审核通过" : contentReview.localStatus === "rejected" ? "本地不通过" : "等待人工复核"}</span></div>
-              <div className="product-basic-grid">
-                <label className="field">商品内容分类<select value={contentReview.category} onChange={(event) => { const category = event.target.value as CommerceContentCategory; setContentReview((current) => ({ ...current, category, localStatus: "needs_review", source: "manual", reason: "人工修改了商品分类，等待确认", reviewedAt: new Date().toISOString() })); setSaved(false); }}>{Object.entries(CONTENT_CATEGORY_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
-                <label className="field">人工复核备注<input value={contentReview.notes || ""} placeholder="例如：合法在售女装商品，成年人模特" onChange={(event) => { setContentReview((current) => ({ ...current, notes: event.target.value, source: "manual", reviewedAt: new Date().toISOString() })); setSaved(false); }}/></label>
-              </div>
-              <p className="notice">{contentReview.reason}</p>
-              <div className="actions"><button type="button" className="secondary" disabled={busy} onClick={() => run(() => setLocalContentReview(true))}>人工审核通过并保存</button><button type="button" disabled={busy} onClick={() => run(() => setLocalContentReview(false))}>保留待复核并保存</button></div>
-              <div className="check-list">{PROVIDER_CONTENT_POLICIES.map((policy) => { const confirmed = Boolean(contentReview.providerPolicyAcknowledgements?.[policy.providerType]); const needsConfirmation = policy.confirmationCategories.includes(contentReview.category); return <div className={confirmed || !needsConfirmation ? "ok" : "missing"} key={policy.providerType}><label><input type="checkbox" checked={confirmed} disabled={busy || !needsConfirmation} onChange={(event) => run(() => setProviderPolicyAcknowledgement(policy.providerType, event.target.checked))}/><span>{confirmed || !needsConfirmation ? "✓" : "!"}</span>{policy.label}：{needsConfirmation ? "特殊品类需人工核对政策" : "标准服装品类可调用"}；服务商拒绝后禁止自动换模型或重提</label>{policy.policyUrl ? <span> · <a href={policy.policyUrl} target="_blank" rel="noreferrer">查询政策</a>{policy.supportUrl ? <> · <a href={policy.supportUrl} target="_blank" rel="noreferrer">联系服务商</a></> : null}</span> : null}</div>; })}</div>
-              {p.contentAuditLog?.length ? <details><summary>查看最近审核记录（{p.contentAuditLog.length}）</summary><div className="check-list">{p.contentAuditLog.slice(-8).reverse().map((event) => <div key={event.id} className={event.status === "rejected" ? "missing" : "ok"}><span>{event.source === "provider" ? "服务商" : "本地"}</span>{event.message}{event.requestId ? ` · Request ID：${event.requestId}` : ""}</div>)}</div></details> : null}
-            </div>
+
           </section>
           <aside className="card product-check">
             <div className="panel-head">
@@ -1551,6 +1592,7 @@ export default function ProductDetailsPanel({
           保存并进入换装
         </button>
       </div>
+      </details>
       {cropTarget && assets.garmentImage?.url && (
         <div className="reference-crop-dialog-backdrop">
           <section className="reference-crop-dialog" role="dialog" aria-modal="true" aria-label={`从产品主图裁剪${cropTarget.label}`}>

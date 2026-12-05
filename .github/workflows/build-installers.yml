@@ -7,11 +7,35 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: installers-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  windows-x64:
-    runs-on: windows-latest
+  build:
+    name: Build ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: Windows-x64
+            runner: windows-latest
+            command: make:win
+            pattern: out/make/squirrel.windows/x64/*Setup.exe
+            extension: exe
+          - target: macOS-arm64
+            runner: macos-15
+            command: make:mac-arm64
+            pattern: out/make/*.dmg
+            extension: dmg
+          - target: macOS-x64
+            runner: macos-15-intel
+            command: make:mac
+            pattern: out/make/*.dmg
+            extension: dmg
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     env:
       CI: "true"
@@ -30,9 +54,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .next/cache
-          key: windows-next-${{ hashFiles('pnpm-lock.yaml') }}-${{ hashFiles('src/**', 'next.config.ts') }}
+          key: ${{ matrix.target }}-next-${{ hashFiles('pnpm-lock.yaml') }}-${{ hashFiles('src/**', 'next.config.ts') }}
           restore-keys: |
-            windows-next-${{ hashFiles('pnpm-lock.yaml') }}-
+            ${{ matrix.target }}-next-${{ hashFiles('pnpm-lock.yaml') }}-
       - name: Install locked dependencies
         run: pnpm install --frozen-lockfile
       - name: Type check
@@ -41,23 +65,66 @@ jobs:
         run: pnpm lint
       - name: Test
         run: pnpm test
-      - name: Build Windows installer
-        run: pnpm make:win
-      - name: Publish Windows installer to Release
+      - name: Build installer
+        run: pnpm ${{ matrix.command }}
+      - name: Collect installer and checksum
         shell: pwsh
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INSTALLER_PATTERN: ${{ matrix.pattern }}
+          INSTALLER_TARGET: ${{ matrix.target }}
+          INSTALLER_EXTENSION: ${{ matrix.extension }}
         run: |
-          $exe = Get-ChildItem -Recurse out/make/squirrel.windows/x64/*Setup.exe | Select-Object -First 1
-          if (-not $exe) { throw "未找到 Windows Setup.exe" }
+          $files = @(Get-ChildItem -Path $env:INSTALLER_PATTERN -File)
+          if ($files.Count -ne 1) { throw "Expected exactly one installer, found $($files.Count)" }
           $version = (Get-Content package.json | ConvertFrom-Json).version
-          $name = "AI-Workbench-Windows-x64-v$version-Setup.exe"
-          Copy-Item $exe.FullName $name
-          $checksum = (Get-FileHash $name -Algorithm SHA256).Hash.ToLower()
-          "$checksum  $name" | Set-Content "$name.sha256" -Encoding ascii
-          Write-Host "Publishing: $name"
-          gh release view latest 2>$null
-          if ($LASTEXITCODE -ne 0) {
-            gh release create latest --title "AI服装工作台（最新构建）" --notes "Windows 专用安装包，由 GitHub Actions 在 Windows 环境完成检查和构建。"
-          }
-          gh release upload latest $name "$name.sha256" --clobber
+          $suffix = if ($env:INSTALLER_EXTENSION -eq 'exe') { '-Setup' } else { '' }
+          $name = "AI-Workbench-$env:INSTALLER_TARGET-v$version$suffix.$env:INSTALLER_EXTENSION"
+          New-Item -ItemType Directory -Force artifacts | Out-Null
+          Copy-Item $files[0].FullName "artifacts/$name"
+          $checksum = (Get-FileHash "artifacts/$name" -Algorithm SHA256).Hash.ToLower()
+          "$checksum  $name" | Set-Content "artifacts/$name.sha256" -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-${{ matrix.target }}
+          path: artifacts/*
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    name: Publish Windows and macOS release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: installer-*
+          path: artifacts
+          merge-multiple: true
+      - name: Publish versioned release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./package.json').version")
+          tag="v$version"
+          git bundle create "artifacts/AI-Workbench-v$version-git-history.bundle" --all
+          git log --all --date=iso-strict --format='%H%nDate: %aI%nAuthor: %an%nSubject: %s%n%b' > "artifacts/AI-Workbench-v$version-commits.txt"
+          git archive --format=zip --output="artifacts/AI-Workbench-v$version-source.zip" HEAD
+          cp docs/releases/V081.md release-notes.md
+          if gh release view "$tag" >/dev/null 2>&1; then
+            target=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq '.object.sha')
+            if [ "$target" != "$GITHUB_SHA" ]; then
+              echo "Release tag $tag already belongs to another commit; refusing to replace it."
+              exit 1
+            fi
+          else
+            gh release create "$tag" --target "$GITHUB_SHA" --title "AI服装工作台 V081 ($version)" --notes-file release-notes.md --draft
+          fi
+          gh release upload "$tag" artifacts/* --clobber
+          gh release edit "$tag" --draft=false --latest --notes-file release-notes.md

@@ -1,0 +1,19 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "workbench",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": [
+        "run",
+        "dev"
+      ],
+      "port": 3000,
+      "env": {
+        "AI_STUDIO_DATA_DIR": "/tmp/workbench-preview-data/data",
+        "AI_STUDIO_OUTPUTS_DIR": "/tmp/workbench-preview-data/outputs",
+        "AI_STUDIO_TEMP_DIR": "/tmp/workbench-preview-data/temp"
+      }
+    }
+  ]
+}

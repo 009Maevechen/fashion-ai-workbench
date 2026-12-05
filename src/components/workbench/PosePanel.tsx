@@ -28,6 +28,7 @@ import { modelAccessLabel } from "@/lib/ai/provider-model-status";
 import { normalizePoseFaceSlots, updatePoseFaceSlot } from "@/lib/pose-face-slots";
 import { editablePoseDetailRequirements } from "@/lib/tryon-detail-requirements";
 import { POSE_ANALYSIS_VERSION } from "@/lib/pose-analysis-version";
+import { NEUTRAL_POSE_INSTRUCTION } from "@/lib/pose-reference-refresh";
 
 const DETAILS =
   "保持服装领口、袖口、肩部、下摆、纽扣、印花、面料纹理和服装长度，不得改变商品设计。";
@@ -61,6 +62,13 @@ const POSE_ANGLE_LABELS: Record<(typeof POSE_ANGLE_KEYS)[number], string> = {
   stitchingCloseupImage: "车线/拼接",
   fabricTextureImage: "面料纹理",
 };
+const PRODUCT_POSE_SOURCES = [
+  { key: "garmentImage", label: "产品主图" },
+  { key: "productFrontImage", label: "产品正面图" },
+  { key: "productSideImage", label: "产品侧面图" },
+  { key: "productBackImage", label: "产品背面图" },
+] as const;
+type ProductPoseSource = (typeof PRODUCT_POSE_SOURCES)[number] & { image: string };
 const SHOT_LABEL: Record<string, string> = {
   full_body: "全身",
   half_body: "半身",
@@ -138,6 +146,7 @@ export default function PosePanel({
       normalizePoseFaceSlots(saved?.faces, saved?.face ?? false),
     ),
     [background, setBackground] = useState(saved?.background ?? true),
+    [sceneSource, setSceneSource] = useState<"reference" | "base">(saved?.sceneSource ?? "reference"),
     [details, setDetails] = useState(() =>
       editablePoseDetailRequirements(
         saved?.detailRequirements || "",
@@ -201,6 +210,15 @@ export default function PosePanel({
     (typeof POSE_ANGLE_KEYS)[number] | null
   >(null);
   const [angleCropDraft, setAngleCropDraft] = useState<CropRegion | undefined>();
+  const [productPoseCrop, setProductPoseCrop] = useState<{
+    index: number;
+    source: ProductPoseSource;
+    region?: CropRegion;
+  } | null>(null);
+  const productPoseSources = PRODUCT_POSE_SOURCES.flatMap(source => {
+    const image = p.assets[source.key];
+    return image?.startsWith("/api/files/") ? [{ ...source, image }] : [];
+  });
   const router = useRouter(),
     searchParams = useSearchParams();
   const inventoryGroupId = searchParams.get("groupId");
@@ -357,6 +375,7 @@ export default function PosePanel({
           face,
           faces: faceSlots,
           background,
+          sceneSource,
           detailRequirements: details,
           poseInstructions: instructions,
           referenceAnalyses,
@@ -369,6 +388,7 @@ export default function PosePanel({
     }),
     [
       background,
+      sceneSource,
       details,
       face,
       faceSlots,
@@ -452,6 +472,28 @@ export default function PosePanel({
       );
       throw e;
     }
+  }
+  async function saveProductPoseCrop() {
+    if (!productPoseCrop?.region) throw new Error("请先框选一位真人的姿势区域");
+    const { index, source: cropSource, region } = productPoseCrop;
+    if (inheritedReferenceGroup?.slotLocks?.[index + 1])
+      throw new Error(`姿势参考图 ${index + 1} 已锁定，请先解锁`);
+    const { url } = (await post(`/api/projects/${p.id}/pose-references/crop`, {
+      poseIndex: index + 1,
+      sourceAssetKey: cropSource.key,
+      sourceImage: cropSource.image,
+      region,
+    })) as { url: string };
+    const previous = references[index]?.url;
+    if (previous && !references.some((item, otherIndex) => otherIndex !== index && item.url === previous))
+      setReferenceAnalyses(current => current.filter(analysis => analysis.referenceImage !== previous));
+    setInstructions(current => current.map((instruction, otherIndex) => otherIndex === index ? NEUTRAL_POSE_INSTRUCTION : instruction));
+    setReferences(current => current.map((item, otherIndex) => otherIndex === index
+      ? { url, name: `姿势参考图${index + 1}`, status: "saved" } : item));
+    setReferenceMode("upload");
+    setSelectedGroup("");
+    setProductPoseCrop(null);
+    await refreshProject();
   }
   async function setReferenceLock(index: number, locked: boolean) {
     const response = await fetch(`/api/projects/${p.id}/shein-references`, {
@@ -575,6 +617,7 @@ export default function PosePanel({
       face,
       faces: faceSlots,
       background,
+      sceneSource,
       detailRequirements: details,
       poseInstructions: recognized.instructions,
       focus: focus || undefined,
@@ -919,9 +962,9 @@ export default function PosePanel({
           )}
           <div className="pose-reference-heading">
             <div>
-              <h3>姿势参考（严格复刻）</h3>
+              <h3>{sceneSource === "reference" ? "姿势与场景参考" : "姿势参考（严格复刻）"}</h3>
               <small>
-                姿势01参考图只用于生成姿势01，三张分别调用模型；参考图姿势优先于文字描述。
+                每张参考图只用于对应槽位，参考图姿势优先于文字描述。选三种明显不同的动作，例如正面站定、侧身迈步、转身或换支撑腿。留意双脚落点、重心和手臂动作，尽量选择这些部位清晰可见的照片。
               </small>
             </div>
             <div className="panel-actions">
@@ -947,7 +990,7 @@ export default function PosePanel({
               className={referenceMode === "upload" ? "active" : ""}
               onClick={() => setReferenceMode("upload")}
             >
-              {inheritedReferenceGroup ? "已继承 / 手动替换" : "上传3张参考图"}
+              {inheritedReferenceGroup ? "已继承 / 手动替换" : "上传或从产品图框选"}
             </button>
           </div>
           {referenceMode === "library" ? (
@@ -984,7 +1027,7 @@ export default function PosePanel({
                   ))
                 ) : (
                   <div className="empty-state compact">
-                    姿势库还没有模板，可切换到“上传3张参考图”或前往新建。
+                    姿势库还没有模板，可以上传参考图、从产品图框选或前往新建。
                   </div>
                 )}
               </div>
@@ -1009,14 +1052,65 @@ export default function PosePanel({
                       }
                       onPreview={() => asset.url && setPreview({ images: referenceUrls.filter(Boolean), index: referenceUrls.filter(Boolean).indexOf(asset.url) })}
                     />
+                    {productPoseSources.length > 0 && <button
+                      type="button"
+                      className="reference-crop-trigger"
+                      aria-label={`从产品图框选姿势 ${index + 1} 的人物`}
+                      disabled={busy || locked}
+                      title={locked ? "请先解锁这个姿势参考位" : undefined}
+                      onClick={() => setProductPoseCrop({ index, source: productPoseSources[0] })}
+                    >
+                      从产品图框选人物
+                    </button>}
                     {inheritedReferenceGroup && <div className="production-slot-footer">
-                      <small>{inheritedReferenceGroup.slotSources?.[index + 1]?.kind === "manual" ? "用户上传来源" : "继承自 SHEIN 四图组"}</small>
+                      <small>{inheritedReferenceGroup.slotSources?.[index + 1]?.kind === "manual" ? "手动选择的参考图" : "继承自 SHEIN 四图组"}</small>
                       <button type="button" className={locked ? "secondary" : "text-button"} disabled={busy || !asset.url} onClick={() => run(() => setReferenceLock(index, !locked))}>{locked ? "解除锁定" : "锁定此图"}</button>
                     </div>}
                   </div>;
                 })}
               </div>
               {!referenceUrls.some((url) => !url) && <div className="selected-template-note">三张参考图已准备完成；每张仍可单独预览和替换，不会影响另外两张。</div>}
+              {productPoseCrop && (
+                <div className="reference-crop-dialog-backdrop">
+                  <section
+                    className="reference-crop-dialog"
+                    role="dialog"
+                    aria-modal="true"
+                    aria-label={`从产品图框选姿势 ${String(productPoseCrop.index + 1).padStart(2, "0")}`}
+                    onKeyDown={event => { if (event.key === "Escape" && !busy) setProductPoseCrop(null); }}
+                  >
+                    <div className="panel-head">
+                      <div>
+                        <h2>框选姿势 {String(productPoseCrop.index + 1).padStart(2, "0")}</h2>
+                        <small>拖出选区，只框住一位真人，保留原图中可见的手臂、双腿和脚。选区提供本槽的姿势，服装细节仍以已确认的商品资料为准。</small>
+                      </div>
+                      <button type="button" className="settings-dialog-close compact-close" aria-label="关闭人物框选" disabled={busy} onClick={() => setProductPoseCrop(null)}>×</button>
+                    </div>
+                    <label className="field">
+                      来源图片
+                      <select value={productPoseCrop.source.key} disabled={busy} onChange={event => {
+                        const source = productPoseSources.find(item => item.key === event.target.value);
+                        if (source) setProductPoseCrop({ index: productPoseCrop.index, source });
+                      }}>
+                        {productPoseSources.map(source => <option key={source.key} value={source.key}>{source.label}</option>)}
+                      </select>
+                    </label>
+                    <ColorCropper
+                      key={`${productPoseCrop.source.key}:${productPoseCrop.source.image}`}
+                      src={productPoseCrop.source.image}
+                      region={productPoseCrop.region}
+                      onChange={region => setProductPoseCrop(current => current ? { ...current, region } : null)}
+                      label={`${productPoseCrop.source.label}中的人物姿势选区`}
+                    />
+                    <div className="reference-crop-actions">
+                      <button type="button" className="secondary" disabled={busy} onClick={() => setProductPoseCrop(null)}>取消</button>
+                      <button type="button" className="primary" disabled={busy || !productPoseCrop.region || productPoseCrop.region.width < .01 || productPoseCrop.region.height < .01} onClick={() => run(saveProductPoseCrop)}>
+                        使用此人物作为姿势参考
+                      </button>
+                    </div>
+                  </section>
+                </div>
+              )}
             </>
           )}
           {referenceMode === "library" && selectedGroup && (
@@ -1166,7 +1260,7 @@ export default function PosePanel({
                       <span>缺少参考图</span>
                     )}
                     <small>
-                      {historicalJob ? "历史批次姿势参考" : "姿势强制参考"}
+                      {historicalJob ? "历史批次姿势参考" : sceneSource === "reference" ? "姿势与场景参考" : "姿势强制参考"}
                     </small>
                   </div>
                   <ResultCard
@@ -1231,9 +1325,12 @@ export default function PosePanel({
                         disabled={
                           !canManuallyConfirmJob(job, url)
                         }
+                        title={job?.consistencyCheck?.poseAnatomy?.status === "failed"
+                          ? "人工通过会保留 AI 记录的姿势差异" : undefined}
                         onClick={() => run(() => review(slot, "approved"))}
                       >
-                        ✓ 审核通过
+                        {job?.consistencyCheck?.poseAnatomy?.status === "failed" && canManuallyConfirmJob(job, url)
+                          ? "✓ 人工审核通过" : "✓ 审核通过"}
                       </button>
                       <button
                         className={reviewState === "redo" ? "review-redo" : ""}
@@ -1466,14 +1563,20 @@ export default function PosePanel({
                     全选不露脸
                   </button>
                 </div>
-                <label className="check-item">
+                <label className="field">场景来源
+                  <select value={sceneSource} onChange={e => setSceneSource(e.target.value as "reference" | "base")}>
+                    <option value="reference">跟随每张姿势参考图</option>
+                    <option value="base">沿用商品模特图</option>
+                  </select>
+                </label>
+                {sceneSource === "base" && <label className="check-item">
                   <input
                     type="checkbox"
                     checked={background}
                     onChange={(e) => setBackground(e.target.checked)}
                   />
                   保持背景
-                </label>
+                </label>}
                 <small className="setting-help">
                   每张姿势图可单独设置露脸或不露脸；不露脸时结果不得露出或补画脸部。
                 </small>

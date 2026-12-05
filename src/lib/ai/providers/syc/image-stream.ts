@@ -17,12 +17,20 @@ function eventData(frame: string) {
     .trim();
 }
 
-function streamError(payload: StreamRecord) {
+function eventType(frame: string) {
+  return frame.split(/\r?\n/).find((line) => line.startsWith("event:"))?.slice(6).trim() || "";
+}
+
+function streamError(payload: StreamRecord): string | undefined {
   const error = payload.error;
   if (typeof error === "string") return error;
   if (error && typeof error === "object") {
     const message = (error as StreamRecord).message;
     if (typeof message === "string") return message;
+  }
+  if (payload.response && typeof payload.response === "object") {
+    const nested = streamError(payload.response as StreamRecord);
+    if (nested) return nested;
   }
   return typeof payload.message === "string" ? payload.message : undefined;
 }
@@ -56,21 +64,28 @@ export async function readSycImageStream(
   const consumeFrame = (frame: string) => {
     const data = eventData(frame);
     if (!data || data === "[DONE]") return;
+    const namedType = eventType(frame);
 
     let payload: unknown;
     try {
       payload = JSON.parse(data);
     } catch {
+      if (namedType === "error") throw new Error(`SYC 图片流返回错误：${data.slice(0, 600)}`);
       throw new Error("SYC 图片流返回了无法解析的事件数据");
     }
     eventCount += 1;
     if (!payload || typeof payload !== "object") return;
 
     const record = payload as StreamRecord;
-    const type = typeof record.type === "string" ? record.type : "";
+    const type = typeof record.type === "string" && record.type ? record.type : namedType;
     const detail = streamError(record);
-    if (type === "error" || record.error) {
-      throw new Error(`SYC 图片流返回错误：${detail || "未知错误"}`);
+    const status = record.status_code ?? record.status;
+    const httpStatus = typeof status === "number" || typeof status === "string" && /^\d{3}$/.test(status)
+      ? Number(status) : undefined;
+    if (namedType === "error" || type === "error" || type.endsWith(".failed") || record.error ||
+      record.status === "failed" || record.success === false || httpStatus && httpStatus >= 400) {
+      const code = httpStatus && httpStatus >= 400 ? `（HTTP ${httpStatus}）` : "";
+      throw new Error(`SYC 图片流返回错误${code}：${detail || "未知错误"}`);
     }
     if (isPartialEvent(type)) {
       partialImageCount += 1;
@@ -108,11 +123,13 @@ export async function readSycImageStream(
   }
   if (pending.trim()) consumeFrame(pending);
 
+  if (!response.ok) throw new Error(`SYC 图片请求失败（HTTP ${response.status}）；请核对 SYC 使用日志中的上游错误详情`);
+
   if (!finalPayload) {
     const suffix = partialImageCount
       ? `，仅收到 ${partialImageCount} 个中间图事件`
       : "";
-    throw new Error(`SYC 图片流结束，但没有返回最终完成图片${suffix}`);
+    throw new Error(`SYC 图片流结束，但没有返回最终完成图片${suffix}；请核对 SYC 使用日志中的上游错误详情`);
   }
   return { payload: finalPayload, eventCount, partialImageCount };
 }

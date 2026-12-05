@@ -152,7 +152,7 @@ export function evaluateProviderPolicy(
   providerType: ApiProviderType | string,
 ) {
   if (review.localStatus !== "approved")
-    return { allowed: false, code: "local_review_required" as const, reason: "本地商品审核尚未通过，请先人工复核分类和素材" };
+    return { allowed: false, code: "local_review_required" as const, reason: `商品“${CONTENT_CATEGORY_LABELS[review.category]}”${review.localStatus === "rejected" ? "已被标记为本地不通过" : "尚待本地人工复核"}：${review.reason}。请到商品资料页的“商品内容审核与模型政策”，核对分类和素材后点击“人工审核通过并保存”；确认服装资料不会自动确认本项审核` };
   const policy = PROVIDER_CONTENT_POLICIES.find((item) => item.providerType === providerType);
   if (!policy)
     return { allowed: false, code: "provider_policy_confirmation_required" as const, reason: "尚未配置该服务商的内容政策，请人工核对后再调用" };
@@ -161,7 +161,7 @@ export function evaluateProviderPolicy(
     const acknowledged = review.providerPolicyAcknowledgements?.[policy.providerType];
     return acknowledged
       ? { allowed: true as const, policy }
-      : { allowed: false, code: "provider_policy_confirmation_required" as const, reason: `${policy.label} 对该商品类别需要先人工核对当前内容政策` };
+      : { allowed: false, code: "provider_policy_confirmation_required" as const, reason: `本地审核已通过；${policy.label} 的“${CONTENT_CATEGORY_LABELS[review.category]}”类别尚未完成人工政策确认。请到商品资料页的“商品内容审核与模型政策”，核对后勾选该服务商的确认项` };
   }
   return { allowed: false, code: "local_review_required" as const, reason: "商品类别仍不明确，请人工复核" };
 }

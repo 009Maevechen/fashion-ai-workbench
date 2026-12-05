@@ -1,3 +1,5 @@
+import { requireConfirmedGarment, confirmedGarmentFacts, confirmedGarmentSource, type ConfirmedGarmentSpec } from "./confirmed-garment";
+import { confirmedGarmentLock } from "./confirmed-garment-lock";
 import "server-only";
 import crypto from "node:crypto";
 import { currentOperationId } from "./operation-context";
@@ -14,6 +16,7 @@ import {
   type GarmentDetailReference,
   type GarmentDetailLock,
   type InpaintMeta,
+  type Job,
   type ProductType,
   type Project,
   type PoseReferenceAnalysis,
@@ -46,8 +49,6 @@ import type { GenerationMode, WorkflowType } from "./ai/types";
 import type { ModelSlot } from "./ai/provider-settings-types";
 import {
   TRYON_PROMPT_VERSION,
-  tryonDetailReferenceBoardRolePrompt,
-  tryonDetailReferenceRolePrompt,
 } from "./ai/prompts/tryon";
 import { ensureGarmentDetailReferenceBoard } from "./ai/garment-detail-reference-board";
 import {
@@ -57,20 +58,20 @@ import {
   resolvePoseReferenceSide,
   type PoseGarmentEvidence,
 } from "./ai/prompts/pose";
-import {
-  recolorApprovedResultRule,
-  recolorPrompt,
-  RECOLOR_PROMPT_VERSION,
-} from "./ai/prompts/recolor";
+import { currentRecolorEditInstruction, currentRecolorPrompt, RECOLOR_TASK_PROMPT_VERSION } from "./ai/prompts/recolor-task";
+import { buildRecolorTask, originalRecolorButtonSource, type RecolorTask } from "./recolor-task";
+import { locateRecolorButtons, resolveRecolorButtonModel } from "./ai/recolor-button-protection";
+import { restoreOriginalButtons } from "./recolor-button-regions";
+import { recolorProviderMask } from "./ai/image-mask";
+import { ensureRecolorRegionAnalysis } from "./ai/recolor-region-analysis";
 import {
   fashnInpaintInstruction,
   fashnPoseInstruction,
-  fashnRecolorInstruction,
   fashnReferenceTryonInstruction,
 } from "./ai/prompts/fashn-edit";
 import { inpaintPrompt, INPAINT_PROMPT_VERSION } from "./ai/prompts/inpaint";
 import { analyzePoseReferences } from "./ai/pose-reference-analysis";
-import { poseTaskInstructions } from "./pose-task-contract";
+import { assertDistinctPoseReferences, manualPoseSupplement, poseConsistencyJobPatch, poseTaskInstructions, POSE_QUALITY_REGRESSION_MESSAGE } from "./pose-task-contract";
 import { POSE_ANALYSIS_VERSION } from "./pose-analysis-version";
 import {
   canManuallyConfirmJob,
@@ -81,7 +82,6 @@ import {
 import {mergeRecolorPoseResults} from "./recolor-collection";
 import { buildProductProtectionPrompt } from "./product-structure";
 import {
-  composeTryonDetailRequirements,
   normalizeTryonDetailRequirements,
 } from "./tryon-detail-requirements";
 import { appendModelRunRecord } from "./model-runs";
@@ -94,7 +94,6 @@ import {
 } from "./generation-performance";
 import { optimizePrompt } from "./ai/prompt-optimize";
 import { checkGarmentConsistency } from "./ai/garment-consistency";
-import { parseColorName, colorNameRuleText } from "./color-name-semantics";
 import { isOperationCancelled } from "./generation-cancel";
 import { correctionActionsFromRequest, correctionOverridePreface, lockForCorrection } from "./correction-actions";
 import { faceVisibilityPrompt } from "./ai/prompts/face-visibility";
@@ -112,9 +111,6 @@ import {
   garmentDetailFieldFacts,
   assertGarmentDetailReferencesApplied,
   collectGarmentDetailReferences,
-  garmentDetailLockBlockingIssues,
-  pendingAiGarmentDetailLabels,
-  singleGarmentCropReason,
   requiresStrictGarmentVisualValidation,
 } from "./garment-detail-lock";
 import { resolveConfirmedRecolorSources } from "./recolor-sources";
@@ -122,8 +118,7 @@ import {stripeVariantName} from "./color-shared-base";
 import { analyzeModelReference } from "./ai/tryon-model-reference";
 import { runTryOnConsistencyCheck } from "./ai/tryon-consistency";
 import {
-  buildGarmentProtectionRules,
-  buildTryOnEditTask,
+  buildConfirmedTryOnEditTask,
   runTryOnEdit,
   shouldPersistCanonicalModelReferenceAnalysis,
   type TryOnEditTask,
@@ -141,6 +136,7 @@ import {
   type ContentAuditEvent,
 } from "./content-policy";
 import { computeTargetSize, resolveSizeTier, checkOutputDimensions } from "./generation-size";
+import { assertRecolorRound, jobInRecolorRound, manualRecolorButtonCheck } from "./recolor-round";
 import { rotatedDimensions, normalizeToSize, padToRatio } from "./image-limits";
 import { checkCorrectionQuality } from "./correction-quality";
 import {
@@ -171,7 +167,7 @@ export async function persistProductUpload(file:File,sku:string,name:string){
   return {url,enhancedUrl,sourceWidth:images.sourceWidth,sourceHeight:images.sourceHeight,enhancedWidth:images.detailWidth,enhancedHeight:images.detailHeight,enhancement:images.enhancement};
 }
 
-async function assertContentPolicy(
+export async function assertContentPolicy(
   project: Project,
   choice: { id: string; type: string; name: string; model: string },
   workflow: WorkflowType,
@@ -211,6 +207,11 @@ async function resolveExistingGarmentSource(
   project: Project,
   requested: string,
 ) {
+  if (project.confirmedGarmentSpec) {
+    const source = confirmedGarmentSource(project)!;
+    try { await localImage(source); } catch { throw new Error("已确认的服装产品图无法读取，请重新保存并确认；未提交生图"); }
+    return source;
+  }
   // 用户手动框选的单件服装是最高优先级来源，任何调用方都不能用原多色拼图覆盖它。
   if (project.assets.garmentCropImage) {
     try {
@@ -263,6 +264,15 @@ async function resolvePoseGarmentEvidence(
       return undefined;
     }
   };
+  if (project.confirmedGarmentSpec) {
+    const lock = confirmedGarmentLock(project);
+    const evidence: PoseGarmentEvidence[] = [{ image: lock.sourceImage, role: "primary", label: "确认资料产品图" }];
+    if (!(await usable(lock.sourceImage))) throw new Error("确认资料产品图不存在，请重新保存素材");
+    const details = lock.detailReferences;
+    if (details.length > 1 && providerType === "syc-openai-compatible") evidence.push({ image: await ensureGarmentDetailReferenceBoard(project.sku, details), role: "detail", label: `细节参考板：${details.map(item => item.label).join("、")}` });
+    else for (const reference of details) evidence.push({ image: reference.image, role: "detail", label: reference.label });
+    return evidence;
+  }
   const crop = await usable(project.assets.garmentCropImage);
   // 完整产品图用原始像素：高清副本只是放大，不增加真实细节，却会显著加大请求体。
   const full =
@@ -296,7 +306,7 @@ async function resolvePoseGarmentEvidence(
 }
 /** 已确认的产品背面图（用户上传、框选或确认过的 AI 裁图）。 */
 function confirmedBackGarmentImage(project: Project, primaryImage: string) {
-  return collectGarmentDetailReferences(project, primaryImage).find(
+  return (project.confirmedGarmentSpec ? confirmedGarmentLock(project).detailReferences : collectGarmentDetailReferences(project, primaryImage)).find(
     (reference) => reference.role === "back",
   )?.image;
 }
@@ -327,7 +337,9 @@ async function latestSlotJobs(
     number,
     Awaited<ReturnType<typeof listJobs>>[number]
   >();
+  const roundId = workflow === "recolor" ? (await getProject(projectId))?.recolorRound?.id : undefined;
   for (const job of await listJobs({ projectId, workflow })) {
+    if (!jobInRecolorRound(job, roundId)) continue;
     if (targetColorId !== undefined && job.targetColorId !== targetColorId)
       continue;
     const slot = job.slot || 0;
@@ -431,6 +443,7 @@ async function runOne(args: {
   otherHashes?: string[];
   poseInstruction?: string;
   poseReferenceImage?: string;
+  poseSceneSource?: "reference" | "base";
   poseReferenceAnalysis?: PoseReferenceAnalysis;
   poseGarmentModelImage?: string;
   poseGarmentEvidence?: PoseGarmentEvidence[];
@@ -440,6 +453,7 @@ async function runOne(args: {
   mask?: string;
   inpaint?: InpaintMeta;
   batchId?: string;
+  recolorRoundId?: string;
   correctionPlan?: CorrectionCommandPlan;
   correctionQualityBaseline?: string;
   enforceSourceQuality?: boolean;
@@ -447,8 +461,10 @@ async function runOne(args: {
   detailReferenceBoardImage?: string;
   garmentDetailLockVersion?: GarmentDetailLock["version"];
   tryonEditTask?: TryOnEditTask;
+  confirmedGarmentSpec?: ConfirmedGarmentSpec;
   detailRepairOfJobId?: string;
   detailRepairAttempt?: number;
+  recolorTask?: RecolorTask;
   recolorExpectedMainHex?: string;
   /** 局部换色：衣身主体色必须仍然等于第1张底图，而不是参考图。 */
   recolorPartMode?: boolean;
@@ -520,6 +536,9 @@ async function runOne(args: {
       ...(project.confirmedRecolorImages || []),
     ].filter(Boolean),
   );
+  const buttonSourceImage = args.recolorTask?.buttons.mode === "preserve"
+    ? originalRecolorButtonSource(await listJobs({ projectId: project.id, workflow: "recolor" }), args.images[0]) : undefined;
+  if (buttonSourceImage) assertFormalImageSource(buttonSourceImage, "最初纽扣底图");
   await addJob({
     id,
     projectId: project.id,
@@ -547,6 +566,7 @@ async function runOne(args: {
     poseIndex: args.workflow === "pose" ? args.slot : undefined,
     poseInstruction: args.poseInstruction,
     poseReferenceImage: args.poseReferenceImage,
+    poseSceneSource: args.poseSceneSource,
     poseReferenceAnalysis: args.poseReferenceAnalysis,
     poseGarmentModelImage: args.poseGarmentModelImage,
     poseGarmentEvidence: args.poseGarmentEvidence,
@@ -554,12 +574,16 @@ async function runOne(args: {
     targetColorId: args.targetColorId,
     colorName: args.colorName,
     batchId: args.batchId,
+    recolorRoundId: args.recolorRoundId,
     inpaint: args.inpaint,
     correctionPlan,
     correctionQualityBaseline: args.correctionQualityBaseline,
     detailReferenceImages: args.detailReferenceImages,
     garmentDetailLockVersion: args.garmentDetailLockVersion,
     tryonEditTask: args.tryonEditTask,
+    confirmedGarmentSpec: args.confirmedGarmentSpec || args.tryonEditTask?.confirmedGarmentSpec,
+    recolorTask: args.recolorTask,
+    recolorButtonSourceImage: buttonSourceImage,
     detailRepairOfJobId: args.detailRepairOfJobId,
     detailRepairAttempt: args.detailRepairAttempt,
   });
@@ -609,12 +633,30 @@ async function runOne(args: {
       ),
       dataUrls = prepared.map((image) => toDataUrl(image.buffer, image.mime)),
       inputHashes = sourceBuffers.map(sha);
+    const buttonSourceBuffer = buttonSourceImage && buttonSourceImage !== args.images[0] ? await localImage(buttonSourceImage) : sourceBuffers[0];
+    if (buttonSourceImage && buttonSourceImage !== args.images[0]) {
+      const [original, current] = await Promise.all([rotatedDimensions(buttonSourceBuffer), rotatedDimensions(sourceBuffers[0])]);
+      if (Math.abs((original.width / original.height) / (current.width / current.height) - 1) > 0.005)
+        throw new Error("当前图与最初纽扣底图的构图比例不同，不能准确保护原始纽扣；请使用原姿势底图重新复色");
+    }
+    const buttonRegions = args.recolorTask?.buttons.mode === "preserve"
+      ? (manualRecolorButtonCheck(project.recolorRound, args.recolorRoundId, buttonSourceImage || args.images[0], sha(buttonSourceBuffer))?.regions ||
+        await locateRecolorButtons(buttonSourceBuffer, { roundId: args.recolorRoundId,
+          runtime: await resolveRecolorButtonModel(project.recolorRound?.buttonLocationModel),
+          onLocated: async regions => { await patchJob(id, { recolorButtonRegions: regions }); } })) : undefined;
+    if (buttonRegions) await patchJob(id, { recolorButtonRegions: buttonRegions });
+    const maskSize = await rotatedDimensions(prepared[0].buffer);
+    const providerMask = await recolorProviderMask(choice, buttonRegions, maskSize.width, maskSize.height, buttonSourceBuffer, args.mask, prepared[0].buffer);
+    if (isOperationCancelled(currentOperationId())) return await interruptByUser();
     const preprocessMs = Date.now() - preprocessStart;
     await patchJob(id, { phase: "submitting" });
     await patchJob(id, { phase: "waiting_provider" });
     const apiStartedAt = Date.now();
     // 按基准图（第一张输入图）比例 + 档位计算目标尺寸，作为请求参数发给服务商，锁死画面比例。
-    const baseDimensions = await rotatedDimensions(sourceBuffers[0]);
+    const framingSource = args.workflow === "pose" && args.poseReferenceImage
+      ? sourceBuffers[args.images.indexOf(args.poseReferenceImage)] ?? await localImage(args.poseReferenceImage)
+      : sourceBuffers[0];
+    const baseDimensions = await rotatedDimensions(framingSource);
     const targetSize = computeTargetSize(baseDimensions.width, baseDimensions.height, resolveSizeTier(args.mode));
     // 一张目标图只允许一次服务商提交。超时、断连、429 和 5xx 都可能发生在
     // 服务商已经受理之后，自动重提会制造重复图片和无法感知的额外费用。
@@ -628,7 +670,7 @@ async function runOne(args: {
         prompt: args.prompt,
         editInstruction: args.editInstruction,
         referenceTryon: args.referenceTryon,
-        mask: args.mask,
+        mask: providerMask,
         options: {
           mode: args.mode,
           sku: project.sku,
@@ -656,12 +698,14 @@ async function runOne(args: {
         );
     const downloadMs = Date.now() - downloadStart;
     const originalFileSize = downloaded.buffer.length;
+    if (inputHashes.includes(sha(downloaded.buffer))) throw new Error("生成结果与输入图片完全相同，已拒绝假成功");
     if (isOperationCancelled(currentOperationId())) return await interruptByUser();
     await patchJob(id, { phase: "validating" });
     const localStart = Date.now();
     // 返回图比例验收：完全一致直接接受；比例一致但分辨率不同等比归一；比例不一致保留图片但标记未通过。
     const outputDimensions = await rotatedDimensions(downloaded.buffer);
-    const dimensionCheck = checkOutputDimensions(outputDimensions.width, outputDimensions.height, targetSize);
+    const dimensionCheck = checkOutputDimensions(outputDimensions.width, outputDimensions.height, targetSize, args.workflow === "recolor");
+    const recolorMinimum = args.workflow === "recolor" ? { width: Math.floor(targetSize.width * .95), height: Math.floor(targetSize.height * .95) } : undefined;
     let workingBuffer: Buffer = downloaded.buffer;
     if (dimensionCheck.decision === "normalize") {
       workingBuffer = await normalizeToSize(downloaded.buffer, targetSize.width, targetSize.height).catch(() => downloaded.buffer);
@@ -669,12 +713,22 @@ async function runOne(args: {
       // 比例有小偏差：只补上不够的那一边，人物和服装不缩放变形、不拉长。
       workingBuffer = await padToRatio(downloaded.buffer, targetSize.width, targetSize.height).catch(() => downloaded.buffer);
     }
+    let buttonProtectionIssue: string | undefined;
+    if (buttonRegions?.buttons.length) {
+      try { workingBuffer = await restoreOriginalButtons(buttonSourceBuffer, workingBuffer, buttonRegions); }
+      catch (error) {
+        // 保留真实生成结果并明确未通过，禁止用整张原图兜底。
+        buttonProtectionIssue = error instanceof Error ? error.message : "纽扣区域保护未完成";
+        await patchJob(id, { recolorButtonProtectionIssue: buttonProtectionIssue });
+      }
+    }
     const checks = await validateOutput(
       workingBuffer,
       downloaded.mime,
       inputHashes,
       args.otherHashes,
       args.workflow === "recolor" ? sourceBuffers[0] : undefined,
+      recolorMinimum,
     );
     await patchJob(id, { phase: "optimizing" });
     const optimized = await optimizeFinalImage(workingBuffer, {
@@ -700,6 +754,8 @@ async function runOne(args: {
       correctionQualityCheck = await checkCorrectionQuality(
         baseline,
         optimized.buffer,
+        recolorMinimum,
+        args.workflow === "pose" && args.poseSceneSource === "reference" && !correctionPlan,
       );
     }
     let inpaintBoundaryCheck;
@@ -712,7 +768,8 @@ async function runOne(args: {
       );
     }
     let recolorColorCheck;
-    if (args.workflow === "recolor" && args.recolorPartMode) {
+    // 条纹复色交由逐区域质检。整图主色可能恰好是条纹，不能用它判断衣身是否跑色。
+    if (args.workflow === "recolor" && args.recolorPartMode && !args.recolorTask?.sampledStripe) {
       recolorColorCheck = await checkRecolorColorMatch(
         sourceBuffers[0],
         optimized.buffer,
@@ -724,7 +781,7 @@ async function runOne(args: {
           `局部换色后衣身主体色与底图发生偏差（底图 ${recolorColorCheck.referenceHex || "未找到"}，结果 ${recolorColorCheck.outputHex || "未找到"}，色差 ${recolorColorCheck.distance}）；主体色应保持不变，只改指定部位`,
         ];
     } else if (
-      args.workflow === "recolor" &&
+      args.workflow === "recolor" && !args.recolorTask?.sampledStripe &&
       (sourceBuffers.length >= 2 || args.recolorExpectedMainHex)
     ) {
       recolorColorCheck = await checkRecolorColorMatch(
@@ -794,7 +851,7 @@ async function runOne(args: {
       review =
         checks.needsReview || Boolean(args.correctionPlan && !correctionCheck),
       finalStatus =
-        commandFailed ||
+        Boolean(buttonProtectionIssue) || commandFailed ||
         qualityRegressed ||
         boundaryFailed ||
         recolorColorFailed ||
@@ -816,6 +873,7 @@ async function runOne(args: {
         totalMs,
       },
       qualityIssues = [
+        ...(buttonProtectionIssue ? [buttonProtectionIssue] : []),
         ...checks.warnings,
         ...commandIssues,
         ...(correctionQualityCheck?.issues || []),
@@ -830,10 +888,11 @@ async function runOne(args: {
           ? ["咒语命中检查暂不可用，需要人工审核"]
           : []),
       ];
+    const awaitingPoseCheck = args.workflow === "pose" && Boolean(args.poseReferenceImage) && finalStatus !== "needs_redo";
     await patchJob(id, {
-      status: finalStatus,
-      requestStatus: finalStatus,
-      phase: "success",
+      status: awaitingPoseCheck ? "generating" : finalStatus,
+      requestStatus: awaitingPoseCheck ? "generating" : finalStatus,
+      phase: awaitingPoseCheck ? "validating" : "success",
       outputImages: [url],
       outputImageVersions: [imageSourceVersions(url)],
       error: undefined,
@@ -842,7 +901,7 @@ async function runOne(args: {
         : boundaryFailed
           ? "局部重绘越过 Mask 修改了受保护区域，已标记 repair_fail；原图与候选均已保留"
           : qualityRegressed
-            ? "图片修改后画质降低，已标记重做；原图和结果均已保留供人工审核"
+            ? POSE_QUALITY_REGRESSION_MESSAGE
             : recolorColorFailed
               ? "复色结果颜色与参考图颜色偏差过大，已标记重做"
               : poseColorFailed
@@ -865,7 +924,7 @@ async function runOne(args: {
       inpaintBoundaryCheck,
       correctionQualityBaseline: args.correctionQualityBaseline,
       qcStatus:
-        commandFailed ||
+        Boolean(buttonProtectionIssue) || commandFailed ||
         qualityRegressed ||
         boundaryFailed ||
         recolorColorFailed ||
@@ -874,7 +933,7 @@ async function runOne(args: {
           ? "FAIL"
           : review
             ? "NEEDS_REVIEW"
-            : "PASS",
+            : awaitingPoseCheck ? undefined : "PASS",
       errorCode:
         (commandFailed || boundaryFailed) && args.workflow === "inpaint"
           ? "repair_fail"
@@ -891,18 +950,18 @@ async function runOne(args: {
       completedAt: finishedAt,
       durationMs,
       success:
-        !commandFailed &&
+        !buttonProtectionIssue && !commandFailed &&
         !qualityRegressed &&
         !boundaryFailed &&
         !recolorColorFailed,
       retryCount,
       qcResult:
-        commandFailed ||
+        Boolean(buttonProtectionIssue) || commandFailed ||
         qualityRegressed ||
         boundaryFailed ||
         recolorColorFailed
           ? "failed"
-          : review
+          : review || awaitingPoseCheck
             ? "needs_review"
             : "passed",
       promptVersion: args.promptVersion,
@@ -1015,58 +1074,22 @@ export async function executeTryon(v: {
   slot?: number;
   modelPreference?: ModelSlot;
   correctionRequest?: string;
+  confirmedRevision?: number;
+  confirmedSourceSignature?: string;
   correctionPlan?: CorrectionCommandPlan;
   correctionQualityBaseline?: string;
 }) {
   const p = await getProject(v.projectId);
   if (!p) throw new Error("项目不存在");
-  const pendingDetailLabels = pendingAiGarmentDetailLabels(p);
-  if (pendingDetailLabels.length)
-    throw new Error(
-      `换装已停止：还有 ${pendingDetailLabels.length} 张 AI 识别细节图尚未人工确认（${pendingDetailLabels.join("、")}）。请先到“商品资料 → 图片素材”逐张确认、重新框选或删除；确认后的图片会进入换装多图请求和生成后质检，不能静默忽略。`,
-    );
-  const choice = await resolveWorkflowModel(
-    "tryon",
-    v.mode,
-    v.modelPreference || "primary",
-  );
-  const garmentSource = await resolveExistingGarmentSource(p, v.garmentImage);
-  let lock: GarmentDetailLock;
-  try {
-    lock = await analyzeGarmentDesign(
-      { ...p, productType: v.productType },
-      garmentSource,
-    );
-  } catch (error) {
-    throw new Error(
-      `换装第1步 analyzeGarmentDesign 失败：${error instanceof Error ? error.message : "服装识别失败"}`,
-    );
-  }
-  const cropReason = singleGarmentCropReason(p, lock);
-  if (cropReason) {
-    await updateProject(p.id, {
-      garmentDetailLock: lock,
-      status: "需要框选单件服装",
-      stepStatuses: { ...p.stepStatuses, "2": "failed" },
-    });
-    throw new Error(
-      cropReason === "colorways"
-        ? "换装已停止：当前产品依据包含多个颜色款。整张拼图会导致颜色、波点、版型和局部细节互相混入；请点击“开始框选服装”或“重新框选服装”，只框选本次要生成的一个颜色款后再生成"
-        : "换装已停止：当前产品依据识别为包含多件服装，且还没有框选单件裁图。请点击“开始框选服装”，只框选本次要生成的一件完整服装后再生成；如果这是同一套搭配的上衣和下装，框选整套后即可继续",
-    );
-  }
-  const blockingLockIssues = garmentDetailLockBlockingIssues(lock);
-  if (blockingLockIssues.length) {
-    const unresolved = blockingLockIssues.join("；");
-    await updateProject(p.id, {
-      garmentDetailLock: lock,
-      status: "需要补充服装主体证据",
-      stepStatuses: { ...p.stepStatuses, "2": "failed" },
-    });
-    throw new Error(
-      `换装已停止：服装主体无法可靠识别。${unresolved}。请补充一张只包含目标服装的清晰正面图或重新框选目标服装`,
-    );
-  }
+  const confirmedSpec = requireConfirmedGarment(p);
+  if ((v.confirmedRevision !== undefined && v.confirmedRevision !== confirmedSpec.revision) || (v.confirmedSourceSignature !== undefined && v.confirmedSourceSignature !== confirmedSpec.sourceSignature)) throw new Error("排队期间确认资料发生变化，请核对最新资料再开始；未提交生图");
+  // 服务端以唯一确认资料为准，兼容旧页面传来的重复字段，但不采用它们。
+  v = { ...v, productType: confirmedSpec.productType };
+  const choice = await resolveWorkflowModel("tryon", v.mode, v.modelPreference || "primary");
+  // 重试和后台入口也必须先审核，避免在拦截前调用付费模特识别或抹除。
+  await assertContentPolicy(p, choice, "tryon");
+  const garmentSource = await resolveExistingGarmentSource(p, confirmedGarmentSource(p)!);
+  const lock = confirmedGarmentLock(p);
   let modelAnalysis;
   try {
     // 旧版本分析没有“展示哪一面”，必须重新分析，否则背面换装选不到产品背面图。
@@ -1080,22 +1103,17 @@ export async function executeTryon(v: {
       `换装第3步 analyzeModelReference 失败：${error instanceof Error ? error.message : "模特图识别失败"}`,
     );
   }
-  // 咒语修改：用为本次咒语调整过的细节锁拼提示词（与咒语冲突的锁定条款作废）；写回项目的仍是原始细节锁。
-  const correctionActions = v.correctionPlan ? correctionActionsFromRequest(v.correctionPlan.original) : [],
-    promptLock = lockForCorrection(lock, correctionActions);
-  const garmentRules = buildGarmentProtectionRules(promptLock, correctionActions),
-    editTask = buildTryOnEditTask({ garmentRules, modelAnalysis });
+  // 咒语只调整本次资料快照，不回写商品的正式标准。
+  const correctionActions = v.correctionPlan ? correctionActionsFromRequest(v.correctionPlan.original) : [];
+  const editTask = buildConfirmedTryOnEditTask(confirmedSpec, correctionActions);
   await updateProject(p.id, {
-    garmentDetailLock: lock,
-    ...(shouldPersistCanonicalModelReferenceAnalysis(v)
-      ? { tryonModelReferenceAnalysis: modelAnalysis }
-      : {}),
+    ...(shouldPersistCanonicalModelReferenceAnalysis(v) ? { tryonModelReferenceAnalysis: modelAnalysis } : {}),
   });
   // 模特图展示服装背面时，服装证据必须包含产品背面图，否则后口袋等背面设计只能靠模型编造。
   const showsBack = modelAnalysis.garmentSide === "back";
   // 用户框选的主图本身就是背面视图时，它就是背面证据，不需要另外的产品背面图。
   const backImage =
-    lock.primaryView === "back" ? garmentSource : confirmedBackGarmentImage(p, garmentSource);
+    lock.primaryView === "back" ? garmentSource : confirmedSpec.detailKeys.includes("productBackImage") ? confirmedBackGarmentImage(p, garmentSource) : undefined;
   if (showsBack && !backImage) throw new Error(`换装已停止：${MISSING_BACK_IMAGE_ERROR}`);
   const singleGarmentModel = ["bfl", "fashn"].includes(choice.type);
   // 只能接收一张服装图的试衣模型：背面换装时把产品背面图作为这张服装图。
@@ -1111,35 +1129,18 @@ export async function executeTryon(v: {
     choice.type === "syc-openai-compatible" && detailReferences.length > 1
       ? await ensureGarmentDetailReferenceBoard(p.sku, detailReferences)
       : undefined;
+  const beforeGeneration = await getProject(p.id);
+  if (!beforeGeneration || beforeGeneration.confirmedGarmentSpec?.revision !== confirmedSpec.revision ||
+      beforeGeneration.confirmedGarmentSpec?.sourceSignature !== confirmedSpec.sourceSignature ||
+      confirmedGarmentSource(beforeGeneration) !== confirmedGarmentSource(p) ||
+      (!v.correctionRequest && (beforeGeneration.assets.modelReferenceImage || beforeGeneration.assets.modelImage) !==
+        (p.assets.modelReferenceImage || p.assets.modelImage))) {
+    throw new Error("换装准备期间产品图或服装资料已变化；未提交生图");
+  }
   await invalidate(p, "tryon");
-  const optimized = await optimizePrompt({
-      description: v.garmentDescription,
-      details: v.detailRequirements,
-    }),
-    garmentDescription = optimized.description || v.garmentDescription,
-    detailRequirements = optimized.details || v.detailRequirements;
-  const editableDetails = normalizeTryonDetailRequirements(
-    v.extraRequirements ||
-      p.settings.tryon?.extraRequirements ||
-      p.settings.tryon?.detailRequirements ||
-      DEFAULT_DETAILS,
-    800,
-  );
-  const correctionText = v.correctionPlan
-    ? correctionCommandText(v.correctionPlan)
-    : "";
-  const protectedDetails = [
-    composeTryonDetailRequirements(
-      buildProductProtectionPrompt(v.productType, p.profile, p.garmentProfile, promptLock, correctionActions),
-      buildGarmentDetailProtectedDetails(promptLock),
-      detailRequirements,
-      editableDetails,
-    ),
-    v.eraseOriginalGarment ? GARMENT_ERASED_BASE_RULE : "",
-    correctionText,
-  ]
-    .filter(Boolean)
-    .join("\n");
+  const garmentDescription = "";
+  const correctionText = v.correctionPlan ? correctionCommandText(v.correctionPlan) : "";
+  const protectedDetails = [v.eraseOriginalGarment ? GARMENT_ERASED_BASE_RULE : "", correctionText].filter(Boolean).join("\n");
   await updateProject(p.id, {
     productType: v.productType,
     status: "生成中",
@@ -1157,11 +1158,12 @@ export async function executeTryon(v: {
         mode: v.mode,
         candidateCount: v.candidateCount,
         productType: v.productType,
-        garmentDescription: v.garmentDescription,
-        detailRequirements: editableDetails,
-        extraRequirements: editableDetails,
+        garmentDescription: p.settings.tryon?.garmentDescription || "",
+        detailRequirements: p.settings.tryon?.detailRequirements || "",
+        extraRequirements: p.settings.tryon?.extraRequirements || "",
         protectedItems: p.settings.tryon?.protectedItems || [],
         face: v.face,
+        faces: v.faces,
         eraseOriginalGarment: v.eraseOriginalGarment,
       },
     },
@@ -1221,17 +1223,7 @@ export async function executeTryon(v: {
                   : detailReferences.map((reference) => reference.image)),
               ],
               prompt: [structuredPrompt, faceRule, protectedDetails]
-                .concat(
-                  detailReferenceBoardImage
-                    ? tryonDetailReferenceBoardRolePrompt(
-                        detailReferences,
-                        "model_reference",
-                      )
-                    : tryonDetailReferenceRolePrompt(
-                        detailReferences,
-                        "model_reference",
-                      ),
-                )
+                .concat(detailReferences.length ? `第3张起为同款特写${detailReferenceBoardImage ? "拼板" : ""}，仅补充对应局部：${detailReferences.map((reference) => reference.label).join("、")}。局部可见数量不是整件总数。` : "")
                 .filter(Boolean)
                 .join("\n"),
               promptVersion: `${TRYON_PROMPT_VERSION}-structured-edit`,
@@ -1243,6 +1235,7 @@ export async function executeTryon(v: {
               detailReferenceBoardImage,
               garmentDetailLockVersion: lock.version,
               tryonEditTask: editTask,
+              sourceModelImage: v.modelImage,
               correctionPlan: v.correctionPlan,
               correctionQualityBaseline: v.correctionQualityBaseline,
             }),
@@ -1485,39 +1478,14 @@ async function autoCheckPoseConsistency(
       const job = await getJob(candidate.id!);
       if (!job) return;
       try {
-        const check = await checkGarmentConsistency(project, job),
-          failed = ["failed", "needs_redo"].includes(check.status),
-          issues =
-            check.status === "passed"
-              ? job.qualityIssues
-              : [
-                  ...(job.qualityIssues || []),
-                  ...check.issues.map((issue) => `三姿势校验：${issue}`),
-                ];
-        await patchJob(job.id, {
-          consistencyCheck: check,
-          status: failed
-            ? "needs_redo"
-            : check.status === "needs_review"
-              ? "needs_review"
-              : job.status,
-          requestStatus: failed
-            ? "needs_redo"
-            : check.status === "needs_review"
-              ? "needs_review"
-              : job.requestStatus,
-          qcStatus: failed
-            ? "FAIL"
-            : check.status === "needs_review"
-              ? "NEEDS_REVIEW"
-              : job.qcStatus || "PASS",
-          qualityIssues: issues,
-        });
+        const check = await checkGarmentConsistency(project, job);
+        await patchJob(job.id, poseConsistencyJobPatch(job, check));
       } catch (error) {
         await patchJob(job.id, {
-          status: "needs_review",
-          requestStatus: "needs_review",
-          qcStatus: "NEEDS_REVIEW",
+          status: job.qcStatus === "FAIL" ? "needs_redo" : "needs_review",
+          requestStatus: job.qcStatus === "FAIL" ? "needs_redo" : "needs_review",
+          phase: "success",
+          qcStatus: job.qcStatus === "FAIL" ? "FAIL" : "NEEDS_REVIEW",
           qualityIssues: [
             ...(job.qualityIssues || []),
             `三姿势一致性自动校验不可用：${error instanceof Error ? error.message : "未知错误"}`,
@@ -1564,6 +1532,28 @@ async function autoCheckPoseGroupColor(projectId: string) {
   );
 }
 
+async function rejectDuplicatePoseOutputs(results: Array<{ id?: string; hash?: string }>) {
+  const groups = new Map<string, Job[]>();
+  const hashes = results.flatMap(result => result.hash ? [result.hash] : []);
+  for (const result of results) {
+    if (!result.id || !result.hash || hashes.indexOf(result.hash) === hashes.lastIndexOf(result.hash)) continue;
+    const job = await getJob(result.id);
+    if (job?.slot && !["stale", "interrupted"].includes(job.status))
+      groups.set(result.hash, [...(groups.get(result.hash) || []), job]);
+  }
+  for (const duplicates of groups.values()) {
+    const keeper = duplicates.find(job => job.qcStatus === "PASS") || duplicates[0];
+    for (const job of duplicates) {
+      if (job === keeper) continue;
+      const issue = `姿势与第 ${keeper.slot} 张返回了相同的成片，请按当前参考动作重做`;
+      await patchJob(job.id, {
+        poseDuplicateOfSlot: keeper.slot, status: "needs_redo", requestStatus: "needs_redo", qcStatus: "FAIL",
+        errorMessage: issue, qualityIssues: [...new Set([...(job.qualityIssues || []), issue])],
+      });
+    }
+  }
+}
+
 /**
  * 三种姿势生成前保证细节锁是最新的。框选、保存细节图和上传都会清空细节锁，
  * 姿势流程自己不识别，结果涂层、亮面等表面工艺进不了提示词。
@@ -1571,6 +1561,7 @@ async function autoCheckPoseGroupColor(projectId: string) {
  * 识别失败不阻止生成（沿用现有锁，没有则无锁），但不会伪造识别结果。
  */
 async function ensurePoseGarmentLock(project: Project, primaryImage: string | undefined) {
+  if (project.confirmedGarmentSpec) return confirmedGarmentLock(project);
   if (!primaryImage) return project.garmentDetailLock;
   try {
     const lock = await analyzeGarmentDesign(project, primaryImage);
@@ -1591,6 +1582,7 @@ export async function executePose(v: {
   face: boolean;
   faces?: boolean[];
   background: boolean;
+  sceneSource?: "reference" | "base";
   detailRequirements: string;
   poseInstructions?: string[];
   focus?: "upper" | "lower";
@@ -1601,6 +1593,8 @@ export async function executePose(v: {
 }) {
   const p = await getProject(v.projectId);
   if (!p) throw new Error("项目不存在");
+  const sceneSource = v.sceneSource ?? p.settings.pose?.sceneSource ?? "reference";
+  const confirmedSpec = p.confirmedGarmentSpec ? requireConfirmedGarment(p) : undefined;
   const choice = await resolveWorkflowModel(
     "pose",
     v.mode,
@@ -1616,6 +1610,13 @@ export async function executePose(v: {
     v.poseReferenceImages.some((image) => !image)
   )
     throw new Error("请先准备姿势01、姿势02、姿势03三张参考图");
+  const currentReferences = v.referenceMode === "library"
+    ? p.poseTemplateSnapshot?.poses.map(item => item.referenceImagePath)
+    : p.assets.poseReferenceImages;
+  if ((p.settings.pose?.referenceMode && p.settings.pose.referenceMode !== v.referenceMode) ||
+      (currentReferences && currentReferences.some((image, index) => image !== v.poseReferenceImages[index])))
+    throw new Error("姿势参考图已更换，请按当前参考图重新提交");
+  assertDistinctPoseReferences(await Promise.all(v.poseReferenceImages.map(async image => sha(await localImage(image)))), v.slot);
   // 上传、姿势库、后台重试走同一入口，旧识别不能绕过新规则。
   const previousAnalyses = p.settings.pose?.referenceAnalyses || [];
   const analysesCurrent = v.poseReferenceImages.every((image) =>
@@ -1638,7 +1639,7 @@ export async function executePose(v: {
         },
       });
   await invalidate(p, "pose");
-  const optimized = await optimizePrompt({ details: v.detailRequirements }),
+  const optimized = confirmedSpec ? { details: "" } : await optimizePrompt({ details: v.detailRequirements }),
     detailRequirements = optimized.details || v.detailRequirements;
   const editableDetails = normalizeTryonDetailRequirements(
     v.detailRequirements,
@@ -1655,9 +1656,9 @@ export async function executePose(v: {
   const poseCorrectionActions = v.correctionPlan ? correctionActionsFromRequest(v.correctionPlan.original) : [],
     poseLock = garmentLock ? lockForCorrection(garmentLock, poseCorrectionActions) : undefined;
   const instructions =
-      poseTaskInstructions(v.poseReferenceImages, savedAnalyses, analysesCurrent ? v.poseInstructions : []),
+      poseTaskInstructions(v.poseReferenceImages, savedAnalyses, v.poseInstructions),
     baseProtectedDetails = normalizeTryonDetailRequirements(
-      [
+      confirmedSpec ? confirmedGarmentFacts(buildConfirmedTryOnEditTask(confirmedSpec, poseCorrectionActions).confirmedGarmentSpec!).join("\n") : [
         buildProductProtectionPrompt(p.productType, p.profile, p.garmentProfile, poseLock, poseCorrectionActions),
         poseLock ? buildGarmentDetailProtectedDetails(poseLock) : "",
         detailRequirements,
@@ -1684,6 +1685,7 @@ export async function executePose(v: {
         face: v.face,
         faces: v.faces,
         background: v.background,
+        sceneSource,
         detailRequirements: editableDetails,
         poseInstructions: instructions,
         sourceMode:
@@ -1758,7 +1760,7 @@ export async function executePose(v: {
       try {
         const basePrompt = posePrompt(
           instruction,
-          p.productType,
+          confirmedSpec?.productType || p.productType,
           v.shotType,
           v.faces?.[slot - 1] ?? v.face,
           v.background,
@@ -1767,6 +1769,8 @@ export async function executePose(v: {
           v.focus,
           referenceSide(reference),
           poseSpecialFinish,
+          manualPoseSupplement(v.poseInstructions?.[slot - 1]),
+          sceneSource,
         );
         const result = await runOne({
           projectId: p.id,
@@ -1788,13 +1792,16 @@ export async function executePose(v: {
           otherHashes: hashes,
           poseInstruction: instruction,
           editInstruction: referenceTryon
-            ? fashnReferenceTryonInstruction(p.productType)
+            ? fashnReferenceTryonInstruction(confirmedSpec?.productType || p.productType)
             : fashnPoseInstruction({
                 face: v.faces?.[slot - 1] ?? v.face,
                 background: v.background,
+                sceneSource,
               }),
           poseReferenceImage: reference,
+          poseSceneSource: referenceTryon ? "reference" : sceneSource,
           poseGarmentModelImage: v.sourceImage,
+          confirmedGarmentSpec: confirmedSpec ? buildConfirmedTryOnEditTask(confirmedSpec, poseCorrectionActions).confirmedGarmentSpec : undefined,
           poseReferenceAnalysis: savedAnalyses.find((item) => item.referenceImage === reference),
           poseGarmentEvidence: referenceTryon
             ? [{ image: (referenceShowsBack(reference) && poseBackImage) || tryonGarment!, role: "primary", label: "本次换装服装" }]
@@ -1821,6 +1828,7 @@ export async function executePose(v: {
   // 生成期间被暂停：不再花钱做质检，也不回写项目状态，状态已由暂停时的对账处理。
   if (isOperationCancelled(currentOperationId())) return results;
   await autoCheckPoseConsistency(p.id, results);
+  await rejectDuplicatePoseOutputs(results);
   await autoCheckPoseGroupColor(p.id);
   const status = slotState(await latestSlotJobs(p.id, "pose"), 3);
   await updateProject(p.id, {
@@ -1831,7 +1839,9 @@ export async function executePose(v: {
 }
 
 export async function executeRecolor(v: {
+  recolorRoundId?: string;
   projectId: string;
+  recolorTask?: RecolorTask;
   colorReferenceImage: string;
   colorReferenceCrop?: string;
   referenceImages?: string[];
@@ -1880,40 +1890,28 @@ export async function executeRecolor(v: {
 }) {
   const p = await getProject(v.projectId);
   if (!p) throw new Error("项目不存在");
+  if (p.recolorRound || v.recolorRoundId) assertRecolorRound(p, v.recolorRoundId);
+  const confirmedSpec = p.confirmedGarmentSpec ? requireConfirmedGarment(p) : undefined;
   const choice = await resolveWorkflowModel(
     "recolor",
     v.mode,
     v.modelPreference || "primary",
   );
-  const optimized = await optimizePrompt({ details: v.extraRequirements }),
-    extraRequirements = optimized.details || v.extraRequirements;
+  const target = v.targetColorId ? await ensureRecolorRegionAnalysis(p.id, v.targetColorId, undefined, { roundId: v.recolorRoundId, area: v.garmentArea }).catch((error: unknown) => {
+    throw new Error(`复色配色识别未完成，图片生成尚未提交：${error instanceof Error ? error.message : String(error)}`);
+  }) : undefined;
+  const task = target ? buildRecolorTask(target, v.garmentArea) : v.recolorTask || buildRecolorTask({ id: "", name: v.colorName, hex: v.hexColor, userConfirmedHex: v.hexColor, status: "draft", colorSelectionMode: "uniform_override" }, v.garmentArea);
+  task.roundId = v.recolorRoundId;
+  if (v.recolorTask) {
+    task.requirements = v.recolorTask.requirements;
+    task.protectedAreas = v.recolorTask.protectedAreas;
+  }
   const savedExtra = normalizeTryonDetailRequirements(
     v.extraRequirements,
     2000,
   );
-  const correctionText = v.correctionPlan
-    ? correctionCommandText(v.correctionPlan)
-    : "";
-  const recolorCorrectionActions = v.correctionPlan ? correctionActionsFromRequest(v.correctionPlan.original) : [],
-    recolorLock = p.garmentDetailLock ? lockForCorrection(p.garmentDetailLock, recolorCorrectionActions) : undefined;
-  const sourceMode =
-      v.sourceMode ||
-      (p.confirmedPoseImages?.length ? "confirmed" : "standalone"),
-    protectedDetails = [
-      normalizeTryonDetailRequirements(
-        [
-          buildProductProtectionPrompt(p.productType, p.profile, p.garmentProfile, recolorLock, recolorCorrectionActions),
-          recolorLock ? buildGarmentDetailProtectedDetails(recolorLock) : "",
-          extraRequirements,
-        ]
-          .filter(Boolean)
-          .join("\n"),
-        3000,
-      ),
-      correctionText,
-    ]
-      .filter(Boolean)
-      .join("\n"),
+  const recolorCorrectionActions = v.correctionPlan ? correctionActionsFromRequest(v.correctionPlan.original) : [];
+  const sourceMode = v.sourceMode || (p.confirmedPoseImages?.length ? "confirmed" : "standalone"),
     sources =
       v.sourceOverride === "correction" && v.poseImages?.length
         ? v.poseImages
@@ -1931,14 +1929,17 @@ export async function executeRecolor(v: {
         ? "请先确认上一流程的姿势图，再开始复色"
         : "请提供两张至四张有效姿势图（建议三至四张）",
     );
+  const completedRoundJobs = v.recolorRoundId && !v.slot ? (await listJobs({ projectId: p.id, workflow: "recolor" })).filter(job =>
+    job.recolorRoundId === v.recolorRoundId && job.targetColorId === v.targetColorId && job.outputImages.length &&
+    (job.status === "confirmed" || (job.status === "success" && job.qcStatus === "PASS"))) : [];
   const targetId = v.targetColorId || crypto.randomUUID(),
     slots = v.slot
       ? [v.slot]
-      : Array.from({ length: sources.length }, (_, index) => index + 1),
+      : Array.from({ length: sources.length }, (_, index) => index + 1).filter(slot => !completedRoundJobs.some(job => job.slot === slot)),
     hashes: string[] = v.slot
       ? await existingHashes(p.id, "recolor", v.slot)
       : [],
-    previousColor = (p.targetColors || []).find((item) => item.id === targetId),
+    previousColor = target || (p.targetColors || []).find((item) => item.id === targetId),
     // 单张重试只替换一个姿势，不能顺便改写这套颜色的总张数；
     // 否则页面格子会从四张变三张，已经生成的那张像是被删掉了。
     expectedSourceCount =
@@ -1946,23 +1947,18 @@ export async function executeRecolor(v: {
     generationStartedAt =
       v.slot && previousColor?.generationStartedAt
         ? previousColor.generationStartedAt
-        : new Date().toISOString(),
-    colorSemantics = parseColorName(v.colorName),
-    colorNameRule =
-      v.variantReferenceMode === "selected"
-        ? colorNameRuleText(colorSemantics)
-        : "";
+        : new Date().toISOString();
   const color: TargetColor = {
     id: targetId,
     // 条纹款名用于任务/文件名，共同底色名继续保存在主体色字段中。
-    name: previousColor?.sharedBase && stripeVariantName(previousColor)
+    name: previousColor && (task.sampledStripe || (previousColor.sharedBase && stripeVariantName(previousColor)))
       ? previousColor.name
       : v.colorName,
-    hex: v.hexColor || undefined,
+    hex: task.sampledStripe ? previousColor?.hex : v.hexColor || undefined,
     ...(v.colorReferenceCrop ? { cropImage: v.colorReferenceCrop } : {}),
-    colorRegions: v.variantColorRegions,
-    isUniformColor: v.variantUniformColor,
-    uniformColorConfidence: v.variantUniformColorConfidence,
+    colorRegions: previousColor?.colorRegions,
+    isUniformColor: previousColor?.isUniformColor ?? v.variantUniformColor,
+    uniformColorConfidence: previousColor?.uniformColorConfidence ?? v.variantUniformColorConfidence,
     status: "generating",
     generationStartedAt,
     sourceCount: expectedSourceCount,
@@ -1980,6 +1976,7 @@ export async function executeRecolor(v: {
       settings: {
         ...current.settings,
         recolor: {
+          ...current.settings.recolor,
           mode: v.mode,
           garmentArea: v.garmentArea,
           protectedAreas: v.protectedAreas,
@@ -2013,67 +2010,17 @@ export async function executeRecolor(v: {
         : generationProviderConcurrency(choice.type, v.mode);
   let batchContentSafetyBlocked = false;
   const batchId = crypto.randomUUID();
-  const results = await Promise.all(
+  const newResults = await Promise.all(
     slots.map(async (slot) => {
       const source = sources[slot - 1];
       if (!source)
         return { slot, status: "failed" as const, error: "对应姿势图不存在" };
-      const colorSample = v.colorReferenceCrop || v.colorReferenceImage;
-      const baseRefs = v.referenceImages?.length
-        ? [source, ...v.referenceImages]
-        : colorSample
-          ? [source, colorSample]
-          : [source];
-      const approved =
-        v.approvedResultImage && v.approvedResultImage !== source
-          ? v.approvedResultImage
-          : undefined;
+      const baseRefs = [source, ...task.referenceImages];
+      const approved = v.approvedResultImage && v.approvedResultImage !== source ? v.approvedResultImage : undefined;
       const refs = approved ? [...baseRefs, approved] : baseRefs;
-      const trim = v as typeof v & { trimColorName?: string; trimHex?: string };
-      const expectedMainHexCandidate = (
-        v.variantPromptHex || v.hexColor || ""
-      )
-        .trim()
-        .toUpperCase();
-      // 涂层/箔面/金属感面料是“底布色 + 涂层色”，不能用单个 HEX 做像素验收，
-      // 否则正确复刻了金箔的图会被判成色差；这类颜色交给生成后质检人工核对。
-      const expectedMainHex =
-        !v.variantPartOverrides?.length &&
-        /^#[0-9A-F]{6}$/.test(expectedMainHexCandidate) &&
-        !hasSpecialSurfaceFinish(v.variantMaterialFeatures)
-          ? expectedMainHexCandidate
-          : undefined;
-      const basePrompt = recolorPrompt(
-        v.garmentArea,
-        v.variantPromptColorName || v.colorName,
-        v.variantPromptHex || v.hexColor,
-        v.protectedAreas,
-        protectedDetails,
-        v.face,
-        trim.trimColorName,
-        trim.trimHex,
-        v.variantDesignDetails,
-        v.variantMaterialFeatures,
-        colorNameRule,
-        "perVariant",
-        v.variantColorRegions,
-        v.variantUniformColor,
-        v.variantUniformColorConfidence,
-        v.variantOcclusion,
-        v.variantOcclusionPolicy,
-        v.variantOcclusionReason,
-        v.variantStructureMode,
-        v.variantStructureDifferences,
-        v.variantStructureDifferenceConfidence,
-        v.variantColorMap || {},
-        v.variantReferenceMode || "shared",
-        v.variantMainColorAuthority || "reference",
-        p.productType,
-        v.variantPartOverrides || [],
-      );
-      const prompt = approved
-        ? `${basePrompt}\n${recolorApprovedResultRule(refs.length)}`
-        : basePrompt;
+      const expectedMainHex = !task.partOnly && /^#[0-9A-F]{6}$/i.test(task.mainColor.hex) && !task.specialSurfaceFinish
+        ? task.mainColor.hex : undefined;
+      const prompt = currentRecolorPrompt(task, confirmedSpec?.buttonCount, approved ? refs.length : undefined);
       const release = await acquireProviderSlot(slotKey, maxConcurrency);
       try {
         const result = await runOne({
@@ -2083,7 +2030,9 @@ export async function executeRecolor(v: {
           modelSlot: v.modelPreference,
           images: refs,
           prompt,
-          promptVersion: RECOLOR_PROMPT_VERSION,
+          promptVersion: RECOLOR_TASK_PROMPT_VERSION,
+          recolorTask: task,
+          recolorRoundId: v.recolorRoundId,
           folder: `recolor/${safeSegment(v.colorName)}`,
           filename: `${safeSegment(p.sku)}_${safeSegment(v.colorName)}_pose${String(slot).padStart(2, "0")}.jpg`,
           slot,
@@ -2091,6 +2040,7 @@ export async function executeRecolor(v: {
           targetColorId: targetId,
           colorName: v.colorName,
           sourceModelImage: source,
+          confirmedGarmentSpec: confirmedSpec ? buildConfirmedTryOnEditTask(confirmedSpec, recolorCorrectionActions).confirmedGarmentSpec : undefined,
           batchId,
           correctionPlan: v.correctionPlan,
           correctionQualityBaseline: v.correctionQualityBaseline,
@@ -2099,12 +2049,8 @@ export async function executeRecolor(v: {
           // 可用 HEX，就必须用同一目标做本地 Lab 验收；不再从包含邻衣与
           // 背景的裁图里重新猜主色。
           recolorExpectedMainHex: expectedMainHex,
-          recolorPartMode: Boolean(v.variantPartOverrides?.length),
-          editInstruction: fashnRecolorInstruction({
-            colorName: v.variantPromptColorName || v.colorName,
-            hex: v.variantPromptHex || v.hexColor,
-            garmentArea: v.garmentArea,
-          }),
+          recolorPartMode: task.partOnly,
+          editInstruction: currentRecolorEditInstruction(task),
           submissionGuard: () =>
             batchContentSafetyBlocked
               ? "同批前一张图片已被服务商拒绝；为避免重复调用和可能的重复费用，本张没有提交。请先更换或调整对应参考素材，再手动生成。"
@@ -2118,8 +2064,9 @@ export async function executeRecolor(v: {
       }
     }),
   );
+  const results = [...newResults, ...completedRoundJobs.map(job => ({ id: job.id, slot: job.slot!, url: job.outputImages[0], provider: job.provider, providerId: job.providerId || "", providerType: job.providerType || "", model: job.model, status: job.status }))];
   if (isOperationCancelled(currentOperationId())) return results;
-  await autoCheckRecolorConsistency(p.id, results);
+  await autoCheckRecolorConsistency(p.id, newResults);
   await autoCheckRecolorGroupColor(p.id, targetId);
   const latestBySlot = await latestSlotJobs(p.id, "recolor", targetId),
     generatedPoseResults = Array.from({ length: sources.length }, (_, index) => {
@@ -2289,8 +2236,16 @@ export const invalidateForAssetChange = async (
   if (
     ["garmentImage", "modelReferenceImage", ...garmentDetailKeys].includes(key)
   ) {
+    if (key === "garmentImage") {
+      for (const job of jobs) {
+        if ((job.workflow === "tryon" || job.inpaint?.sourceStep === "tryon") && job.outputImages.length && job.dependencyStatus !== "stale") {
+          await patchJob(job.id, { status: "stale", dependencyStatus: "stale" });
+        }
+      }
+    }
     if (
       p.confirmedTryonImage ||
+      (key === "garmentImage" && (p.confirmedPoseImages?.length || p.confirmedRecolorImages?.length || p.targetColors?.some(color => color.poseResults?.length))) ||
       jobs.some((j) => j.workflow === "pose" || j.workflow === "recolor")
     )
       await invalidate(p, "tryon");

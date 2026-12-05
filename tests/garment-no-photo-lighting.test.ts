@@ -51,7 +51,7 @@ test("服装细节识别不把拍摄光影记成服装纹理，旧识别结果�
   assert.match(lock, /窗格投下的斜条明暗、衣褶阴影、局部高光、暗角和整图偏色都是拍摄环境，不是服装本身/);
   assert.match(lock, /颜色按去掉阴影和高光后的固有色记录/);
   const lib = readFileSync(new URL("../src/lib/garment-detail-lock.ts", import.meta.url), "utf8");
-  assert.match(lib, /GARMENT_DETAIL_RULES_VERSION = "rules-v6-edge-detail"/);
+  assert.match(lib, /GARMENT_DETAIL_RULES_VERSION = "rules-v7-visual-evidence-scope"/);
 });
 
 import { RECOLOR_COLOR_UNIFORMITY_RULE } from "../src/lib/ai/prompts/garment-one-to-one";

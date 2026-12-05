@@ -68,6 +68,7 @@ export function checkOutputDimensions(
   actualWidth: number,
   actualHeight: number,
   target: { width: number; height: number },
+  preserveNativeSize = false,
 ): DimensionCheck {
   const actualRatio = actualWidth / actualHeight;
   const targetRatio = target.width / target.height;
@@ -75,7 +76,7 @@ export function checkOutputDimensions(
   if (actualWidth === target.width && actualHeight === target.height)
     return { decision: "accept", actualWidth, actualHeight, targetWidth: target.width, targetHeight: target.height, ratioError };
   if (ratioError <= MAX_RATIO_ERROR)
-    return { decision: "normalize", actualWidth, actualHeight, targetWidth: target.width, targetHeight: target.height, ratioError };
+    return { decision: preserveNativeSize ? "accept" : "normalize", actualWidth, actualHeight, targetWidth: target.width, targetHeight: target.height, ratioError };
   if (ratioError <= MAX_PAD_RATIO_ERROR)
     return { decision: "pad", actualWidth, actualHeight, targetWidth: target.width, targetHeight: target.height, ratioError };
   return {

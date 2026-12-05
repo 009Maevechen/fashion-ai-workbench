@@ -1,6 +1,7 @@
 import type {Job,Project,TargetColor} from "./db";
 
 import {canManuallyConfirmJob,resultWorkflow} from "./tryon-confirmation";
+import { jobInRecolorRound } from "./recolor-round";
 
 export function mergeRecolorPoseResults(
   previousResults:string[]|undefined,
@@ -44,6 +45,7 @@ export function canManuallyConfirmRecolorJob(
   job:Job|undefined,
   image?:string,
 ){
+  if(job && !jobInRecolorRound(job,color.recolorRoundId))return false;
   if(canManuallyConfirmJob(job,image))return true;
   if(!job||!image||job.status!=="stale"||job.dependencyStatus!=="stale")return false;
   if(resultWorkflow(job)!=="recolor"||job.targetColorId!==color.id||!job.slot)return false;
@@ -54,7 +56,7 @@ export function confirmableRecolorImagesForColor(color:TargetColor,jobs:Job[]){
   const expected=color.sourceCount||3;
   const confirmed=confirmedColorResults(color);
   const matching=jobs
-    .filter(job=>resultWorkflow(job)==="recolor"&&job.targetColorId===color.id)
+    .filter(job=>resultWorkflow(job)==="recolor"&&jobInRecolorRound(job,color.recolorRoundId)&&job.targetColorId===color.id)
     .sort((a,b)=>b.startedAt.localeCompare(a.startedAt));
   return Array.from({length:expected},(_,index)=>{
     const slot=index+1;
@@ -72,7 +74,7 @@ export function confirmableRecolorImagesForColor(color:TargetColor,jobs:Job[]){
 export function displayRecolorResultForSlot(color:TargetColor,jobs:Job[],slot:number){
   const persistedUrl=color.poseResults?.[slot-1]||"";
   const allMatching=jobs
-    .filter(job=>resultWorkflow(job)==="recolor"&&job.targetColorId===color.id&&job.slot===slot)
+    .filter(job=>resultWorkflow(job)==="recolor"&&jobInRecolorRound(job,color.recolorRoundId)&&job.targetColorId===color.id&&job.slot===slot)
     .sort((a,b)=>b.startedAt.localeCompare(a.startedAt));
   const current=allMatching.filter(job=>!color.generationStartedAt||job.startedAt>=color.generationStartedAt);
   const persistedJob=persistedUrl
@@ -90,7 +92,7 @@ export function recolorColorsWithSavedJobs(project:Project,jobs:Job[]){
     const bySlot=new Map<number,string>();
     for(const [index,url] of (color.poseResults||[]).entries())if(url)bySlot.set(index+1,url);
     const saved=jobs
-      .filter(job=>resultWorkflow(job)==="recolor"&&job.targetColorId===color.id&&canManuallyConfirmJob(job)&&(!color.generationStartedAt||job.startedAt>=color.generationStartedAt))
+      .filter(job=>resultWorkflow(job)==="recolor"&&jobInRecolorRound(job,color.recolorRoundId)&&job.targetColorId===color.id&&canManuallyConfirmJob(job)&&(!color.generationStartedAt||job.startedAt>=color.generationStartedAt))
       .sort((a,b)=>a.startedAt.localeCompare(b.startedAt));
     for(const job of saved)if(job.slot)bySlot.set(job.slot,job.outputImages[0]);
     const expected=color.sourceCount||Math.max(...bySlot.keys());

@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 const baseDirectory = path.dirname(fileURLToPath(import.meta.url));
 const compat = new FlatCompat({ baseDirectory });
 const config = [
-  { ignores: [".backups/**", ".next/**", ".next-build/**", ".next-dev/**", ".next-stability/**", ".next-stalled-*/**", ".next-*-stalled-*/**", "desktop-runtime/**", "out/**", "release/archive/**", "node_modules/**", "next-env.d.ts"] },
+  { ignores: [".backups/**", ".next/**", ".next-build/**", ".next-dev/**", ".next-stability/**", ".next-stalled-*/**", ".next-*-stalled-*/**", "desktop-runtime/**", "out/**", "release/archive/**", "release/mac/**", "node_modules/**", "next-env.d.ts"] },
   ...compat.extends("next/core-web-vitals", "next/typescript"),
   { rules: { "@next/next/no-html-link-for-pages": "off", "@next/next/no-img-element": "off" } },
 ];

@@ -764,6 +764,7 @@
 .stripe-picker-result label{display:grid;gap:4px;min-width:0;color:#6e7180;font-size:10px}
 .stripe-picker-result input{width:100%;border:1px solid var(--line);border-radius:7px;padding:9px;background:#fff}
 .stripe-picker-swatch{width:42px;height:42px;border:1px solid #0002;border-radius:9px;box-shadow:inset 0 0 0 1px #fff8}
+.stripe-picker-result input.stripe-picker-swatch{padding:3px;cursor:pointer}
 .stripe-picker-empty{grid-column:1/-1;padding:12px;text-align:center;color:var(--muted);font-size:12px}
 .stripe-picker-stats{margin:0;color:var(--muted);font-size:11px}
 .stripe-picker-actions{display:flex;justify-content:flex-end;gap:10px}

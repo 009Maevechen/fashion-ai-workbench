@@ -132,11 +132,90 @@ export function isAutomaticStripeName(outputName:string|undefined,baseName:strin
 
 /** 同底色款的色块代表条纹色；普通色款仍代表衣身主色。 */
 export function colorwaySwatchHex(color:Partial<TargetColor>){
+  if(color.sampledStripe)return color.sampledStripe.hex;
   if(color.sharedBase&&stripeVariantName(color)){
     if(/^#[0-9a-f]{6}$/i.test(color.trimHex||""))return color.trimHex!.toUpperCase();
     return color.colorRegions?.find(region=>STRIPE_PART.test(region.part)&&/^#[0-9a-f]{6}$/i.test(region.hex||""))?.hex?.toUpperCase();
   }
   return color.hex||color.baseHex;
+}
+
+/** 框选吸色只锁定当前款的目标条纹。分辨不出其他色条纹时，保留其原有映射。 */
+export function sampledStripeColorPatch(
+  color: TargetColor,
+  selection: Pick<TargetColor,"name"|"hex"|"baseHex"|"colorAdjustment">,
+  fromPicker = false,
+): Partial<TargetColor> {
+  const hex = selection.hex?.trim().toUpperCase() || "";
+  const name = selection.name.trim().replace(/条纹$/u, "").trim();
+  if (!/^#[0-9A-F]{6}$/.test(hex)) throw new Error("读取到的条纹颜色无效，请重新框选");
+  if (!name) throw new Error("请填写条纹颜色名称");
+
+  const profile = color.colorProfile;
+  const stripes = [
+    ...(color.colorRegions || []),
+    ...(profile?.secondaryColors || []),
+    ...(profile?.trimColors || []),
+    ...Object.entries(color.colorMap || {}).map(([part, value]) => ({
+      part, colorName: value, hex: /^#[0-9a-f]{6}$/i.test(value) ? value : undefined,
+    })),
+  ].filter(({part}) => STRIPE_PART.test(part));
+  const stripeTrim = STRIPE_PART.test(color.trimPart || "");
+  // 同一张参考图含多种条纹时，用接近样本的已识别区域定位，避免总是修改第一组条纹。
+  const pickedRegion = fromPicker && stripes.reduce<(typeof stripes)[number] | undefined>((best, region) => {
+    if (!region.hex || !/^#[0-9a-f]{6}$/i.test(region.hex) || colorDistance(hex, region.hex) > 10) return best;
+    return !best?.hex || colorDistance(hex, region.hex) < colorDistance(hex, best.hex) ? region : best;
+  }, undefined);
+  const oldHex = (pickedRegion ? pickedRegion.hex : color.sampledStripe?.hex ||
+    (stripeTrim ? color.trimHex : undefined) || stripes.find((region) => region.hex)?.hex)?.toUpperCase();
+  const oldName = (pickedRegion ? pickedRegion.colorName : color.sampledStripe?.name ||
+    (stripeTrim ? color.trimColorName : undefined) || stripes[0]?.colorName)?.replace(/条纹$/u, "").trim();
+  const matchesStripe = (region: {colorName: string; hex?: string}) => {
+    const regionHex = region.hex?.trim().toUpperCase();
+    const sameName = Boolean(oldName && region.colorName.replace(/条纹$/u, "").trim() === oldName);
+    if (!oldHex || !regionHex) return sameName;
+    return regionHex === oldHex || (sameName && colorDistance(regionHex, oldHex) < 7);
+  };
+  if (fromPicker && !pickedRegion && oldHex && stripes.some((region) =>
+    region.hex && colorDistance(oldHex, region.hex) >= 10 && !matchesStripe(region),
+  )) {
+    throw new Error("当前参考图含多种条纹，无法确定框选颜色对应哪一组。请把框中心放在目标条纹的平整位置，避开底布和反光。");
+  }
+  const regions = (!pickedRegion && color.sampledStripe?.regions) || [...new Set(stripes.filter(matchesStripe).map(({part}) => part))];
+  const targets = new Set(regions);
+  const replace = <T extends {part: string; colorName: string; hex?: string}>(region: T): T =>
+    targets.has(region.part) && matchesStripe(region) ? { ...region, colorName: name, hex } : region;
+  const output = color.outputName?.trim();
+  const priorStripe = stripeVariantName(color);
+  const automaticName = !output || Boolean(priorStripe && isAutomaticStripeName(output, color.name, priorStripe))
+    || Boolean(output.startsWith(color.name) && /条纹(?:\d+(?:[-－—].*)?)?$/u.test(output))
+    || output === (color.sampledStripe ? `${color.sampledStripe.name}条纹` : undefined);
+  const changed = !color.sampledStripe || color.sampledStripe.hex !== hex ||
+    regions.some((part) => !color.sampledStripe?.regions.includes(part));
+  const isPrimaryStripe = !stripeTrim || !color.trimHex || color.trimHex.toUpperCase() === oldHex;
+  return {
+    sampledStripe: { name, hex, regions },
+    stripeBaseHex: selection.baseHex?.toUpperCase() || hex,
+    stripeColorAdjustment: selection.colorAdjustment,
+    colorSelectionMode: "reference_regions",
+    isUniformColor: false,
+    ...((stripeTrim && isPrimaryStripe) || !color.trimPart
+      ? { trimPart: color.trimPart || "条纹", trimColorName: name, trimHex: hex } : {}),
+    colorRegions: color.colorRegions?.map((region) => {
+      const updated = replace(region);
+      return updated === region ? region : { ...updated, confidence: 1 };
+    }),
+    colorMap: color.colorMap && Object.fromEntries(Object.entries(color.colorMap).map(([part, value]) =>
+      [part, targets.has(part) && (value.toUpperCase() === oldHex || value.trim() === oldName) ? hex : value],
+    )),
+    colorProfile: profile && {
+      ...profile,
+      secondaryColors: profile.secondaryColors?.map(replace),
+      trimColors: profile.trimColors?.map(replace),
+    },
+    outputName: automaticName ? `${name}条纹` : color.outputName,
+    status: changed && (color.poseResults?.some(Boolean) || color.confirmedPoseResults?.some(Boolean)) ? "stale" : color.status,
+  };
 }
 
 /** 只更新当前款的对应条纹；共同底色、五金和其他颜色款均不参与。 */

@@ -2,9 +2,11 @@
 
 import { useEffect, useRef, useState } from "react";
 import { readableColorName } from "@/lib/color-palette";
+import { sampleStripeColor } from "@/lib/stripe-color-sample";
 
 type Region = { x: number; y: number; width: number; height: number };
 type Target = "stripe" | "body";
+const VALID_HEX = /^#[0-9A-F]{6}$/i;
 
 const median = (values: number[]) => {
   const sorted = [...values].sort((a, b) => a - b);
@@ -12,11 +14,6 @@ const median = (values: number[]) => {
 };
 const distance = (a: number[], b: number[]) =>
   Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
-
-/** 条纹与底色的最小 RGB 距离；同色布面的明暗噪声实测在 30 以内。 */
-const STRIPE_MIN_DISTANCE = 45;
-/** 框内至少要有这么多比例的像素明显不同于底色，才算真的框到了条纹。 */
-const STRIPE_MIN_RATIO = 0.02;
 
 const toHex = (rgb: number[]) =>
   `#${rgb
@@ -28,8 +25,7 @@ const toHex = (rgb: number[]) =>
  * 条纹吸色框：在颜色参考图上拖出一个框。
  *
  * 两种取色目标：
- * - 条纹：先取框内像素中位数当底色，再把明显偏离底色的像素单独取中位数，
- *   细条纹因此不会被底色稀释。
+ * - 条纹：以框中心定位要取的条纹，再统计框内与中心接近的像素。
  * - 衣身主色：直接取框内像素中位数，忽略与主色差异过大的杂色（阴影、五金、背景）。
  *
  * 只写所选目标，另一个颜色不受影响。
@@ -64,6 +60,17 @@ export default function StripeColorPicker({
   const [message, setMessage] = useState("");
   const [saving, setSaving] = useState(false);
   const [ready, setReady] = useState(false);
+  const validSample = sample && VALID_HEX.test(sample.hex);
+
+  function editHex(hex: string) {
+    if (!sample) return;
+    const next = hex.trim().toUpperCase();
+    const automaticName = VALID_HEX.test(sample.hex)
+      ? readableColorName(sample.hex, target === "body" ? existingNames : []) : undefined;
+    const name = automaticName === sample.name && VALID_HEX.test(next)
+      ? readableColorName(next, target === "body" ? existingNames : []) : sample.name;
+    setSample({ name, hex: next });
+  }
 
   /** 画布按图片真实比例缩放，避免留白导致框选坐标偏移。 */
   function fitFrame() {
@@ -125,14 +132,31 @@ export default function StripeColorPicker({
     const top = Math.max(0, Math.floor(box.y * element.height));
     const width = Math.min(element.width - left, Math.ceil(box.width * element.width));
     const height = Math.min(element.height - top, Math.ceil(box.height * element.height));
+    setSample(null);
+    setStats("");
     if (width < 4 || height < 4) {
       setMessage("框选范围太小，请把要取色的部位完整框进去");
       return;
     }
-    const pixels = element
-      .getContext("2d", { willReadFrequently: true })
-      ?.getImageData(left, top, width, height).data;
+    let pixels: Uint8ClampedArray | undefined;
+    try {
+      pixels = element.getContext("2d", { willReadFrequently: true })?.getImageData(left, top, width, height).data;
+    } catch {
+      setMessage("无法读取框内原图像素，请重新打开取色器");
+      return;
+    }
     if (!pixels) return;
+    if (mode === "stripe") {
+      const result = sampleStripeColor(pixels, width, height);
+      if (!result) {
+        setMessage("框中心附近没有足够的同色像素，请把中心移到平整的条纹内重新框选");
+        return;
+      }
+      setSample({ hex: result.hex, name: readableColorName(result.hex) });
+      setStats(`从原图取到 ${result.count} 个与框中心颜色接近的像素。`);
+      setMessage("");
+      return;
+    }
     const channels: [number[], number[], number[]] = [[], [], []];
     for (let offset = 0; offset < pixels.length; offset += 4) {
       if (pixels[offset + 3] < 128) continue;
@@ -147,68 +171,39 @@ export default function StripeColorPicker({
     }
     const base = [median(channels[0]), median(channels[1]), median(channels[2])];
 
-    if (mode === "body") {
-      // 衣身主色：保留与中位数接近的像素，排除阴影、五金和背景。
-      const kept: [number[], number[], number[]] = [[], [], []];
-      for (let offset = 0; offset < pixels.length; offset += 4) {
-        if (pixels[offset + 3] < 128) continue;
-        const pixel = [pixels[offset], pixels[offset + 1], pixels[offset + 2]];
-        if (distance(pixel, base) > 40) continue;
-        kept[0].push(pixel[0]);
-        kept[1].push(pixel[1]);
-        kept[2].push(pixel[2]);
-      }
-      if (kept[0].length < total * 0.15) {
-        setMessage("框内颜色太杂，请把框缩小到只框住平整的衣身面料");
-        setSample(null);
-        setStats("");
-        return;
-      }
-      const hex = toHex([
-        median(kept[0]),
-        median(kept[1]),
-        median(kept[2]),
-      ]);
-      setSample({ hex, name: readableColorName(hex, existingNames) });
-      setStats(
-        `衣身主色取 ${kept[0].length} 个像素，已排除 ${total - kept[0].length} 个阴影/杂色像素。`,
-      );
-      setMessage("");
-      return;
-    }
-
-    // 条纹：只统计明显偏离底色的像素。
-    const stripe: [number[], number[], number[]] = [[], [], []];
+    // 衣身主色：保留与中位数接近的像素，排除阴影、五金和背景。
+    const kept: [number[], number[], number[]] = [[], [], []];
     for (let offset = 0; offset < pixels.length; offset += 4) {
       if (pixels[offset + 3] < 128) continue;
       const pixel = [pixels[offset], pixels[offset + 1], pixels[offset + 2]];
-      if (distance(pixel, base) < STRIPE_MIN_DISTANCE) continue;
-      stripe[0].push(pixel[0]);
-      stripe[1].push(pixel[1]);
-      stripe[2].push(pixel[2]);
+      if (distance(pixel, base) > 40) continue;
+      kept[0].push(pixel[0]);
+      kept[1].push(pixel[1]);
+      kept[2].push(pixel[2]);
     }
-    if (stripe[0].length < total * STRIPE_MIN_RATIO) {
-      setMessage(
-        "框内没有找到明显区别于底色的条纹。请把框拖到条纹和底色的交界处，框窄一点、只框一小段。",
-      );
+    if (kept[0].length < total * 0.15) {
+      setMessage("框内颜色太杂，请把框缩小到只框住平整的衣身面料");
       setSample(null);
       setStats("");
       return;
     }
     const hex = toHex([
-      median(stripe[0]),
-      median(stripe[1]),
-      median(stripe[2]),
+      median(kept[0]),
+      median(kept[1]),
+      median(kept[2]),
     ]);
-    setSample({ hex, name: `${readableColorName(hex, existingNames)}条纹` });
+    setSample({ hex, name: readableColorName(hex, existingNames) });
     setStats(
-      `框内 ${stripe[0].length} 个条纹像素参与计算，底色约 ${toHex(base)}（${total - stripe[0].length} 个像素已排除）。`,
+      `衣身主色取 ${kept[0].length} 个像素，已排除 ${total - kept[0].length} 个阴影/杂色像素。`,
     );
     setMessage("");
   }
 
   function onPointerDown(event: React.PointerEvent<HTMLCanvasElement>) {
     if (saving) return;
+    setSample(null);
+    setStats("");
+    setMessage("");
     event.currentTarget.setPointerCapture(event.pointerId);
     const point = normalized(event);
     dragStart.current = point;
@@ -251,7 +246,7 @@ export default function StripeColorPicker({
   }
 
   async function apply() {
-    if (!sample) return;
+    if (!sample || !validSample) return;
     const name = sample.name.trim();
     if (!name) {
       setMessage("请填写颜色名称");
@@ -285,7 +280,7 @@ export default function StripeColorPicker({
             <small>
               {colorName ? `${colorName}：` : ""}
               {hasStripe
-                ? "条纹不同就只取条纹，主色不同再切到衣身取色，互不影响。"
+                ? "把框的中心放在目标条纹内。应用条纹色后，其余部位保留底图原色。"
                 : "把这件衣服的平整面料框进去，读出衣身主色。"}
             </small>
           </div>
@@ -309,7 +304,7 @@ export default function StripeColorPicker({
               setTarget("stripe");
               setSample(null);
               setStats("");
-              setMessage("把框拖到条纹上，只框一小段。");
+              setMessage("把框的中心放在一小段平整的条纹内。");
               if (region) extract(region, "stripe");
             }}
           >
@@ -357,7 +352,13 @@ export default function StripeColorPicker({
                   width: `${region.width * 100}%`,
                   height: `${region.height * 100}%`,
                 }}
-              />
+              >
+                {target === "stripe" && <span aria-hidden="true" style={{
+                  position: "absolute", left: "50%", top: "50%", width: 6, height: 6,
+                  transform: "translate(-50%, -50%)", border: "1px solid white", borderRadius: "50%",
+                  background: "#6848ef",
+                }} />}
+              </span>
             )}
             {!ready && <span className="stripe-picker-loading">正在读取参考图…</span>}
           </div>
@@ -365,7 +366,15 @@ export default function StripeColorPicker({
         <div className="stripe-picker-result">
           {sample ? (
             <>
-              <span className="stripe-picker-swatch" style={{ background: sample.hex }} />
+              <input
+                type="color"
+                className="stripe-picker-swatch"
+                aria-label={target === "stripe" ? "调整条纹色" : "调整衣身色"}
+                title="点击微调颜色"
+                disabled={saving}
+                value={validSample ? sample.hex : "#000000"}
+                onChange={(event) => editHex(event.target.value)}
+              />
               <label>
                 {target === "stripe" ? "条纹颜色名称" : "衣身颜色名称"}
                 <input
@@ -379,13 +388,20 @@ export default function StripeColorPicker({
               </label>
               <label>
                 {target === "stripe" ? "条纹 HEX" : "衣身 HEX"}
-                <input value={sample.hex} readOnly />
+                <input
+                  value={sample.hex}
+                  maxLength={7}
+                  aria-invalid={!validSample}
+                  disabled={saving}
+                  placeholder="#294B46"
+                  onChange={(event) => editHex(event.target.value)}
+                />
               </label>
             </>
           ) : (
             <span className="stripe-picker-empty">
               {target === "stripe"
-                ? "在图片上拖动画框，圈住一小段条纹与底色的交界处"
+                ? "框选一小段条纹，让中心点落在条纹内，避开阴影和反光"
                 : "在图片上拖动画框，圈住一块平整的衣身面料"}
             </span>
           )}
@@ -403,7 +419,7 @@ export default function StripeColorPicker({
           <button
             type="button"
             className="primary"
-            disabled={saving || !sample || !sample.name.trim()}
+            disabled={saving || !validSample || !sample.name.trim()}
             onClick={() => void apply()}
           >
             {saving

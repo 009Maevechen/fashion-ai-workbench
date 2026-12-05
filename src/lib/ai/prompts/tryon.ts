@@ -11,8 +11,9 @@ import {
 } from "@/lib/tryon-edit-pipeline";
 import { COMMERCIAL_FASHION_CONTEXT_PROMPT } from "./commercial-fashion";
 import { CANVAS_EXTEND_NOT_STRETCH_RULE, GARMENT_NO_MODEL_FOLDS_RULE, GARMENT_NO_PHOTO_LIGHTING_RULE, GARMENT_REPLACE_NOT_EDIT_RULE } from "./garment-one-to-one";
+import { GARMENT_VISUAL_EVIDENCE_RULE } from "@/lib/garment-evidence-policy";
 
-export const TRYON_PROMPT_VERSION = "tryon-v23-evidence-fidelity";
+export const TRYON_PROMPT_VERSION = "tryon-v28-selected-garment-scope";
 
 const DETAIL_EVIDENCE_PRECISION = "整体款式、颜色款和布局由产品主图锁定；确认属于同一件服装的清晰特写，在对应局部拥有更高读取精度，必须保留其中清楚可见的领尖、拉头、车线、袖口开口及下摆形状，不能因主图缩小看不清而省略或改画。模特原服装中的相似领口、门襟和结构线也不得沿用。用户框选的细节图可以是其他颜色款，只借用其中的设计细节（形状、数量、位置、比例、车线、结构）；颜色、色调和明暗一律按产品主图的选定颜色款生成，不得把细节图里的颜色带入服装。";
 
@@ -65,10 +66,12 @@ export function tryonPrompt(
   editTask?: TryOnEditTask,
 ) {
   const detailRoleText = `\n${tryonDetailReferenceRolePrompt(detailReferences)}`;
+  if (editTask?.confirmedGarmentSpec) return tryOnEditTaskPrompt(editTask);
   if (editTask)
     return `${tryOnEditTaskPrompt(editTask, description)}\n${COMMERCIAL_FASHION_CONTEXT_PROMPT}\n${detailRoleText}\n服装类型：${productType}\n补充保护规则：${details}\n${GARMENT_REPLACE_NOT_EDIT_RULE}\n${GARMENT_NO_PHOTO_LIGHTING_RULE}\n${faceVisibilityPrompt(showFace)}${NO_GARMENT_CROP_PROMPT}${PHOTOREAL_QUALITY_PROMPT}${QUALITY_SELF_CHECK_PROMPT}`;
   return `任务：真实服装商品换装。
 ${COMMERCIAL_FASHION_CONTEXT_PROMPT}
+${GARMENT_VISUAL_EVIDENCE_RULE}
 服装类型：${productType}。必须按照该类目的结构和穿着方式进行换装，不得改成其他服装类目。
 ${detailRoleText}
 

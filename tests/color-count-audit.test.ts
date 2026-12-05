@@ -69,7 +69,7 @@ test("识别说明写明图中数出几件、识别出几款、是否重新识�
 test("识别流程：先数件数再列色款、上限放宽到 12、自检重试只用文字识别、名字与色值冲突时以色值为准、旧缓存作废",()=>{
   const analysis=readFileSync(new URL("../src/lib/ai/color-analysis.ts",import.meta.url),"utf8");
   assert.match(analysis,/const MAX_COLORWAYS = 12;/);
-  assert.doesNotMatch(analysis,/\.max\(6\)/);
+  assert.match(analysis,/colors: z\.array\(colorItem\)\.min\(1\)\.max\(MAX_COLORWAYS\)/);
   assert.match(analysis,/先仔细数一遍：图里一共摆着\/挂着\/穿着几件不同颜色的服装/);
   assert.match(analysis,/colors 必须恰好列出这么多项|必须恰好列出/);
   assert.match(analysis,/粉色的衣服不能叫米白色/);
@@ -77,5 +77,5 @@ test("识别流程：先数件数再列色款、上限放宽到 12、自检重�
   assert.match(analysis,/if \(better\) \{/);
   assert.match(analysis,/nameContradictsHex\(item\.name,upper\)/);
   assert.match(analysis,/Boolean\(audit\.countProblem\)/);
-  assert.match(readFileSync(new URL("../src/lib/color-analysis-cache.ts",import.meta.url),"utf8"),/color-analysis-v6-count-audit/);
+  assert.match(readFileSync(new URL("../src/lib/color-analysis-cache.ts",import.meta.url),"utf8"),/color-analysis-v7-stripe-pixels/);
 });

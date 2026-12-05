@@ -2,6 +2,7 @@ import type {GarmentDetailLock,ProductProfile,ProductType} from "./db";
 import {dropCorrectionConflicts,dropCorrectionConflictSentences,type CorrectionAction} from "./correction-actions";
 import type { GarmentProductionProfile } from "./sku-production";
 import { productionGarmentProfileText } from "./garment-classification";
+import { getConfirmedButtonCount, confirmedButtonCountPrompt } from "./garment-button-count";
 
 export const DEFAULT_PROTECTION_ITEMS=["保持领口","保持袖型","保持衣长","保持白色包边","保持黑色包边","保持纽扣数量","保持印花位置","保持面料材质","保持面料纹理","保持织法结构","保持渐变设计","保持色块布局","保持特殊设计","保持口袋","保持腰带","保持左右结构"];
 export const TRYON_SAFETY_ITEMS=["禁止改变服装类别","禁止把上衣生成裙子","禁止延长衣长","保持原始下摆","保持纽扣数量","保持包边","保持印花","保持面料材质","保持面料纹理","保持织法结构","保持渐变和色块布局"];
@@ -30,7 +31,10 @@ export function lockHasReliableButtonCount(lock?:GarmentDetailLock){
   return Boolean(field&&field.visibility==="visible"&&field.confidence>=0.7&&field.value.trim());
 }
 export function stripButtonCountClaimsWhenLocked(profile?:ProductProfile,lock?:GarmentDetailLock):ProductProfile|undefined{
-  if(!profile||!lockHasReliableButtonCount(lock))return profile;
+  // 局部数量已降级为未知时，不能又把旧商品 AI 资料中的另一个总数带回来。
+  const countRoles=lock?.fields?.buttonCount?.sourceRoles||[];
+  const partialCountOnly=countRoles.length>0&&!countRoles.some(role=>["garment_primary","front","back","manual_confirmed_profile"].includes(role));
+  if(!profile||(!lockHasReliableButtonCount(lock)&&!partialCountOnly&&getConfirmedButtonCount(profile)===undefined))return profile;
   const attributes=Object.fromEntries(Object.entries(profile.attributes||{}).filter(([key,value])=>!(key==="buttonCount"||(typeof value==="string"&&BUTTON_COUNT_CLAIM.test(value)))));
   const withoutCounts=(text:string)=>text.split(/(?<=[。；;.])/).filter(sentence=>!BUTTON_COUNT_CLAIM.test(sentence)).join("");
   return {...profile,attributes:attributes as ProductProfile["attributes"],protectionItems:profile.protectionItems?.filter(item=>!BUTTON_COUNT_CLAIM.test(item)),detailDescription:profile.detailDescription?withoutCounts(profile.detailDescription):profile.detailDescription};
@@ -49,5 +53,7 @@ export function buildProductProtectionPrompt(productType:ProductType,rawProfile?
   const structure=Object.entries(attributes).filter(([,value])=>Boolean(value)).map(([key,value])=>`${labels[key]||key}：${value}`).join("；");
   const protection=dropCorrectionConflicts([...new Set([...(profile?.protectionItems||DEFAULT_PROTECTION_ITEMS),...TRYON_SAFETY_ITEMS])],correctionActions).join("；");
   const category=productType==="上衣"?"这是一件上衣，不是裙子、连衣裙或长款外套。禁止延长下摆，禁止改变服装类别。":`这是一件${productType}，禁止把它改变为其他服装类别。`;
-  return [category,productionGarmentProfileText(garmentProfile),structure&&`商品结构：${structure}。`,`严格保护：${protection}。`,profile?.detailDescription&&`商品细节：${profile.detailDescription}`,"跨流程材质与设计锁定：换装、姿势、复色和最终输出都必须保持同一商品的真实面料材质、粗细、织法、针法、罗纹走向、纹理密度、绒感、透视度、光泽、褶皱响应和垂坠感；不得把针织变成光滑布料，也不得磨平、重绘或虚构纹理。","跨流程结构与布局锁定：必须保持版型、轮廓、长度、领口、袖口、肩线、下摆、门襟、包边、拼接、渐变方向与过渡范围、色块边界与比例、纽扣、口袋、印花及特殊装饰的位置、形状、宽度、数量和层级一致；不得添加、删除、移动、替换或重新设计任何细节。","跨流程颜色精确锁定：输出服装的颜色必须与产品图选定那一件的颜色完全一致，逐色块比对，不得出现色相、明度、饱和度偏差，不得整体发灰、发暗、褪色、偏色或混入其他颜色款的色；车线/缝线的颜色、粗细、密度、走向与位置必须与产品图一致，不得新增、删除、移位或改色车线。"].filter(Boolean).join("\n");
+  const confirmedCount=getConfirmedButtonCount(rawProfile);
+  const countAuthority=confirmedCount!==undefined&&!correctionActions.some(action=>action.topic==="button")?confirmedButtonCountPrompt(confirmedCount):"";
+  return [countAuthority,category,productionGarmentProfileText(garmentProfile),structure&&`商品结构：${structure}。`,`严格保护：${protection}。`,profile?.detailDescription&&`商品细节：${profile.detailDescription}`,"跨流程材质与设计锁定：换装、姿势、复色和最终输出都必须保持同一商品的真实面料材质、粗细、织法、针法、罗纹走向、纹理密度、绒感、透视度、光泽、褶皱响应和垂坠感；不得把针织变成光滑布料，也不得磨平、重绘或虚构纹理。","跨流程结构与布局锁定：必须保持版型、轮廓、长度、领口、袖口、肩线、下摆、门襟、包边、拼接、渐变方向与过渡范围、色块边界与比例、纽扣、口袋、印花及特殊装饰的位置、形状、宽度、数量和层级一致；不得添加、删除、移动、替换或重新设计任何细节。","跨流程颜色精确锁定：输出服装的颜色必须与产品图选定那一件的颜色完全一致，逐色块比对，不得出现色相、明度、饱和度偏差，不得整体发灰、发暗、褪色、偏色或混入其他颜色款的色；车线/缝线的颜色、粗细、密度、走向与位置必须与产品图一致，不得新增、删除、移位或改色车线。"].filter(Boolean).join("\n");
 }

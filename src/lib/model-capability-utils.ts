@@ -34,6 +34,16 @@ const VTO_PATTERN = /(?:virtual[-_.]?try[-_.]?on|tryon|vto)/i;
 const EMBEDDING_PATTERN = /(?:embedding|bge|text[-_.]?embedding)/i;
 const OCR_PATTERN = /(?:ocr|document[-_.]?understanding)/i;
 const UPSCALE_PATTERN = /(?:upscale|super[-_.]?resolution|sr|real[-_.]?esrgan)/i;
+// Seed 2.1 是多模态理解模型，不能套用火山生图服务的默认能力。
+const DOUBAO_SEED_VISION_PATTERN = /^doubao[-_.]seed[-_.]2[-_.]1[-_.](?:pro|lite|turbo)(?:[-_.]\d{6})?$/i;
+
+export function isDoubaoSeed21Model(model: string) {
+  return DOUBAO_SEED_VISION_PATTERN.test(model);
+}
+
+export function isMimo26Model(model: string) {
+  return /^mimo-v2\.6-(?:flash|pro(?:-ultraspeed)?)$/i.test(model);
+}
 
 /**
  * 根据 Provider 类型与模型 ID 推断能力标签。
@@ -57,6 +67,9 @@ export function inferCapabilities(
     capabilities.add("research");
     return [...capabilities];
   }
+  if (isDoubaoSeed21Model(normalized)) {
+    return ["text", "reasoning", "vision"];
+  }
   if (type === "fashn" || type === "bfl" || VTO_PATTERN.test(normalized)) {
     capabilities.add("image-editing");
     capabilities.add("image-generation");
@@ -72,6 +85,7 @@ export function inferCapabilities(
     return [...capabilities];
   }
   if (type === "syc-openai-compatible" || type === "openai-compatible" || type === "custom") {
+    if (isMimo26Model(normalized)) return ["text", "reasoning", "vision"];
     if (IMAGE_GEN_PATTERN.test(normalized)) {
       capabilities.add("image-generation");
       capabilities.add("image-editing");

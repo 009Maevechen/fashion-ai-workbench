@@ -35,6 +35,7 @@ import { requiredCapabilitiesForModel, capabilitiesMatch, inferCapabilities, mis
 import {durableWriteJson} from "../durable-json";
 import { syncSycImageWorkflowBindings } from "./syc-model-binding";
 import { patchWorkflowBinding } from "./workflow-binding-patch";
+import { mimoPayAsYouGoKeyError } from "./provider-contracts";
 import {
   decryptProviderSecret,
   encryptProviderSecret,
@@ -271,10 +272,13 @@ function validateInput(input: ProviderInput, requireKey = true) {
   if (!input.name.trim()) throw new Error("配置名称不能为空");
   if (!input.defaultModel.trim()) throw new Error("默认模型不能为空");
   if (requireKey && !input.apiKey?.trim()) throw new Error("API Key 不能为空");
+  const baseUrl = validateUrl(input.baseUrl);
+  const keyError = mimoPayAsYouGoKeyError(baseUrl, input.apiKey);
+  if (keyError) throw new Error(keyError);
   return {
     ...input,
     name: input.name.trim(),
-    baseUrl: validateUrl(input.baseUrl),
+    baseUrl,
     defaultModel: input.defaultModel.trim(),
     notes: input.notes?.trim() || undefined,
   };
@@ -1024,12 +1028,15 @@ export async function getProviderRuntime(
     throw new Error(`API 提供商“${record.name}”没有配置 Base URL`);
   if (!record.encryptedApiKey)
     throw new Error(`API 提供商“${record.name}”没有配置 API Key`);
+  const apiKey = await decryptRecord(record);
+  const keyError = mimoPayAsYouGoKeyError(record.baseUrl, apiKey);
+  if (keyError) throw new Error(keyError);
   return {
     id: record.id,
     name: record.name,
     type: record.type,
     baseUrl: record.type === "syc-openai-compatible" ? normalizeSycBaseUrl(record.baseUrl) : record.baseUrl,
-    apiKey: await decryptRecord(record),
+    apiKey,
     model: selectedModel,
     source: "stored",
     ...(record.type === "syc-openai-compatible"

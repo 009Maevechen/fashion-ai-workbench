@@ -19,16 +19,12 @@ import ClearAssetsButton from "./ClearAssetsButton";
 import ClearResultsButton from "./ClearResultsButton";
 import { hasClearableSourceAssets } from "@/lib/asset-cleanup";
 import { hasWorkflowResults } from "@/lib/result-cleanup";
-import { buildProductProtectionPrompt } from "@/lib/product-structure";
 import {
   TRYON_MODE_OPTIONS,
-  TRYON_PRODUCT_TYPE_OPTIONS,
   TRYON_PROTECTION_LABELS,
-  TRYON_PROTECTION_OPTIONS,
 } from "@/lib/tryon-options";
 import { canConfirmTryonSelection } from "@/lib/tryon-confirmation";
 import { useProjectDraftAutosave } from "./useProjectDraftAutosave";
-import { composeTryonDetailRequirements } from "@/lib/tryon-detail-requirements";
 import { GARMENT_DETAIL_NOTE_MAX_LENGTH } from "@/lib/garment-detail-note";
 import { thumbnailUrl } from "@/lib/image-url";
 import type { Job } from "@/lib/db";
@@ -39,6 +35,7 @@ import { projectStepHref } from "@/lib/project-navigation";
 import { modelAccessLabel } from "@/lib/ai/provider-model-status";
 import SheinPoseSkill from "@/components/SheinPoseSkill";
 import { DEFAULT_FASHN_TRYON_MODEL, fashnCreditsPerImage } from "@/lib/ai/provider-contracts";
+import { confirmedGarmentCurrent, confirmedGarmentFacts, confirmedGarmentUsesCurrentPhoto, requireConfirmedGarment } from "@/lib/confirmed-garment";
 
 const DETAILS =
   "保持服装领口、袖口、肩部、下摆、纽扣数量、印花位置、白色包边、面料纹理和服装长度，不得增加或删除口袋、腰带、纽扣、印花或装饰。";
@@ -91,7 +88,9 @@ export default function TryonPanel({
   saveProject,
   post,
   confirmFlow,
-}: PanelProps & { historyJobs: Job[] }) {
+  autoTryon,
+  autoTryonPending,
+}: PanelProps & { historyJobs: Job[]; autoTryon: (sourceImage?: string) => Promise<void>; autoTryonPending: boolean }) {
   const saved = p.settings.tryon;
   const [garment, setGarment] = useState<LocalAsset>({
     url: p.assets.garmentImage,
@@ -112,13 +111,13 @@ export default function TryonPanel({
       status: url ? "saved" : "idle",
     });
   }, [p.assets.modelImage, p.assets.modelReferenceImage]);
-  const [description, setDescription] = useState(
+  const [description] = useState(
     saved?.garmentDescription || "",
   );
-  const [productType, setProductType] = useState<ProductType | "">(
+  const [productType] = useState<ProductType | "">(
     saved?.productType || p.productType || "",
   );
-  const [extra, setExtra] = useState(() => {
+  const [extra] = useState(() => {
     const value =
       saved?.extraRequirements ||
       (saved?.detailRequirements && saved.detailRequirements.length <= 800
@@ -143,7 +142,7 @@ export default function TryonPanel({
   const [candidateSlot, setCandidateSlot] = useState(
     saved?.activeCandidateSlot || 1,
   );
-  const [protectedItems, setProtected] = useState(
+  const [protectedItems] = useState(
     saved?.protectedItems?.length
       ? saved.protectedItems
       : [
@@ -175,14 +174,6 @@ export default function TryonPanel({
   const [detailLock, setDetailLock] = useState<GarmentDetailLock | null>(
     p.garmentDetailLock || null,
   );
-  const pendingAiDetailCount = TRYON_DETAIL_ASSET_KEYS.filter((key) => {
-    const evidence = p.assetEvidence?.[key];
-    return Boolean(
-      p.assets[key] &&
-        evidence?.source === "ai_crop" &&
-        !evidence.confirmed,
-    );
-  }).length;
   const route = modelRouting.tryon,
     routed = route.primary.source === "stored";
   const standardProvider = routed
@@ -234,13 +225,8 @@ export default function TryonPanel({
       ].filter(Boolean),
     ),
   ] as string[];
-  const structurePrompt = buildProductProtectionPrompt(
-      productType || p.productType,
-      p.profile,
-    ),
-    missing = [!garment.url && "服装产品图", !model.url && "模特参考图"].filter(
-      Boolean,
-    ) as string[];
+  const missing = [!garment.url && "服装产品图", !model.url && "模特参考图"].filter(Boolean) as string[];
+  const confirmedReady = confirmedGarmentCurrent(p);
   // 产品图含多件/多色且还没框选，或上次换装因此被停止：框选卡片需要高亮提醒。
   const needsGarmentCrop =
     !garmentCropUrl &&
@@ -307,7 +293,7 @@ export default function TryonPanel({
           ...saved,
           mode,
           candidateCount: count,
-          productType: productType || p.productType,
+          productType: p.confirmedGarmentSpec?.productType || productType || p.productType,
           garmentDescription: description,
           detailRequirements: extra,
           extraRequirements: extra,
@@ -330,6 +316,7 @@ export default function TryonPanel({
       faceSlots,
       mode,
       p.productType,
+      p.confirmedGarmentSpec?.productType,
       p.settings,
       productType,
       protectedItems,
@@ -347,6 +334,7 @@ export default function TryonPanel({
   ) {
     setter({ ...asset, status: "uploading" });
     try {
+      if (key === "garmentImage") await saveSettings();
       const url = await persistAsset(asset.file, key, name);
       setter({ ...asset, url, file: undefined, status: "saved" });
       if (key === "garmentImage") {
@@ -354,9 +342,6 @@ export default function TryonPanel({
         setGarmentCropUrl("");
         setGarmentCropRegion(undefined);
         setGarmentCropDraft(undefined);
-        await fetch(`/api/projects/${p.id}/tryon-garment-crop`, {
-          method: "DELETE",
-        });
       }
       return url;
     } catch (error) {
@@ -381,8 +366,7 @@ export default function TryonPanel({
     await refreshProject();
   }
   async function saveSettings() {
-    if (!productType) throw new Error("请先选择服装类型");
-    await saveProject({ productType, ...draftSettings });
+    await saveProject(draftSettings);
   }
   async function clearAllAssets() {
     await clearSourceAssets();
@@ -401,6 +385,7 @@ export default function TryonPanel({
     setGarmentCropRegion(result.region);
     setGarmentCropOpen(false);
     setDetailLock(null);
+    if (needsGarmentCrop || p.status === "新产品图待识别") await autoTryon(result.url);
   }
   async function saveDetailCrop() {
     if (!detailCropKey || !detailCropDraft)
@@ -446,22 +431,17 @@ export default function TryonPanel({
     modelPreference: "primary" | "fallback" = "primary",
     acceptedErasedImage?: string,
   ) {
-    if (!productType) throw new Error("请先选择服装类型");
+    const spec = requireConfirmedGarment(p);
     if (!garment.url || !model.url)
       throw new Error("两张图片必须保存成功后才能生成");
     await saveSettings();
     await post("/api/tryon", {
       projectId: p.id,
-      productType,
+      productType: spec.productType,
       garmentImage: garmentCropUrl || garment.url,
       modelImage: model.url,
-      garmentDescription: description,
-      detailRequirements: composeTryonDetailRequirements(
-        structurePrompt,
-        `${protectedItems.join("；")}。${garmentCropUrl ? "只使用用户框选的整套服装区域" : ""}`,
-        extra,
-      ),
-      extraRequirements: extra,
+      garmentDescription: "",
+      detailRequirements: "使用本商品唯一确认资料",
       face,
       eraseOriginalGarment,
       ...(acceptedErasedImage ? { acceptedErasedImage } : {}),
@@ -511,29 +491,18 @@ export default function TryonPanel({
               />
             </div>
           </div>
-          <label className="field">
-            <b>第一步：先选择服装类型</b>
-            <select
-              value={productType}
-              onChange={(e) => setProductType(e.target.value as ProductType)}
-              required
-            >
-              <option value="" disabled>
-                请选择服装类型
-              </option>
-              {TRYON_PRODUCT_TYPE_OPTIONS.map((option) => (
-                <option key={option.id} value={option.value}>
-                  {option.label}
-                </option>
-              ))}
-            </select>
-            <small>生成时将严格按照所选服装类目处理。</small>
-          </label>
+          <section className="notice confirmed-spec-summary">
+            <b>{confirmedReady ? p.confirmedGarmentSpec?.origin === "new_photo" ? "按新产品图识别的服装资料" : `服装确认资料 · 第${p.confirmedGarmentSpec?.revision}版` : "当前产品图待识别或确认"}</b>
+            {confirmedReady && p.confirmedGarmentSpec ? <ul>{confirmedGarmentFacts(p.confirmedGarmentSpec).map(line => <li key={line}>{line}</li>)}</ul> : <p>{p.confirmedGarmentSpec ? "产品图或选定特写已变化，需要重新确认。" : "先核对一份正式资料，换装和质检都会使用它。"}</p>}
+            {!confirmedGarmentUsesCurrentPhoto(p) && garment.url && !needsGarmentCrop && <button type="button" className="secondary" disabled={busy} onClick={()=>run(()=>autoTryon())}>按当前产品图重新识别并换装</button>}
+            <Link className="text-button" href={projectStepHref(p.id, 1)}>去商品资料{confirmedReady ? "修改" : "确认"}</Link>
+          </section>
           <div className="upload-pair">
             <AssetUploadCard
               label="服装产品图"
-              description="上传真实服装产品图"
+              description="上传后自动识别新图；已有模特图时自动开始换装。"
               value={garment}
+              disabled={autoTryonPending}
               onChange={(a) =>
                 run(() => saveAsset(a, "garmentImage", "garment", setGarment))
               }
@@ -586,7 +555,7 @@ export default function TryonPanel({
             <button
               type="button"
               className={garmentCropUrl ? "secondary tryon-garment-crop-button" : "primary tryon-garment-crop-button"}
-              disabled={!garment.url || busy}
+              disabled={!garment.url || busy || autoTryonPending}
               title={garment.url ? undefined : "请先上传服装产品图"}
               onClick={() => {
                 setGarmentCropDraft(garmentCropRegion);
@@ -659,64 +628,11 @@ export default function TryonPanel({
             persistAsset={persistAsset}
             onProjectChanged={refreshProject}
           />
-          <section
-            className="tryon-garment-crop-control"
-            aria-label="服装细节锁定层"
-          >
-            <div className="panel-head">
-              <div>
-                <h3>服装细节锁定层</h3>
-                <small>
-                  生成前会自动读取产品主图及纽扣、口袋、面料、印花、领口、袖口、下摆、车线特写，逐项锁定结构。
-                </small>
-                <small>
-                  还原细节建议补充同一件、同一颜色款的清晰特写，并在“商品资料 → 图片素材”确认。放大模糊主图不会增加真实细节。
-                </small>
-              </div>
-              <button
-                type="button"
-                className="secondary"
-                disabled={!garment.url || busy}
-                onClick={() => run(refreshDetailLock)}
-              >
-                {detailLock ? "重新识别细节锁" : "识别并锁定细节"}
-              </button>
-            </div>
-            {pendingAiDetailCount > 0 && (
-              <div className="notice warning">
-                <b>{pendingAiDetailCount} 张 AI 识别细节图尚未确认。</b>{" "}
-                为防止识别结果变成无效摆设，换装会在生成前停止；请逐张确认、重新框选或删除后再生成。{" "}
-                <Link className="text-button" href={projectStepHref(p.id, 1)}>
-                  去商品资料确认
-                </Link>
-              </div>
-            )}
-            {detailLock ? (
-              <div
-                className={`notice ${detailLock.status === "needs_review" ? "warning" : ""}`}
-              >
-                <b>
-                  {detailLock.status === "locked"
-                    ? "细节锁已建立"
-                    : "细节锁已建立，部分项目需人工确认"}
-                </b>{" "}
-                · 已锁定{" "}
-                {
-                  Object.values(detailLock.fields).filter(
-                    (field) => field.visibility === "visible" && field.confidence >= 0.7,
-                  ).length
-                }{" "}
-                项 · 细节参考 {detailLock.detailReferences.length} 张
-                {detailLock.model
-                  ? ` · ${detailLock.model}`
-                  : " · 人工确认资料"}
-              </div>
-            ) : (
-              <div className="notice">
-                尚未建立；点击开始换装时服务端会先自动建立，失败时不会调用生图模型。
-              </div>
-            )}
-          </section>
+          <details className="studio-disclosure"><summary>AI细节识别草稿 · 仅供参考</summary>
+            <p>可继续识别图片辅助核对。识别结果不会自动覆盖正式资料，也不会叠加进新换装。</p>
+            <button type="button" className="secondary" disabled={!garment.url || busy} onClick={() => run(refreshDetailLock)}>识别草稿</button>
+            {detailLock && <p>已识别 {Object.values(detailLock.fields).filter(field => field.visibility === "visible").length} 项，请在商品资料核对后填入正式版本。</p>}
+          </details>
           {detailCropKey && garment.url && (
             <div className="reference-crop-dialog-backdrop">
               <section
@@ -908,32 +824,8 @@ export default function TryonPanel({
               开始换装前还需要保存：{missing.join("、")}。
             </div>
           )}
-          <details className="studio-disclosure"><summary><b>服装描述与细节要求</b><span>编辑说明</span></summary>
-          <label className="field">
-            服装描述
-            <textarea
-              maxLength={500}
-              value={description}
-              onChange={(e) => setDescription(e.target.value)}
-            />
-            <span className="field-count">{description.length}/500</span>
-          </label>
-          <label className="field tryon-detail-field">
-            重点细节要求
-            <small>
-              产品图识别出的版型、面料、纹理、领口、袖口、包边、拼接、色块和装饰会由服务端自动叠加；这里可继续补充或修正。
-            </small>
-            <textarea
-              maxLength={800}
-              value={extra}
-              onChange={(e) => setExtra(e.target.value)}
-            />
-            <span className="field-count">{extra.length}/800</span>
-          </label>
-          <button className="secondary" onClick={() => run(saveSettings)}>
-            保存换装设置
-          </button>
-          </details>
+          {(description || extra) && <details className="studio-disclosure"><summary>历史换装说明 · 新任务不采用</summary><p>{description}</p><p>{extra}</p></details>}
+
         </section>
         <section className="card workbench-panel tryon-results-panel">
           <div className="panel-head">
@@ -1199,7 +1091,7 @@ export default function TryonPanel({
                           <button
                             type="button"
                             className="secondary"
-                            disabled={busy || !garment.url || !model.url}
+                            disabled={busy || !confirmedReady || !garment.url || !model.url}
                             onClick={() => run(() => start(undefined, "primary", item.url))}
                           >
                             用这张换装
@@ -1209,33 +1101,6 @@ export default function TryonPanel({
                     </div>
                   </div>
                 )}
-                <details className="tryon-setting-group studio-disclosure"><summary><b>细节保护</b><span>{protectedItems.length} 项 · 展开</span></summary>
-                  <div className="protection-grid">
-                    {TRYON_PROTECTION_OPTIONS.map((option) => (
-                      <label
-                        className="check-item"
-                        key={`tryon-protection-${option.id}`}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={protectedItems.includes(option.label)}
-                          onChange={() =>
-                            setProtected((value) =>
-                              value.includes(option.label)
-                                ? value.filter((item) => item !== option.label)
-                                : [...value, option.label],
-                            )
-                          }
-                        />
-                        {option.label}
-                      </label>
-                    ))}
-                  </div>
-                  <details className="structure-prompt-preview">
-                    <summary>查看自动组成的商品结构保护提示</summary>
-                    <pre>{structurePrompt}</pre>
-                  </details>
-                </details>
                 <details className="tryon-setting-group studio-disclosure"><summary><b>模型与费用</b><span>查看详情</span></summary>
                   <div className="model-card">
                     <div className="model-row">
@@ -1281,19 +1146,20 @@ export default function TryonPanel({
                     <button
                       className="primary"
                       disabled={
-                        busy ||
-                        !productType ||
+                        busy || autoTryonPending ||
+                        !confirmedReady ||
                         !garment.url ||
                         !model.url ||
                         !configured
                       }
                       onClick={() => run(() => start())}
                     >
-                      {busy ? busyLabel : "▷ 开始换装"}
+                      {busy || autoTryonPending ? busyLabel : "▷ 开始换装"}
                     </button>
                     <GenerationControls
                       workflow="tryon"
                       jobs={historyJobs}
+                      pending={autoTryonPending}
                       cancelGeneration={cancelGeneration}
                       clearWorkflowErrors={clearWorkflowErrors}
                       run={run}

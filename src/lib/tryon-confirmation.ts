@@ -16,6 +16,7 @@ export function canManuallyConfirmJob(job:Job|undefined,image?:string){
     &&(!image||job.outputImages.includes(image))
     &&MANUALLY_REVIEWABLE_STATUSES.has(job.status)
     &&job.dependencyStatus!=="stale"
+    &&!(resultWorkflow(job)==="pose"&&job.poseDuplicateOfSlot)
   );
 }
 
