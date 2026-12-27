@@ -27,7 +27,7 @@ type EnvironmentStatus = {
   custom: boolean;
 };
 type CatalogItem = {
-  id: keyof EnvironmentStatus | "generic" | "deepseek" | "xiaomi";
+  id: keyof EnvironmentStatus | "generic" | "deepseek" | "xiaomi" | "gemini" | "dashscope";
   label: string;
   types: ApiProviderType[];
   newType: ApiProviderType;
@@ -53,6 +53,8 @@ const TYPE_LABEL: Record<ApiProviderType, string> = {
   fashn: "FASHN",
   bfl: "BFL / FLUX",
   volcengine: "火山方舟",
+  gemini: "Google Gemini (Nano Banana)",
+  dashscope: "阿里云百炼 (千问)",
   flux: "FLUX兼容接口",
   custom: "自定义兼容接口",
   deepseek: "DeepSeek 文本模型",
@@ -105,6 +107,28 @@ const PROVIDER_FORM_META: Record<
     defaultModel: "doubao-seedream-5-0-pro-260628",
     help: "适合火山方舟 Seedream 5.0 Pro。无输入图时执行文生图；有输入图时用于换装、姿势和复色多图编辑。模型栏也可填写控制台创建的推理接入点 ID（ep-…）。",
   },
+  gemini: {
+    baseUrlLabel: "Gemini API Base URL",
+    baseUrlPlaceholder: "https://generativelanguage.googleapis.com/v1beta",
+    keyLabel: "Gemini API Key",
+    keyPlaceholder: "在 Google AI Studio 创建的 AIza… 密钥",
+    modelLabel: "Nano Banana 模型 ID",
+    modelPlaceholder: "gemini-nano-banana-2.1 或 gemini-3-pro-image",
+    defaultBaseUrl: "https://generativelanguage.googleapis.com/v1beta",
+    defaultModel: "gemini-nano-banana-2.1",
+    help: "适合 Google Gemini Nano Banana 2.1（gemini-nano-banana-2.1）及 Nano Banana Pro（gemini-3-pro-image）。支持最多 14 张参考图融合、1K/2K/4K 输出，走 Interactions API 单次提交。",
+  },
+  dashscope: {
+    baseUrlLabel: "阿里云百炼 API Base URL",
+    baseUrlPlaceholder: "https://dashscope.aliyuncs.com/api/v1",
+    keyLabel: "阿里云百炼 API Key",
+    keyPlaceholder: "sk-…（百炼控制台签发的 DASHSCOPE_API_KEY）",
+    modelLabel: "千问图像模型 ID",
+    modelPlaceholder: "qwen-image-2.1-turbo 或 qwen-image-3.0",
+    defaultBaseUrl: "https://dashscope.aliyuncs.com/api/v1",
+    defaultModel: "qwen-image-2.1-turbo",
+    help: "适合阿里云百炼千问图像编辑模型（推荐 qwen-image-2.1-turbo，约 ¥0.10/张，支持最多 10 张参考图融合；也可切换 qwen-image-3.0 / qwen-image-3.0-pro）。国内直连稳定且默认关闭水印。",
+  },
   bfl: {
     baseUrlLabel: "BFL API Base URL",
     baseUrlPlaceholder: "https://api.bfl.ai",
@@ -125,7 +149,7 @@ const PROVIDER_FORM_META: Record<
     modelPlaceholder: "tryon-max",
     defaultBaseUrl: "https://api.fashn.ai/v1",
     defaultModel: "tryon-max",
-    help: "FASHN 专用服装模型。服装换装调用这里填写的试衣模型（默认 tryon-max；也可填 tryon-v1.6，每张 1 积分但清晰度较低）；三种姿势把服装直接穿到每张姿势参考图上（姿势和景别完全跟随参考图）；服装复色和局部重绘自动改用 FASHN Edit。工作台使用 /run 提交任务并通过 /status 查询结果。",
+    help: "FASHN 专用服装模型。服装换装调用这里填写的试衣模型（默认 tryon-max；也可填 tryon-v1.6，每张 1 积分但清晰度较低）；三种姿势把服装直接穿到每张姿势参考图上（姿势和景别完全跟随参考图）；服装复色自动改用 FASHN Edit。工作台使用 /run 提交任务并通过 /status 查询结果。",
   },
   flux: {
     baseUrlLabel: "FLUX 兼容 API 根地址",
@@ -190,7 +214,7 @@ const CATALOG: CatalogItem[] = [
     model: "FASHN Try-On Max",
     defaultModel: "tryon-max",
     baseUrl: "https://api.fashn.ai/v1",
-    description: "服装换装与三种姿势用 Try-On Max（三姿势直接穿到姿势参考图上）；服装复色和局部重绘用 FASHN Edit",
+    description: "服装换装与三种姿势用 Try-On Max（三姿势直接穿到姿势参考图上）；服装复色用 FASHN Edit",
   },
   {
     id: "volcengine",
@@ -201,6 +225,26 @@ const CATALOG: CatalogItem[] = [
     defaultModel: "doubao-seedream-5-0-pro-260628",
     baseUrl: "https://ark.cn-beijing.volces.com/api/v3",
     description: "支持文生图，以及换装、姿势和复色多图编辑",
+  },
+  {
+    id: "gemini",
+    label: "香蕉 Nano Banana API",
+    types: ["gemini"],
+    newType: "gemini",
+    model: "Nano Banana 2.1",
+    defaultModel: "gemini-nano-banana-2.1",
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+    description: "Google Gemini Nano Banana 2.1 多图参考换装、三姿势与复色",
+  },
+  {
+    id: "dashscope",
+    label: "千问 Qwen 图像 API",
+    types: ["dashscope"],
+    newType: "dashscope",
+    model: "Qwen 2.1 Turbo",
+    defaultModel: "qwen-image-2.1-turbo",
+    baseUrl: "https://dashscope.aliyuncs.com/api/v1",
+    description: "阿里云百炼千问图像编辑（高性价比批量复色与多图换装，国内直连）",
   },
   {
     id: "flux",
@@ -314,14 +358,20 @@ export default function ProviderSettingsManager({
   const activeEnvironmentConfigured =
     activeCatalog.id === "generic" ||
     activeCatalog.id === "deepseek" ||
-    activeCatalog.id === "xiaomi"
+    activeCatalog.id === "xiaomi" ||
+    activeCatalog.id === "gemini" ||
+    activeCatalog.id === "dashscope"
       ? false
       : environmentStatus[activeCatalog.id];
   const activePageConfigured = catalogProviders.some(
     (provider) => provider.enabled && provider.hasApiKey,
   );
   const environmentConfigured = (id: CatalogItem["id"]) =>
-    id === "generic" || id === "deepseek" || id === "xiaomi"
+    id === "generic" ||
+    id === "deepseek" ||
+    id === "xiaomi" ||
+    id === "gemini" ||
+    id === "dashscope"
       ? false
       : environmentStatus[id];
 
@@ -509,8 +559,12 @@ export default function ProviderSettingsManager({
       }
       if (data.imageUrl) setTestImage(data.imageUrl);
       setMessage(data.message);
+      window.dispatchEvent(new Event("workbench:model-status-changed"));
+      window.dispatchEvent(new Event("workbench:model-settings-changed"));
     } catch (e) {
       await reload();
+      window.dispatchEvent(new Event("workbench:model-status-changed"));
+      window.dispatchEvent(new Event("workbench:model-settings-changed"));
       setError(e instanceof Error ? e.message : "测试失败");
     } finally {
       setBusy("");

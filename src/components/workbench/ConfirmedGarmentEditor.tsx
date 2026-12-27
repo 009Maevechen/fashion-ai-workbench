@@ -60,17 +60,20 @@ export default function ConfirmedGarmentEditor({ project: savedProject, onSaved,
           crop: selection,
         }),
       });
-      const result = await response.json() as { details?: GarmentAiDetails; project?: Project; error?: string };
+      const result = await response.json() as { details?: GarmentAiDetails; project?: Project; elapsedMs?: number; cached?: boolean; error?: string };
       if (!response.ok || !result.details) throw new Error(result.error || "服装产品详情识别失败");
       const evidenceProject = result.project || project;
       const patch = mergeGarmentAiDetails(draft, result.details, !typeEdited &&
         !confirmedGarmentUsesCurrentPhoto(evidenceProject) && !project.garmentProfile?.classificationConfirmed);
       if (result.project) { setProjectWithCrops(result.project); setMainCrop(undefined); setChanged(true); }
+      const timeHint = typeof result.elapsedMs === "number"
+        ? result.cached ? "（命中缓存）" : `（耗时 ${(result.elapsedMs / 1000).toFixed(1)} 秒）`
+        : "";
       if (Object.keys(patch).length) {
         set(patch);
-        setRecognitionNotice({ text: `AI 已补填 ${Object.keys(patch).length} 项草稿。请核对后确认保存。` });
+        setRecognitionNotice({ text: `AI 已精准补填 ${Object.keys(patch).length} 项资料${timeHint}，请核对后确认保存。` });
       } else {
-        setRecognitionNotice({ text: "识别完成，没有新的空白项可补填。" });
+        setRecognitionNotice({ text: `识别完成${timeHint}，没有新的空白项可补填。` });
       }
     } catch (error) {
       const text = error instanceof Error ? error.message : "服装产品详情识别失败";

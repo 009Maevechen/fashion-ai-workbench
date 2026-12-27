@@ -1,9 +1,8 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { analyzeGarmentDesign } from "@/lib/ai/garment-detail-lock";
+import { analyzeConfirmedGarmentFast } from "@/lib/ai/confirmed-garment-fast";
 import { getProject, updateProjectWith } from "@/lib/db";
 import { confirmedGarmentInputSchema, confirmedGarmentSource, confirmedGarmentSourceSignature, confirmGarmentForProject, normalizeGarmentAiDetails, validateConfirmedGarment } from "@/lib/confirmed-garment";
-import { garmentDetailsFromAnalysis } from "@/lib/product-photo-replacement";
 import { localImage, moveFileToTrash, saveOutput } from "@/lib/ai/storage";
 import { rotateAndExtract, rotatedDimensions } from "@/lib/image-limits";
 import { imageSourceVersions } from "@/lib/image-sources";
@@ -45,12 +44,24 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
       unsavedCrop = await saveOutput(project.sku, "source", "confirmed-garment-crop.jpg", buffer);
     }
     const source = unsavedCrop || confirmedGarmentSource(project)!;
-    const assets = Object.fromEntries(detailKeys.map(key => [key, project.assets[key]]));
-    const analysis = await analyzeGarmentDesign({
-      ...project, assets, assetEvidence: undefined, profile: undefined, garmentDetailLock: undefined,
-    }, source, true);
-    if (analysis.hasMultipleGarments) throw new Error("图片有多件服装或多个颜色，请只框选本次需要的一件完整服装");
-    const details = normalizeGarmentAiDetails(garmentDetailsFromAnalysis(analysis));
+    const detailImages = detailKeys
+      .map((key) => ({
+        key,
+        url: project.assets[key] || "",
+        note: project.assetEvidence?.[key]?.note,
+      }))
+      .filter((item) => Boolean(item.url));
+    const effectiveSignature = confirmedGarmentSourceSignature(
+      { assets: unsavedCrop ? { ...project.assets, garmentCropImage: unsavedCrop } : project.assets },
+      detailKeys,
+    );
+    const recognition = await analyzeConfirmedGarmentFast({
+      primaryImage: source,
+      detailImages,
+      sourceSignature: effectiveSignature,
+    });
+    if (recognition.needsManualCrop) throw new Error("图片有多套完全不同的服装，请先框选本次需要的一件完整服装");
+    const details = normalizeGarmentAiDetails(recognition.details);
     if (!Object.values(details).some(value => value !== undefined && value !== ""))
       throw new Error("这张图还看不清可填写的服装细节，请框选更清晰的单件服装或选用特写");
     const updated = await updateProjectWith(id, current => {
@@ -64,7 +75,12 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     });
     const savedCrop = Boolean(unsavedCrop);
     unsavedCrop = undefined;
-    return NextResponse.json({ details, ...(savedCrop ? { project: updated } : {}) });
+    return NextResponse.json({
+      details,
+      elapsedMs: recognition.elapsedMs,
+      cached: recognition.cached,
+      ...(savedCrop ? { project: updated } : {}),
+    });
   } catch (error) {
     if (unsavedCrop) await moveFileToTrash(unsavedCrop, id).catch(() => {});
     return NextResponse.json({ error: error instanceof Error ? error.message : "服装产品详情识别失败" }, { status: 400 });

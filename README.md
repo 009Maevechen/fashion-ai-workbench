@@ -1,22 +1,25 @@
-# 跨境电商服装 AI 美工工作台
+# 跨境视觉服务系统
 
-[下载 Windows / macOS 安装包](https://github.com/009Maevechen/fashion-ai-workbench/releases/latest) · [V081 发布说明与修改记录](docs/releases/V081.md) · [完整版本清单](docs/工作台版本清单.md)
-
-Next.js 全栈工作台，支持商品项目、真实换装、三姿势生成、逐图复色、人工确认、历史记录和持久化下载。
+从 AI服装工作台 V081（1.81.0，源代码提交 ccec22d）独立复制，保留现有全部功能，作为后续升级的基础。新工作台使用空白数据；原项目没有修改。
 
 ## 启动
 
-复制 `.env.example` 为 `.env.local` 并填写需要的服务端密钥，然后运行：
-
 ```bash
-pnpm install
 pnpm dev
 ```
 
-项目数据保存在 `data/store.json`，上传和生成图片保存在 `outputs/`。两者默认不提交 Git。
+访问 http://127.0.0.1:3100/workbench。也可以双击「启动跨境视觉服务系统.command」：直接运行已构建版本，服务就绪后自动打开页面；如果系统已经启动，则直接打开现有页面。启动窗口需要保持开启，退出时按 Ctrl+C。原工作台使用的 3000 端口不受影响；新启动脚本不会关闭其他项目的服务。
 
-可在“API与模型设置”页面新增 OpenAI 兼容中转站、FASHN、BFL、火山方舟、FLUX 或自定义兼容提供商，并分别为换装、三姿势、复色绑定主模型和备用模型。火山方舟默认使用 `doubao-seedream-5-0-pro-260628`，支持无参考图文生图和工作台多图编辑；开发环境会优先使用项目 `.venv` 内的官方 Ark Python SDK，SDK 不可用时由同一服务端适配层安全回退到 Ark REST 接口。所有在页面填写的 API Key 统一加密保存在当前 Windows 用户的 `%APPDATA%\\AI服装工作台\\data\\model-settings.json`，解密钥匙由 Windows 安全存储保护；浏览器、LocalStorage 和日志只会收到或记录掩码。未设置页面绑定时，工作台继续使用 `.env.local` 中的原有 Provider 配置。
+依赖已经独立安装。如需重新安装，运行 `pnpm install`。检查命令为 `pnpm typecheck`、`pnpm lint`、`pnpm build`；构建后用 `pnpm start` 启动。
 
-火山方舟开发环境依赖记录在 `requirements-ark.txt`，安装或升级命令为 `pip install --upgrade "volcengine-python-sdk[ark]"`。API Key 只配置到工作台加密设置或服务端 `ARK_API_KEY` 环境变量，不要写入源码。
+## 独立数据
 
-未配置 Provider 时，界面会显示明确配置错误，不会返回原图或测试图。
+- macOS：`~/Library/Application Support/跨境视觉服务系统/`
+- Windows：`%APPDATA%\跨境视觉服务系统\`
+- Linux：`~/.cross-border-visual-service-system/`
+
+商品项目、任务历史、API 设置、过程图片和保存目录均使用新工作台的独立数据目录。桌面安装版图片默认保存在系统「图片/跨境视觉服务系统」中。未导入旧工作台的业务数据、密钥或旧安装包。
+
+首次生成前，在「API与模型设置」配置服务端提供商和模型，也可参考 `.env.example` 创建自己的 `.env.local`。第三方 API 仅由服务端调用。没有配置时会显示真实错误，不会返回原图或测试图。
+
+项目保留旧版本文档作为来源记录。后续升级只修改本目录。

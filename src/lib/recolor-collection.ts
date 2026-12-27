@@ -72,9 +72,13 @@ export function confirmableRecolorImagesForColor(color:TargetColor,jobs:Job[]){
 }
 
 export function displayRecolorResultForSlot(color:TargetColor,jobs:Job[],slot:number){
-  const persistedUrl=color.poseResults?.[slot-1]||"";
+  const confirmedUrl=confirmedColorResults(color)[slot-1]||"";
+  const persistedUrl=color.poseResults?.[slot-1]||confirmedUrl;
   const allMatching=jobs
-    .filter(job=>resultWorkflow(job)==="recolor"&&jobInRecolorRound(job,color.recolorRoundId)&&job.targetColorId===color.id&&job.slot===slot)
+    .filter(job=>resultWorkflow(job)==="recolor"&&job.targetColorId===color.id&&job.slot===slot&&(
+      jobInRecolorRound(job,color.recolorRoundId)||
+      (Boolean(persistedUrl)&&job.workflow==="inpaint"&&job.outputImages.includes(persistedUrl))
+    ))
     .sort((a,b)=>b.startedAt.localeCompare(a.startedAt));
   const current=allMatching.filter(job=>!color.generationStartedAt||job.startedAt>=color.generationStartedAt);
   const persistedJob=persistedUrl
@@ -84,7 +88,7 @@ export function displayRecolorResultForSlot(color:TargetColor,jobs:Job[],slot:nu
   const job=persistedJob||successfulJob||current[0];
   // 旧版曾把中间失败槽位过滤掉，导致 poseResults 下标前移。只有持久化 URL
   // 确实属于当前槽位时才采用，禁止把姿势2的图片显示到姿势1。
-  return {job,url:persistedJob?persistedUrl:successfulJob?.outputImages[0]||""};
+  return {job,url:persistedJob?persistedUrl:(confirmedUrl||successfulJob?.outputImages[0]||"")};
 }
 
 export function recolorColorsWithSavedJobs(project:Project,jobs:Job[]){

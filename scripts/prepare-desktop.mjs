@@ -2,6 +2,8 @@ import fs from "node:fs/promises";
 import path from "node:path";
 
 const root=process.cwd(),source=path.join(root,".next","standalone"),target=path.join(root,"desktop-runtime");
+const targetPlatform=(process.env.TARGET_PLATFORM||process.env.npm_config_target_platform||process.platform).trim();
+const targetArch=(process.env.TARGET_ARCH||process.env.npm_config_target_arch||process.arch).trim();
 const packageInfo=await readJson(path.join(root,"package.json"));
 const release=await readJson(path.join(root,"release.json"));
 if(packageInfo.version!==release.appVersion)throw new Error(`版本配置不一致：package.json=${packageInfo.version}，release.json=${release.appVersion}`);
@@ -15,11 +17,30 @@ const excludedStandaloneRoots=new Set(["desktop-runtime","out",".next-build","ou
 // package release and may block forever while macOS tries to hydrate them.
 // Package only canonical dependency files; user data and source assets live
 // outside this runtime directory and are not affected.
+function isUnusedOnnxRuntimeBinary(segments){
+  const ortIndex=segments.indexOf("onnxruntime-node");
+  if(ortIndex===-1)return false;
+  if(segments[ortIndex+1]!=="bin")return false;
+  const napiSegment=segments[ortIndex+2];
+  if(!napiSegment||!napiSegment.startsWith("napi-"))return false;
+  const platformSegment=segments[ortIndex+3];
+  if(platformSegment&&platformSegment!==targetPlatform)return true;
+  const archSegment=segments[ortIndex+4];
+  if(archSegment&&archSegment!==targetArch)return true;
+  return false;
+}
 function includeCanonicalRuntimeFile(sourcePath){
   // CLI wrappers are not server dependencies. Node's copy operation can turn
   // their relative symlinks into absolute links back to the development tree,
   // which makes a macOS app bundle fail signature verification.
-  return !path.relative(root,sourcePath).split(path.sep).some(segment=>segment===".bin"||/ \d+(?:\.|$)/.test(segment));
+  const segments=path.relative(root,sourcePath).split(path.sep);
+  if(segments.some(segment=>segment===".bin"||/ \d+(?:\.|$)/.test(segment)))return false;
+  if(isUnusedOnnxRuntimeBinary(segments))return false;
+  if(segments.includes("node_modules")){
+    const baseName=segments[segments.length-1]||"";
+    if(baseName.endsWith(".map")||baseName.endsWith(".d.ts")||baseName.endsWith(".d.mts")||baseName.endsWith(".d.cts"))return false;
+  }
+  return true;
 }
 function includeStandaloneRuntime(sourcePath){
   const relative=path.relative(source,sourcePath);
@@ -58,7 +79,7 @@ async function copyRuntimePackage(packageName,copied=new Set()){
 }
 async function ensureImageRuntimePackages(){
   const copied=new Set();
-  for(const packageName of ["sharp","heic-convert","libheif-js"]){
+  for(const packageName of ["sharp","heic-convert","libheif-js","onnxruntime-node"]){
     await copyRuntimePackage(packageName,copied);
   }
 }

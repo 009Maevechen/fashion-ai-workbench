@@ -15,6 +15,7 @@ export async function runPoseAnalysisBatch(
   options: {
     model: string;
     providerId: string;
+    imageHashes?: Array<string | undefined>;
     previous?: PoseReferenceAnalysis[];
     onProgress?: (analyses: PoseReferenceAnalysis[]) => Promise<void>;
   },
@@ -22,12 +23,29 @@ export async function runPoseAnalysisBatch(
   const completed: PoseReferenceAnalysis[] = [];
   for (const [index, image] of images.entries()) {
     try {
-      const cached = options.previous?.find((item) =>
-        item.referenceImage === image && item.analysisVersion === POSE_ANALYSIS_VERSION
-        && item.recognitionModel === options.model && item.recognitionProviderId === options.providerId);
-      if (cached) { completed.push(cached); continue; }
+      const currentHash = options.imageHashes?.[index];
+      const cached = options.previous?.find((item) => {
+        const sameImage =
+          item.referenceImage === image ||
+          Boolean(currentHash && item.referenceImageHash && item.referenceImageHash === currentHash);
+        return (
+          sameImage &&
+          item.analysisVersion === POSE_ANALYSIS_VERSION &&
+          item.recognitionModel === options.model &&
+          item.recognitionProviderId === options.providerId
+        );
+      });
+      if (cached) {
+        completed.push(cached.referenceImage === image ? cached : { ...cached, referenceImage: image });
+        continue;
+      }
       const result = await analyze(image, index);
-      const next = { ...result, recognitionModel: options.model, recognitionProviderId: options.providerId };
+      const next: PoseReferenceAnalysis = {
+        ...result,
+        ...(currentHash ? { referenceImageHash: currentHash } : {}),
+        recognitionModel: options.model,
+        recognitionProviderId: options.providerId,
+      };
       completed.push(next);
       await options.onProgress?.([...completed]);
     } catch (error) {

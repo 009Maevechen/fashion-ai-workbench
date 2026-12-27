@@ -83,8 +83,9 @@ export function recolorPrompt(
   productType?: ProductType,
   partOverrides: PartColorOverride[] = [],
 ) {
-  // 局部换色：只改列出的部位，不走整件复色的主体色规则。
-  if (partOverrides.length)
+  // 只有“主体未在清单中改色”的纯局部换色才走 recolorPartPrompt；若主体与局部同时改色，走分区整件复色规则。
+  const hasBodyInOverrides = partOverrides.some((item) => item.part === "body");
+  if (partOverrides.length && !hasBodyInOverrides)
     return recolorPartPrompt({
       area,
       parts: partOverrides,

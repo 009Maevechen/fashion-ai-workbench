@@ -91,3 +91,16 @@ test("macOS 关闭窗口后再点应用图标会重建工作台窗口", async ()
   assert.match(main, /mainWindow&&!mainWindow\.isDestroyed\(\)/);
   assert.match(main, /else void createWindow\(\)/);
 });
+
+test("桌面运行时精简非目标平台 onnxruntime 二进制且 Next 构建排除 .next-build", async () => {
+  const script = await readFile(new URL("../scripts/prepare-desktop.mjs", import.meta.url), "utf8");
+  const nextConfig = await readFile(new URL("../next.config.ts", import.meta.url), "utf8");
+  const packageJson = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
+
+  assert.match(script, /isUnusedOnnxRuntimeBinary/);
+  assert.match(script, /TARGET_PLATFORM/);
+  assert.match(nextConfig, /\.next-build\/\*\*/);
+  assert.match(packageJson.scripts.build, /NEXT_IGNORE_INCORRECT_LOCKFILE=1/);
+  assert.match(packageJson.scripts["build:desktop"], /NEXT_IGNORE_INCORRECT_LOCKFILE=1/);
+  assert.match(packageJson.scripts["package:mac-arm64"], /scripts\/package-mac-fast\.mjs/);
+});

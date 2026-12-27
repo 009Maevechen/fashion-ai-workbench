@@ -3,7 +3,8 @@ import sharp from "sharp";
 import { MAX_INPUT_PIXELS, resizeToJpeg, rotatedDimensions } from "../image-limits";
 import { assessPoseAnatomy } from "../pose-anatomy";
 import type { ProviderRuntimeConfig } from "./provider-settings-types";
-import { localImage, toDataUrl } from "./storage";
+import { toDataUrl } from "./storage";
+import { readLocalImageCached } from "./qc-image-cache";
 import { requestMultiVisionJson } from "./vision-chat";
 
 const POSE_QC_EDGE = 1440;
@@ -30,7 +31,7 @@ export async function preparePoseAnatomyImages(reference: Buffer, output: Buffer
 }
 
 export async function checkPoseAnatomy(reference: string, output: string, runtime: ProviderRuntimeConfig, checkScene = false) {
-  const [referenceSource, outputSource] = await Promise.all([localImage(reference), localImage(output)]);
+  const [referenceSource, outputSource] = await Promise.all([readLocalImageCached(reference), readLocalImageCached(output)]);
   const images = (await preparePoseAnatomyImages(referenceSource, outputSource)).map(image => toDataUrl(image, "image/jpeg"));
   const sceneInstruction = checkScene
     ? "\n用第1、2张完整构图独立检查 scene 和 framing。scene 比较室内外、墙面地面、主要门窗或器械的位置、空间透视、光照方向，以及参与动作的手机、杯子、支撑物等；服装、人物和品牌文字差异不属于场景变化。framing 比较拍摄视角、人物的大小位置、可见身体范围和裁到哪个身体部位。允许为匹配画幅略微补边。每项用 reference、result 分别写出两张图实际可见的证据，verdict 仅选 matched、different 或 unclear。足部超出原构图时，feet 填 out_of_frame，footHeight 填 not_comparable。"

@@ -14,6 +14,8 @@ export type ApiProviderType =
   | "fashn"
   | "bfl"
   | "volcengine"
+  | "gemini"
+  | "dashscope"
   | "flux"
   | "custom"
   | "deepseek";

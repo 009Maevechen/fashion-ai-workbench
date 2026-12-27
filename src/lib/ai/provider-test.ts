@@ -8,15 +8,24 @@ import {downloadImage,localImage,saveOutput,toDataUrl} from "./storage";
 import {safeSegment,validateOutput} from "./validators";
 import {listProjects} from "../db";
 import {fashnCreditsMessage} from "./provider-contracts";
+import {dashscopeModelsEndpoint,geminiModelsEndpoint} from "./gemini-dashscope-contracts";
 import {testVisionRuntime} from "./vision-test";
 import {isMimo26Model} from "../model-capability-utils";
 
-function modelsEndpoint(baseUrl:string){const url=new URL(baseUrl);url.pathname=url.pathname.replace(/\/images\/(generations|edits)\/?$/i,"").replace(/\/$/,"")+"/models";url.search="";return url.toString()}
-function connectionHeaders(type:string,key:string):HeadersInit{return type==="bfl"?{"x-key":key,Accept:"application/json"}:{Authorization:`Bearer ${key}`,Accept:"application/json"}}
+function modelsEndpoint(type:string,baseUrl:string){
+  if(type==="gemini")return geminiModelsEndpoint(baseUrl);
+  if(type==="dashscope")return dashscopeModelsEndpoint(baseUrl);
+  const url=new URL(baseUrl);url.pathname=url.pathname.replace(/\/images\/(generations|edits)\/?$/i,"").replace(/\/$/,"")+"/models";url.search="";return url.toString();
+}
+function connectionHeaders(type:string,key:string):HeadersInit{
+  if(type==="bfl")return {"x-key":key,Accept:"application/json"};
+  if(type==="gemini")return {"x-goog-api-key":key,Accept:"application/json"};
+  return {Authorization:`Bearer ${key}`,Accept:"application/json"};
+}
 
 export async function testProviderConnection(id:string){
   // FASHN 用官方余额接口测试：既能确认 API Key 有效，又能显示剩余积分，不消耗积分。
-  const provider=await getProviderRuntime(id),url=provider.type==="bfl"?`${provider.baseUrl.replace(/\/$/,"")}/v1/get_result?id=codex-connection-test`:provider.type==="fashn"?`${provider.baseUrl.replace(/\/$/,"")}/credits`:modelsEndpoint(provider.baseUrl);
+  const provider=await getProviderRuntime(id),url=provider.type==="bfl"?`${provider.baseUrl.replace(/\/$/,"")}/v1/get_result?id=codex-connection-test`:provider.type==="fashn"?`${provider.baseUrl.replace(/\/$/,"")}/credits`:modelsEndpoint(provider.type,provider.baseUrl);
   let response:Response;
   try{response=await fetch(url,{headers:connectionHeaders(provider.type,provider.apiKey),signal:AbortSignal.timeout(Math.min(timeout(),30000))})}catch(error){if(error instanceof Error&&error.name==="TimeoutError")throw new Error("连接测试超时");throw new Error(`无法连接提供商：${error instanceof Error?error.message:"网络错误"}`)}
   if(response.status===401)throw new Error("连接失败：API Key 无效（HTTP 401）");
@@ -35,17 +44,24 @@ export async function testProviderConnection(id:string){
 export async function listProviderModels(id:string){
   const provider=await getProviderRuntime(id);
   if(provider.type==="bfl"||provider.type==="fashn")return {models:[]};
-  const url=modelsEndpoint(provider.baseUrl);
+  const url=modelsEndpoint(provider.type,provider.baseUrl);
   let response:Response;
   try{response=await fetch(url,{headers:connectionHeaders(provider.type,provider.apiKey),signal:AbortSignal.timeout(Math.min(timeout(),30000))})}catch(error){if(error instanceof Error&&error.name==="TimeoutError")throw new Error("获取模型列表超时");throw new Error(`无法连接提供商：${error instanceof Error?error.message:"网络错误"}`)}
   if(!response.ok)throw new Error(`获取模型列表失败（HTTP ${response.status}）`);
-  const data=await response.json().catch(()=>({})) as {data?:Array<{id?:string}>;models?:Array<{id?:string}|string>};
-  const ids=[...(data.data||[]).map((item)=>item.id).filter(Boolean),(data.models||[]).map((item)=>typeof item==="string"?item:item.id).filter(Boolean)];
+  const data=await response.json().catch(()=>({})) as {data?:Array<{id?:string}>;models?:Array<{id?:string;name?:string}|string>};
+  const ids=[
+    ...(data.data||[]).map((item)=>item.id).filter(Boolean),
+    ...(data.models||[]).map((item)=>{
+      if(typeof item==="string")return item;
+      const raw=item.id||item.name||"";
+      return raw.replace(/^models\//,"");
+    }).filter(Boolean),
+  ];
   return {models:[...new Set(ids as string[])]};
 }
 
-export async function testProviderImage(id:string){
-  const provider=await getProviderRuntime(id);
+export async function testProviderImage(id:string,modelOverride?:string){
+  const provider=await getProviderRuntime(id,modelOverride);
   if(provider.type==="deepseek")throw new Error("DeepSeek 只用于文本理解与推理，不支持图片生成或图片编辑，无需图片能力测试");
   if (isMimo26Model(provider.model)) throw new Error("MiMo 2.6 支持图片理解，请使用视觉模型测试");
   let workflow:"tryon"|"pose"="pose",images:string[]=[],prompt="一件白色基础款服装的简洁电商产品摄影，白色背景，单张图片，无文字，无水印";

@@ -11,7 +11,9 @@ const nextConfig: NextConfig = {
     "*": [
       ".backups/**",
       ".next/**",
+      ".next-build/**",
       ".next-dev/**",
+      ".next-old-*/**",
       ".next-stability/**",
       "data/**",
       "desktop-runtime/**",
@@ -23,10 +25,12 @@ const nextConfig: NextConfig = {
       "uploads/**",
     ],
   },
+  eslint: { ignoreDuringBuilds: process.env.NEXT_SKIP_BUILD_CHECKS === "1" },
+  typescript: { ignoreBuildErrors: process.env.NEXT_SKIP_BUILD_CHECKS === "1" },
   // Keep image codecs as complete runtime dependencies. Bundling their native
   // binaries/WASM into split server chunks can leave Windows desktop builds
   // unable to decode uploads even though the same files work in development.
-  serverExternalPackages: ["sharp", "heic-convert", "heic-decode", "libheif-js"],
+  serverExternalPackages: ["sharp", "heic-convert", "heic-decode", "libheif-js", "onnxruntime-node"],
   experimental: { serverActions: { bodySizeLimit: "32mb" } },
 };
 export default nextConfig;

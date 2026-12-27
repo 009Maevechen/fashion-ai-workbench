@@ -5,6 +5,8 @@ import type {ProviderRuntimeConfig} from "./provider-settings-types";
 import {BflProvider} from "./providers/bfl";
 import {FashnProvider} from "./providers/fashn";
 import {VolcengineProvider} from "./providers/volcengine";
+import {GeminiProvider} from "./providers/gemini";
+import {DashScopeProvider} from "./providers/dashscope";
 import {FluxProvider} from "./providers/flux";
 import {CustomProvider} from "./providers/custom";
 import {OpenAiCompatibleProvider} from "./providers/openai-compatible";
@@ -21,6 +23,8 @@ export async function generateImage(input:GenerateInput,runtime?:ProviderRuntime
   else if(type==="bfl")provider=new BflProvider(runtime);
   else if(type==="fashn")provider=new FashnProvider(runtime);
   else if(type==="volcengine")provider=new VolcengineProvider(runtime);
+  else if(type==="gemini")provider=new GeminiProvider(runtime);
+  else if(type==="dashscope")provider=new DashScopeProvider(runtime);
   else if(type==="flux")provider=new FluxProvider(runtime);
   else if(type==="custom")provider=runtime?new OpenAiCompatibleProvider(runtime):new CustomProvider();
   else throw new Error(`不支持的 Provider：${type}`);

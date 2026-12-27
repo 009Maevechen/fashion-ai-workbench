@@ -16,13 +16,13 @@ function legacyRelativeOutputsDir(){const selected=(process.env.AI_STUDIO_OUTPUT
  */
 function userDataBaseDir(): string {
   if (process.platform === "darwin")
-    return path.join(os.homedir(), "Library", "Application Support", "AI服装工作台");
+    return path.join(os.homedir(), "Library", "Application Support", "跨境视觉服务系统");
   if (process.platform === "win32")
     return path.join(
       process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming"),
-      "AI服装工作台",
+      "跨境视觉服务系统",
     );
-  return path.join(os.homedir(), ".ai-fashion-workbench");
+  return path.join(os.homedir(), ".cross-border-visual-service-system");
 }
 
 const legacySystemProjectProcessDir=()=>path.join(userDataBaseDir(),"product-process");

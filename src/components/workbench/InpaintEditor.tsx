@@ -1,7 +1,12 @@
 "use client";
 import {useEffect,useMemo,useRef,useState} from "react";
 
-export type InpaintMask = { blob: Blob | null; hasMask: boolean };
+export type InpaintMask = {
+  blob: Blob | null;
+  hasMask: boolean;
+  width?: number;
+  height?: number;
+};
 
 type Point = { x: number; y: number };
 const mid = (a: Point, b: Point): Point => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
@@ -19,10 +24,12 @@ const mid = (a: Point, b: Point): Point => ({ x: (a.x + b.x) / 2, y: (a.y + b.y)
 export default function InpaintEditor({
   src,
   initialMask,
+  hint,
   onChange,
 }: {
   src: string;
   initialMask?: string | null;
+  hint?: string;
   onChange: (mask: InpaintMask) => void;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -107,18 +114,14 @@ export default function InpaintEditor({
     return Math.max(1, brushSize * ratio);
   }
 
-  /** 采样画布 alpha，判断选区是否仍然存在（擦干净后要能正确回退）。 */
+  /** 精确扫描画布 alpha，判断选区是否存在（细小笔迹也能准确识别，擦干净后正确回退）。 */
   function computeHasMask() {
     const canvas = canvasRef.current;
-    if (!canvas) return hasMask.current;
-    const probe = document.createElement("canvas");
-    probe.width = 256;
-    probe.height = 256;
-    const ctx = probe.getContext("2d");
+    if (!canvas || !canvas.width || !canvas.height) return false;
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
     if (!ctx) return hasMask.current;
-    ctx.drawImage(canvas, 0, 0, probe.width, probe.height);
-    const data = ctx.getImageData(0, 0, probe.width, probe.height).data;
-    for (let i = 3; i < data.length; i += 4) if (data[i] > 24) return true;
+    const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+    for (let i = 3; i < data.length; i += 4) if (data[i] > 0) return true;
     return false;
   }
 
@@ -128,10 +131,24 @@ export default function InpaintEditor({
     const present = computeHasMask();
     hasMask.current = present;
     if (!present) {
-      onChange({ blob: null, hasMask: false });
+      onChange({
+        blob: null,
+        hasMask: false,
+        width: canvas.width,
+        height: canvas.height,
+      });
       return;
     }
-    canvas.toBlob((blob) => onChange({ blob, hasMask: true }), "image/png");
+    canvas.toBlob(
+      (blob) =>
+        onChange({
+          blob,
+          hasMask: true,
+          width: canvas.width,
+          height: canvas.height,
+        }),
+      "image/png",
+    );
   }
 
   useEffect(() => {
@@ -148,14 +165,20 @@ export default function InpaintEditor({
       if (initialMask) {
         const maskImage = new Image();
         maskImage.onload = () => {
-          ctx.drawImage(maskImage, 0, 0);
-          hasMask.current = true;
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+          ctx.drawImage(maskImage, 0, 0, canvas.width, canvas.height);
+          hasMask.current = computeHasMask();
           emit();
         };
         maskImage.src = initialMask;
       } else {
         hasMask.current = false;
-        onChange({ blob: null, hasMask: false });
+        onChange({
+          blob: null,
+          hasMask: false,
+          width: canvas.width,
+          height: canvas.height,
+        });
       }
     };
     image.src = src;
@@ -164,7 +187,7 @@ export default function InpaintEditor({
       imageRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [src]);
+  }, [src, initialMask]);
 
   function canvasPoint(e: React.PointerEvent) {
     const canvas = canvasRef.current;
@@ -299,12 +322,17 @@ export default function InpaintEditor({
           style={{
             width: `${scale * 100}%`,
             maxWidth: scale > 1 ? "none" : "100%",
-            backgroundImage: `url(${src})`,
           }}
         >
+          <img
+            src={src}
+            alt="返修底图"
+            draggable={false}
+            className="inpaint-base-image"
+          />
           <canvas
             ref={canvasRef}
-            className="inpaint-canvas"
+            className="inpaint-canvas inpaint-canvas-overlay"
             style={{ cursor, touchAction: "none" }}
             onPointerDown={onPointerDown}
             onPointerMove={onPointerMove}
@@ -314,7 +342,10 @@ export default function InpaintEditor({
           />
         </div>
       </div>
-      <p className="inpaint-hint">用画笔涂抹出需要修改的区域（红色为已选区），用橡皮擦抹掉涂错的部分，⌘/Ctrl+Z 撤销；然后输入修改咒语并生成。</p>
+      <p className="inpaint-hint">
+        {hint ||
+          "用画笔涂抹出需要修改的区域（红色为已选区），用橡皮擦抹掉涂错的部分，⌘/Ctrl+Z 撤销。"}
+      </p>
     </div>
   );
 }

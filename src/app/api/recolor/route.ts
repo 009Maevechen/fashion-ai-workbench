@@ -12,6 +12,8 @@ import { resolveWorkflowModel } from "@/lib/ai/provider-settings";
 import { unconfirmedPartOverrides, usesPartRecolor } from "@/lib/part-recolor";
 import { buildRecolorTask, isButtonPart } from "@/lib/recolor-task";
 import { assertRecolorRound } from "@/lib/recolor-round";
+import { classifyRecolorBatchOperation } from "@/lib/recolor-operation-state";
+import { ensureColorVariantPlan } from "@/lib/recolor-region-plan";
 const image = z.string().startsWith("/api/files/");
 const optionalHex = z
   .string()
@@ -55,15 +57,23 @@ export async function POST(request: Request) {
       project = await getProject(input.projectId);
     if (!project) throw new Error("项目不存在");
     assertRecolorRound(project, input.recolorRoundId);
-    if (!input.slot) {
-      const completed = (await listOperations(project.id)).some(o => {
-        const payload = o.payload as Record<string, unknown>;
-        return o.workflow === "recolor" && payload.recolorRoundId === input.recolorRoundId &&
-          payload.targetColorId === input.targetColorId && !payload.slot &&
-          ["success", "failed", "interrupted"].includes(o.status) &&
-          !(input.idempotencyKey && payload.idempotencyKey === input.idempotencyKey);
-      });
-      if (completed) throw new Error("本轮这个色款已经执行完成；请重试需要处理的单张，或点击“开始新一轮复色”重新识别后再整轮生成");
+    if (!input.slot && input.targetColorId) {
+      const target = (project.targetColors || []).find((c) => c.id === input.targetColorId);
+      const hasResults = Boolean(
+        (target?.poseResults || []).some(Boolean) ||
+          (target?.confirmedPoseResults || []).some(Boolean),
+      );
+      const batchState = classifyRecolorBatchOperation(
+        await listOperations(project.id),
+        input.recolorRoundId,
+        input.targetColorId,
+        hasResults,
+        input.idempotencyKey,
+      );
+      if (batchState.state === "submitted_or_completed") {
+        throw new Error(batchState.reason);
+      }
+      // pre_submission_failed（提交前失败、0 张单张任务、未调用生图服务）允许在当前轮次重新提交该色款
     }
     // 在创建后台操作前完成无费用的本地模型状态检查。这样已知欠费、额度
     // 不足或权限失效会直接返回给按钮，而不是先显示“已提交”再留下空卡片。
@@ -89,11 +99,22 @@ export async function POST(request: Request) {
     );
     const task = targetColor && buildRecolorTask(targetColor, input.garmentArea);
     const partMode = Boolean(task?.partOnly);
-    if (usesPartRecolor(targetColor) && !task?.sampledStripe) {
+    const hasRegionPlan = Boolean(targetColor?.regionPlan?.regions?.length);
+    if (hasRegionPlan && targetColor && !task?.sampledStripe) {
+      const plan = ensureColorVariantPlan(targetColor);
+      const pendingRegions = plan.regions.filter(
+        (region) => region.enabled && !region.confirmed && region.needsReview && !isButtonPart(region.part),
+      );
+      if (pendingRegions.length) {
+        throw new Error(
+          `智能复色有 ${pendingRegions.length} 个异常/待核对部位（${pendingRegions.slice(0, 3).map((r) => r.location || r.part).join("、")}），请先确认或调整后再批量生成，系统不会带着不确定的颜色提交`,
+        );
+      }
+    } else if (usesPartRecolor(targetColor) && !task?.sampledStripe) {
       const pending = unconfirmedPartOverrides(targetColor).filter((item) => !isButtonPart(item.part));
       if (pending.length)
         throw new Error(
-          `局部换色有 ${pending.length} 个部位的识别置信度偏低，请先在“只改部分颜色”里逐项确认或修改后再生成，系统不会带着不确定的部位继续复色`,
+          `局部换色有 ${pending.length} 个部位的识别置信度偏低，请先在“智能精准复色”里确认后再生成，系统不会带着不确定的部位继续复色`,
         );
     }
     if (!partMode && evidence.requiresImageReference)

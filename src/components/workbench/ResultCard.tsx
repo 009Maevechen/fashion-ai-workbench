@@ -70,6 +70,25 @@ export default function ResultCard({
   const [retryOpen,setRetryOpen]=useState(false);
   const [inFlightWarning,setInFlightWarning]=useState("");
   const [checkingInFlight,setCheckingInFlight]=useState(false);
+  const [redownloadBusy,setRedownloadBusy]=useState(false);
+  const [redownloadError,setRedownloadError]=useState("");
+
+  async function requestRedownload(){
+    if(!job?.id||redownloadBusy)return;
+    setRedownloadBusy(true);
+    setRedownloadError("");
+    try{
+      const response=await fetch(`/api/jobs/${job.id}/redownload`,{method:"POST"});
+      const data=await response.json().catch(()=>({})) as {error?:string};
+      if(!response.ok)throw new Error(data.error||"重新下载失败");
+      window.dispatchEvent(new Event("workbench:refresh"));
+    }catch(error){
+      setRedownloadError(error instanceof Error?error.message:"重新下载失败");
+      window.dispatchEvent(new Event("workbench:refresh"));
+    }finally{
+      setRedownloadBusy(false);
+    }
+  }
   // 重新生成前查一下：同一服务商、同一模型最近是否有断开但可能仍在服务商处生成的请求。
   // 只提醒，由用户确认；查询失败时按原有流程继续，不会因此拦住用户。
   async function requestRetry(){
@@ -114,7 +133,7 @@ export default function ResultCard({
     }
   }
   const url = imageUrl || job?.outputImages[0],
-    status = job?.status || (failure && !url ? "failed" : pending ? "queued" : "idle"),
+    status = job?.status || (failure && !url ? "failed" : pending ? "queued" : url ? "confirmed" : "idle"),
     poseDuplicate = job?.workflow === "pose" && status === "needs_redo" && Boolean(job.poseDuplicateOfSlot),
     poseMismatch = job?.workflow === "pose" && status === "needs_redo" && job.consistencyCheck?.poseAnatomy?.status === "failed",
     sceneMismatch = job?.workflow === "pose" && status === "needs_redo" && job.consistencyCheck?.checks?.poseScene === false,
@@ -315,7 +334,20 @@ export default function ResultCard({
           </a>
         )}
         {url && <CopyImageButton url={url} />}
-        <button className="text-button" type="button" disabled={!onRetry||busy||checkingInFlight||Boolean(job&&isActiveJob(job))} onClick={()=>{void requestRetry()}}>
+        {!url && job?.pendingResultUrl && status === "failed" && (
+          <button
+            className="text-button"
+            type="button"
+            disabled={busy || redownloadBusy}
+            title="服务商已返回结果，只重新下载图片，不会再次调用生图扣费"
+            onClick={() => {
+              void requestRedownload();
+            }}
+          >
+            {redownloadBusy ? "正在取回…" : "↓ 仅重新下载(不扣费)"}
+          </button>
+        )}
+        <button className="text-button" type="button" disabled={!onRetry||busy||redownloadBusy||checkingInFlight||Boolean(job&&isActiveJob(job))} onClick={()=>{void requestRetry()}}>
           ↻ 重新生成
         </button>
         {url && onInpaint && (
@@ -324,7 +356,7 @@ export default function ResultCard({
             type="button"
             onClick={onInpaint}
           >
-            🖌 局部重绘
+            🖌 外部局部返修
           </button>
         )}
         {(status === "failed" ||
@@ -347,6 +379,23 @@ export default function ResultCard({
           {job.provider} · {job.model}
           {job.modelSlot === "fallback" ? "（备用）" : ""}
         </small></details>
+      )}
+      {redownloadError && <small className="error">{redownloadError}</small>}
+      {!url && job?.pendingResultUrl && status === "failed" && (
+        <div className="notice">
+          图片已在服务商处生成完成，仅下载保存阶段中断。可直接点击
+          {" "}
+          <button
+            type="button"
+            className="text-button"
+            disabled={busy || redownloadBusy}
+            onClick={() => {
+              void requestRedownload();
+            }}
+          >
+            {redownloadBusy ? "正在取回…" : "↓ 立即取回已生成图片（不扣费）"}
+          </button>
+        </div>
       )}
       {(job?.error || job?.errorMessage || failure) && (
         <details className="error">

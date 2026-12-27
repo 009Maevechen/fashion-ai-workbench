@@ -23,9 +23,9 @@ export const CAPABILITY_LABELS: Record<ModelCapability, string> = {
   research: "爆款研究",
 };
 
-const IMAGE_GEN_PATTERN = /(?:gpt[-_.]?image|seedream|flux|dall[-_.]?e|imagen|midjourney|stable[-_.]?diffusion|sdxl|doubao[-_.]?image)/i;
+const IMAGE_GEN_PATTERN = /(?:gpt[-_.]?image|seedream|flux|dall[-_.]?e|imagen|nano[-_.]?banana|qwen[-_.]?image|gemini[-_.]?[\d.]+[-_.]?(?:pro|flash)(?:[-_.]?lite)?[-_.]?image|midjourney|stable[-_.]?diffusion|sdxl|doubao[-_.]?image)/i;
 // 已知支持多张参考图的图片编辑模型。DALL·E、Midjourney 等只生图模型不应被误标为多图编辑。
-const MULTI_IMAGE_EDIT_PATTERN=/(?:gpt[-_.]?image|seedream|flux|doubao[-_.]?image)/i;
+const MULTI_IMAGE_EDIT_PATTERN=/(?:gpt[-_.]?image|seedream|flux|nano[-_.]?banana|qwen[-_.]?image|gemini[-_.]?[\d.]+[-_.]?(?:pro|flash)[-_.]?image|doubao[-_.]?image)/i;
 // 视觉理解：覆盖 GPT-5 / GPT-4.x（4o、4.1 等新版均为多模态）、4-vision、qwen-vl、gemini、claude、豆包/DeepSeek/月之暗面/GLM 的 VL 系列。
 const VISION_PATTERN = /(?:gpt[-_.]?5|gpt[-_.]?4|gpt[-_.]?4[-_.]?(?:vision|o)|gpt[-_.]?4[-_.]?1|vision|vl|qwen[-_.]?vl|gemini|claude|doubao[-_.]?(?:vision|vl)|deepseek[-_.]?vl|moonshot[-_.]?vl|glm[-_.]?4v|omni|multimodal)/i;
 const TEXT_PATTERN = /(?:gpt|deepseek|qwen|glm|ernie|moonshot|kimi|claude|gemini|doubao|llama|mistral|mixtral|minimax|abab)/i;
@@ -77,7 +77,7 @@ export function inferCapabilities(
     capabilities.add("multi-image");
     return [...capabilities];
   }
-  if (type === "volcengine" || type === "flux") {
+  if (type === "volcengine" || type === "flux" || type === "gemini" || type === "dashscope") {
     capabilities.add("image-generation");
     capabilities.add("image-editing");
     capabilities.add("multi-image");
@@ -108,6 +108,8 @@ const GENERIC_IMAGE_PROVIDER_TYPES: ApiProviderType[] = [
   "openai-compatible",
   "custom",
   "volcengine",
+  "gemini",
+  "dashscope",
   "flux",
 ];
 const NON_IMAGE_CAPABILITIES: ModelCapability[] = [

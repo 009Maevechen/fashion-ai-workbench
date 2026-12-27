@@ -3,8 +3,12 @@ import assert from "node:assert/strict";
 import {
   blocksImageGeneration,
   classifyProviderModelError,
+  collectOverdueAlerts,
+  isOverdueBalanceError,
   modelAccessLabel,
   normalizeStoredProviderStatus,
+  providerEffectiveImageState,
+  workflowModelBlockReason,
 } from "../src/lib/ai/provider-model-status";
 
 test("火山模型不存在或账号未开通会被识别并阻止重复提交", () => {
@@ -61,4 +65,83 @@ test("本地图片文件缺失不会被当成模型不存在", () => {
     classifyProviderModelError("HTTP 404：model does not exist"),
     "model_not_found",
   );
+});
+
+test("欠费状态会在模型标签、工作流拦截文案与全局告警中明确提示", () => {
+  const overdueError =
+    "Seedream 调用失败（HTTP 403）：AccountOverdueError：The request failed because your account has an overdue balance.";
+  assert.equal(isOverdueBalanceError(overdueError), true);
+  assert.equal(
+    modelAccessLabel({
+      configured: true,
+      usable: false,
+      accessStatus: "rate_limited",
+      accessError: overdueError,
+    }),
+    "账号欠费（余额不足）",
+  );
+  const blockReason = workflowModelBlockReason(
+    {
+      configured: true,
+      usable: false,
+      providerName: "火山方舟 API",
+      model: "doubao-seedream-5-0-pro-260628",
+      accessStatus: "rate_limited",
+      accessError: overdueError,
+    },
+    "请先配置复色模型",
+  );
+  assert.match(blockReason, /账号已欠费/);
+  assert.doesNotMatch(blockReason, /请先配置复色模型/);
+
+  const effective = providerEffectiveImageState({
+    enabled: true,
+    lastTestStatus: "untested",
+    lastImageTestStatus: "rate_limited",
+    lastImageTestError: overdueError,
+    lastVisionTestStatus: "untested",
+  });
+  assert.equal(effective.overdue, true);
+  assert.equal(effective.status, "rate_limited");
+
+  const alerts = collectOverdueAlerts(
+    [
+      {
+        name: "火山方舟 API",
+        enabled: true,
+        lastTestStatus: "untested",
+        lastImageTestStatus: "rate_limited",
+        lastImageTestError: overdueError,
+        lastVisionTestStatus: "untested",
+      },
+    ],
+    {
+      recolor: {
+        primary: {
+          slot: "primary",
+          configured: true,
+          usable: false,
+          providerName: "火山方舟 API",
+          providerType: "volcengine",
+          model: "doubao-seedream-5-0-pro-260628",
+          source: "stored",
+          accessStatus: "rate_limited",
+          accessError: overdueError,
+        },
+        fallback: {
+          slot: "fallback",
+          configured: false,
+          providerName: "未配置",
+          providerType: "",
+          model: "",
+          source: "none",
+          accessStatus: "untested",
+          usable: false,
+        },
+      },
+    },
+  );
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0].providerName, "火山方舟 API");
+  assert.deepEqual(alerts[0].workflows, ["服装复色"]);
 });

@@ -24,6 +24,7 @@ import type {
 import {
   blocksImageGeneration,
   classifyProviderModelError,
+  isOverdueBalanceError,
   modelAccessFailureMessage,
   normalizeStoredProviderStatus,
 } from "./provider-model-status";
@@ -206,13 +207,100 @@ function maskKey(key: string) {
   if (key.length <= 8) return `${key.slice(0, 2)}••••${key.slice(-2)}`;
   return `${key.slice(0, 4)}••••••${key.slice(-4)}`;
 }
+function latestProviderSuccessAt(record?: ApiProviderSecretRecord): string {
+  if (!record) return "";
+  const timestamps: string[] = [];
+  if (record.lastImageTestStatus === "success" && record.lastImageTestAt) {
+    timestamps.push(record.lastImageTestAt);
+  }
+  if (record.lastVisionTestStatus === "success" && record.lastVisionTestAt) {
+    timestamps.push(record.lastVisionTestAt);
+  }
+  for (const access of Object.values(record.modelStatuses || {})) {
+    const status = normalizeStoredProviderStatus(access.status, access.error);
+    if (status === "success" && access.checkedAt) {
+      timestamps.push(access.checkedAt);
+    }
+  }
+  return timestamps.sort((a, b) => b.localeCompare(a))[0] || "";
+}
+
+function isSupersededOverdueAccess(
+  access: ProviderModelAccess | undefined,
+  successAt: string,
+): boolean {
+  if (!access || !successAt) return false;
+  const status = normalizeStoredProviderStatus(access.status, access.error);
+  return (
+    status === "rate_limited" &&
+    isOverdueBalanceError(access.error) &&
+    successAt >= access.checkedAt
+  );
+}
+
+function clearStaleOverdueStatuses(
+  record: ApiProviderSecretRecord,
+  recoveredAt: string,
+) {
+  if (
+    record.lastImageTestError &&
+    isOverdueBalanceError(record.lastImageTestError) &&
+    (record.lastImageTestAt || "") <= recoveredAt
+  ) {
+    record.lastImageTestError = undefined;
+    record.lastImageTestStatus = "untested";
+  }
+  if (
+    record.lastError &&
+    isOverdueBalanceError(record.lastError) &&
+    (record.lastTestAt || "") <= recoveredAt
+  ) {
+    record.lastError = undefined;
+    record.lastTestStatus = "untested";
+  }
+  if (!record.modelStatuses) return;
+  for (const [model, access] of Object.entries(record.modelStatuses)) {
+    if (isSupersededOverdueAccess(access, recoveredAt)) {
+      record.modelStatuses[model] = {
+        status: "untested",
+        checkedAt: recoveredAt,
+        source: "image_test",
+      };
+    }
+  }
+}
+
 function publicProvider(record: ApiProviderSecretRecord): ApiProviderPublic {
-  const modelStatuses=record.modelStatuses
-    ?Object.fromEntries(Object.entries(record.modelStatuses).map(([model,access])=>[
-      model,
-      {...access,status:normalizeStoredProviderStatus(access.status,access.error)},
-    ]))
-    :undefined;
+  const successAt = latestProviderSuccessAt(record);
+  const modelStatuses = record.modelStatuses
+    ? Object.fromEntries(
+        Object.entries(record.modelStatuses).map(([model, access]) => [
+          model,
+          isSupersededOverdueAccess(access, successAt)
+            ? {
+                status: "untested" as const,
+                checkedAt: successAt,
+                source: access.source,
+              }
+            : {
+                ...access,
+                status: normalizeStoredProviderStatus(access.status, access.error),
+              },
+        ]),
+      )
+    : undefined;
+  const rawImageStatus =
+    record.lastImageTestStatus === "incomplete"
+      ? "incomplete"
+      : normalizeStoredProviderStatus(
+          record.lastImageTestStatus,
+          record.lastImageTestError,
+        );
+  const imageOverdueSuperseded =
+    Boolean(record.lastImageTestError) &&
+    isOverdueBalanceError(record.lastImageTestError) &&
+    Boolean(successAt) &&
+    successAt >= (record.lastImageTestAt || "");
   return {
     id: record.id,
     name: record.name,
@@ -236,11 +324,9 @@ function publicProvider(record: ApiProviderSecretRecord): ApiProviderPublic {
     returnBase64: record.returnBase64,
     codexCliCompatible: record.codexCliCompatible,
     timeoutSeconds: record.timeoutSeconds,
-    lastImageTestStatus: record.lastImageTestStatus==="incomplete"
-      ?"incomplete"
-      :normalizeStoredProviderStatus(record.lastImageTestStatus,record.lastImageTestError),
+    lastImageTestStatus: imageOverdueSuperseded ? "untested" : rawImageStatus,
     lastImageTestAt: record.lastImageTestAt,
-    lastImageTestError: record.lastImageTestError,
+    lastImageTestError: imageOverdueSuperseded ? undefined : record.lastImageTestError,
     lastVisionTestStatus: record.lastVisionTestStatus,
     lastVisionTestAt: record.lastVisionTestAt,
     lastVisionTestError: record.lastVisionTestError,
@@ -393,11 +479,15 @@ export async function updateProviderTestResult(
   status: ProviderTestStatus,
   error?: string,
   latencyMs?: number,
+  testedModel?: string,
 ) {
   return mutate((store) => {
     const record = store.apiProviders.find((item) => item.id === id);
     if (!record) throw new Error("API 提供商不存在");
     const now = new Date().toISOString();
+    if (status === "success" && (kind === "image" || kind === "vision")) {
+      clearStaleOverdueStatuses(record, now);
+    }
     if (kind === "connection") {
       record.lastTestStatus = status;
       record.lastTestAt = now;
@@ -406,7 +496,7 @@ export async function updateProviderTestResult(
       record.lastImageTestStatus = status;
       record.lastImageTestAt = now;
       record.lastImageTestError = error;
-      const model = record.imageModel || record.defaultModel;
+      const model = testedModel?.trim() || record.imageModel || record.defaultModel;
       if (model)
         record.modelStatuses = {
           ...record.modelStatuses,
@@ -440,6 +530,9 @@ export async function updateProviderModelStatus(
     const record = store.apiProviders.find((item) => item.id === id);
     if (!record) return;
     const now = new Date().toISOString();
+    if (status === "success") {
+      clearStaleOverdueStatuses(record, now);
+    }
     record.modelStatuses = {
       ...record.modelStatuses,
       [model]: { status, checkedAt: now, error, source },
@@ -495,6 +588,7 @@ async function ensureHistoricalModelStatuses() {
           if (!record) continue;
           const existing = record.modelStatuses?.[value.model];
           if (existing && existing.checkedAt >= value.access.checkedAt) continue;
+          if (isSupersededOverdueAccess(value.access, latestProviderSuccessAt(record))) continue;
           record.modelStatuses = {
             ...record.modelStatuses,
             [value.model]: value.access,
@@ -1058,8 +1152,52 @@ async function modelAccessForRuntime(runtime: ProviderRuntimeConfig) {
   const record = (await loadStore()).apiProviders.find(
     (item) => item.id === runtime.id,
   );
-  const access=record?.modelStatuses?.[runtime.model];
-  return access?{...access,status:normalizeStoredProviderStatus(access.status,access.error)}:undefined;
+  const successAt = latestProviderSuccessAt(record);
+  const stored = record?.modelStatuses?.[runtime.model];
+  const rawNormalized = stored
+    ? {
+        ...stored,
+        status: normalizeStoredProviderStatus(stored.status, stored.error),
+      }
+    : undefined;
+  const normalized = isSupersededOverdueAccess(rawNormalized, successAt)
+    ? undefined
+    : rawNormalized;
+  // 欠费/余额不足是账号级状态：同一账号任一模型最新触发欠费且晚于当前模型检查与最近成功时间时，同步拦阻同账号其他模型。
+  const providerNotices = [
+    {
+      error: record?.lastImageTestError,
+      at: record?.lastImageTestAt || "",
+    },
+    {
+      error: record?.lastVisionTestError,
+      at: record?.lastVisionTestAt || "",
+    },
+    {
+      error: record?.lastError,
+      at: record?.lastTestAt || "",
+    },
+  ].filter(
+    (item): item is { error: string; at: string } =>
+      Boolean(item.error) &&
+      isOverdueBalanceError(item.error) &&
+      (!successAt || item.at > successAt),
+  );
+  const latestOverdue = providerNotices.sort((a, b) =>
+    b.at.localeCompare(a.at),
+  )[0];
+  if (
+    latestOverdue &&
+    (!normalized || latestOverdue.at >= normalized.checkedAt)
+  ) {
+    return {
+      status: "rate_limited" as const,
+      checkedAt: latestOverdue.at || normalized?.checkedAt || "",
+      error: latestOverdue.error,
+      source: "image_test" as const,
+    };
+  }
+  return normalized;
 }
 
 async function assertKnownModelAccess(runtime: ProviderRuntimeConfig) {

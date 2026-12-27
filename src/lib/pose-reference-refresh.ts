@@ -29,9 +29,10 @@ export function refreshPoseReferencePayload(
     ? (payload.poseReferenceImages as string[])
     : [];
   const referenceMode = project.settings.pose?.referenceMode || payload.referenceMode;
+  const libraryCurrent = project.poseTemplateSnapshot?.poses.map((pose) => pose.referenceImagePath);
   const current =
     referenceMode === "library"
-      ? project.poseTemplateSnapshot?.poses.map((pose) => pose.referenceImagePath)
+      ? (libraryCurrent?.length ? libraryCurrent : project.assets.poseReferenceImages)
       : project.assets.poseReferenceImages;
   if (!current && !project.settings.pose?.referenceMode) return {};
   if (current?.length !== 3 || current.some((image) => !image))

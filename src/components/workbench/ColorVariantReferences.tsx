@@ -16,6 +16,7 @@ export default function ColorVariantReferences({
   run,
   refreshProject,
   hasBasePose,
+  hasSharedReference = false,
   onSelectColor,
   onRemoveColor,
   onPreview,
@@ -27,6 +28,7 @@ export default function ColorVariantReferences({
   run: Runner;
   refreshProject: () => Promise<void>;
   hasBasePose: boolean;
+  hasSharedReference?: boolean;
   onSelectColor: (id: string) => void;
   onRemoveColor: (id: string) => Promise<void>;
   onPreview: (url: string) => void;
@@ -297,7 +299,12 @@ export default function ColorVariantReferences({
                       busy={busy}
                       run={run}
                       refreshProject={refreshProject}
-                      canDetect={hasBasePose && refs.length > 0}
+                      canDetect={
+                        hasBasePose &&
+                        (refs.length > 0 ||
+                          Boolean(color.cropImage || color.cropRegion) ||
+                          hasSharedReference)
+                      }
                     />
                   </>
                 )}

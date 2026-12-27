@@ -137,6 +137,19 @@ test("库图改成商品图框选后，历史任务重试读取当前上传槽�
   assert.deepEqual(result.poseInstructions, ["一", NEUTRAL_POSE_INSTRUCTION, "三"]);
 });
 
+test("姿势库模式下缺少模板快照但项目已持久化3张参考图时，重新生成回退读取已持久化参考图", () => {
+  const result = refreshPoseReferencePayload(
+    { poseReferenceImages: ["/p1.jpg", "/p2.jpg", "/p3.jpg"], poseInstructions: ["一", "二", "三"], referenceMode: "library" },
+    {
+      assets: { poseReferenceImages: ["/p1.jpg", "/p2.jpg", "/p3.jpg"] },
+      settings: { pose: { referenceMode: "library" } },
+    },
+  );
+  assert.equal(result.referenceMode, "library");
+  assert.deepEqual(result.poseReferenceImages, ["/p1.jpg", "/p2.jpg", "/p3.jpg"]);
+  assert.deepEqual(result.poseInstructions, ["一", "二", "三"]);
+});
+
 test("姿势提示词把姿势复刻放在最前并在结尾复核，且要求丢弃底图原姿势", () => {
   const prompt = posePrompt("自然站立", "连衣裙", "上半身", false, true, "保持结构");
   const first = prompt.indexOf("姿势复刻 · 本任务第一目标");

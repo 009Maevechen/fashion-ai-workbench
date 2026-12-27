@@ -1,4 +1,5 @@
 import "server-only";
+import crypto from "node:crypto";
 import type { PoseReferenceAnalysis } from "@/lib/db";
 import { resolveProductAnalysisModel } from "./provider-settings";
 import { localImage, toDataUrl } from "./storage";
@@ -10,14 +11,22 @@ import { parsePoseReferenceResult, POSE_REFERENCE_JSON_FORMAT } from "./pose-ref
 
 /** 细节图保留整幅横向像素，只裁上下；同一组视图共享画面左右。 */
 export async function preparePoseReferenceViews(input: Buffer) {
-  const full = await resizeToJpeg(input, 1600, 90);
+  const full = await resizeToJpeg(input, 1280, 86);
   const { width, height } = await rotatedDimensions(full);
   const lowerTop = Math.floor(height * 0.32);
   const [upper, lower] = await Promise.all([
-    rotateAndExtract(full, { left: 0, top: 0, width, height: Math.ceil(height * 0.64) }, 92),
-    rotateAndExtract(full, { left: 0, top: lowerTop, width, height: height - lowerTop }, 92),
+    rotateAndExtract(full, { left: 0, top: 0, width, height: Math.ceil(height * 0.64) }, 86),
+    rotateAndExtract(full, { left: 0, top: lowerTop, width, height: height - lowerTop }, 86),
   ]);
   return [full, upper, lower] as const;
+}
+
+async function imageSha256(url: string): Promise<string | undefined> {
+  try {
+    return crypto.createHash("sha256").update(await localImage(url)).digest("hex");
+  } catch {
+    return undefined;
+  }
 }
 
 export async function analyzePoseReferences(
@@ -30,6 +39,16 @@ export async function analyzePoseReferences(
   if (images.length !== 3 || images.some((image) => !image))
     throw new Error("请先准备完整的3张姿势参考图");
   const runtime = await resolveProductAnalysisModel();
+  const imageHashes = await Promise.all(images.map((img) => imageSha256(img)));
+  const enrichedPrevious = options.previous
+    ? await Promise.all(
+        options.previous.map(async (item) =>
+          item.referenceImageHash
+            ? item
+            : { ...item, referenceImageHash: await imageSha256(item.referenceImage) },
+        ),
+      )
+    : undefined;
   return runPoseAnalysisBatch(images, async (referenceImage, index) => {
     const views = await preparePoseReferenceViews(await localImage(referenceImage));
     const raw = await requestMultiVisionJson(
@@ -47,7 +66,8 @@ ${POSE_REFERENCE_JSON_FORMAT}`,
     return {
       ...parsePoseReferenceResult(raw, { requireScreenPlacement: true }),
       referenceImage,
+      ...(imageHashes[index] ? { referenceImageHash: imageHashes[index] } : {}),
       analysisVersion: POSE_ANALYSIS_VERSION,
     };
-  }, { ...options, model: runtime.model, providerId: runtime.id });
+  }, { ...options, previous: enrichedPrevious, imageHashes, model: runtime.model, providerId: runtime.id });
 }

@@ -17,6 +17,10 @@ import {
   VOLCENGINE_TCP_KEEPALIVE_MS,
   volcengineRequestTimeoutMs,
 } from "../volcengine-transport";
+import {
+  createProxyAwareTlsConnection,
+  resolveHttpProxyForUrl,
+} from "../network-proxy";
 
 function apiError(data:VolcengineImageResponse){
   return typeof data.error==="string"?data.error:[data.error?.code,data.error?.message||data.message||"未知错误"].filter(Boolean).join("：");
@@ -117,7 +121,8 @@ function restGenerate(
     };
     // 强制使用 HTTPS/1.1。Seedream 的图片生成通常在一两分钟内没有响应体，
     // macOS 代理会取消这种空闲的 HTTP/2 stream/ping；独立 HTTP/1.1 连接配合
-    // TCP keepalive 能避开该问题，同时仍然只提交一次请求，断线后不会重放。
+    // 系统代理隧道与 TCP keepalive 能避开该问题，同时仍然只提交一次请求，断线后不会重放。
+    const proxyUrl=resolveHttpProxyForUrl(endpoint.toString());
     const requestHandle=https.request({
       protocol:"https:",
       hostname:endpoint.hostname,
@@ -125,6 +130,7 @@ function restGenerate(
       method:"POST",
       path:`${endpoint.pathname}${endpoint.search}`,
       agent:false,
+      ...(proxyUrl?{createConnection:createProxyAwareTlsConnection(proxyUrl,20_000)}:{}),
       headers:{
         authorization:`Bearer ${key}`,
         "content-type":"application/json",
@@ -156,7 +162,11 @@ function restGenerate(
         resolve(data);
       }));
     });
-    requestHandle.on("socket",socket=>socket.setKeepAlive(true,VOLCENGINE_TCP_KEEPALIVE_MS));
+    requestHandle.on("socket",socket=>{
+      socket.setNoDelay(true);
+      socket.setKeepAlive(true,VOLCENGINE_TCP_KEEPALIVE_MS);
+      socket.setTimeout(requestTimeoutMs);
+    });
     requestHandle.on("error",error=>finish(()=>reject(new Error(describeVolcengineConnectionError(error,requestTimeoutMs)))));
     deadline=setTimeout(()=>{
       const timeoutError=Object.assign(new Error("Seedream 图像生成等待超时"),{code:"ETIMEDOUT"});

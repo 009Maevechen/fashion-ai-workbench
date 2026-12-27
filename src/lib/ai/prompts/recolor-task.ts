@@ -11,8 +11,8 @@ const RECOLOR_NO_HANGTAGS_EDIT_RULE = "No temporary product hangtags, price tags
 export function currentRecolorPrompt(task: RecolorTask, buttonCount?: number, approvedIndex?: number) {
   const approvedRule = approvedIndex
     ? task.sampledStripe
-      ? `\n第${approvedIndex}张是用户选定的同色结果，仅辅助辨认本次目标条纹的位置；条纹颜色严格按本次目标色号，未选区域严格按第1张保留。`
-      : `\n第${approvedIndex}张是用户选定的同色结果，仅辅助统一服装面料配色；不能覆盖本次纽扣规则，也不能改变第1张的人物、姿势和结构。`
+      ? `\n第${approvedIndex}张是同款已生成的标准锚定图，仅辅助辨认本次目标条纹的位置与颜色一致性；条纹颜色严格按本次目标色号，未选区域严格按第1张保留。`
+      : `\n【跨姿势同色严格锚定】第${approvedIndex}张是同一色款已经生成的标准成片，必须作为本张服装主体与条纹配色的唯一视觉对齐基准！本张服装的色相、明度、饱和度与条纹对比关系必须与第${approvedIndex}张保持完全一致，严禁因为第1张底图的室内/暗光环境而把服装压黑、发灰或漂成其他颜色；但不能覆盖本次纽扣规则，也不能改变第1张的人物、姿势、背景和服装结构。`
     : "";
   const colors = task.referenceImages.length
     ? `第2至第${task.referenceImages.length + 1}张只提供当前服装面料的颜色分区，不提供款式、纽扣或人物依据。`

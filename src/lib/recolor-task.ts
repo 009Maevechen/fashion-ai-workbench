@@ -3,6 +3,13 @@ import type { Job, PartColorOverride, Project, TargetColor } from "./db";
 import { resolveRecolorReferenceEvidence } from "./recolor-reference-source";
 import { recolorColorName, unifyRegionsToMainColor } from "./color-sets";
 import { usesPartRecolor } from "./part-recolor";
+import {
+  ensureColorVariantPlan,
+  planRegionsToPartOverrides,
+  type RecolorExecutionMode,
+  type RecolorVariantPlan,
+} from "./recolor-region-plan";
+import { isValidHex6, normalizeHexColor } from "./color-delta-e00";
 import { hasSpecialSurfaceFinish } from "./surface-finish";
 import { assertRecolorRound } from "./recolor-round";
 import { filterRecolorMapToArea, protectedClothingForArea, recolorScopeAreaForDisplay } from "./recolor-scope";
@@ -27,6 +34,8 @@ export type RecolorTask = {
   version: 1;
   roundId?: string;
   area: string;
+  executionMode?: RecolorExecutionMode;
+  regionPlanSnapshot?: RecolorVariantPlan;
   mainColor: { name: string; hex: string; authority: "selected" | "reference" };
   referenceImages: string[];
   colorMap: Record<string, string>;
@@ -69,33 +78,67 @@ export function buildRecolorTask(color: TargetColor, area: string): RecolorTask 
     };
   }
   const buttons = resolveButtonPolicy(color.buttonColorChange);
-  const partOnly = usesPartRecolor(color);
-  const parts = (partOnly ? color.partRecolor!.parts : []).filter((part) => !isButtonPart(`${part.part} ${part.location || ""}`));
+  const plan = ensureColorVariantPlan(color);
+  const hasPartOrPlan = usesPartRecolor(color) || Boolean(color.regionPlan?.regions?.length);
+  const executionMode: RecolorExecutionMode = hasPartOrPlan ? plan.mode : "uniform_body";
+  const partOnly = hasPartOrPlan && executionMode === "part_only";
+  const rawPlanParts = hasPartOrPlan ? planRegionsToPartOverrides(plan.regions) : [];
+  const parts = rawPlanParts.filter((part) => !isButtonPart(`${part.part} ${part.location || ""}`));
   if (partOnly && !parts.length && buttons.mode === "preserve")
     throw new Error("局部换色清单只包含纽扣。如需改纽扣，请开启“本次也修改纽扣颜色”并指定目标色；否则请选择服装面料部位");
+
+  const bodyRegion = plan.regions.find((region) => region.enabled && region.part === "body");
+  const effectiveMainHex =
+    (executionMode !== "part_only" && isValidHex6(bodyRegion?.targetColor.hex)
+      ? normalizeHexColor(bodyRegion!.targetColor.hex)
+      : "") || evidence.promptHex;
+  const effectiveMainName =
+    (executionMode !== "part_only" && bodyRegion?.targetColor.name) || evidence.promptColorName;
+  const mainAuthority =
+    bodyRegion?.colorSource === "manual_main" || bodyRegion?.colorSource === "manual_region"
+      ? "selected"
+      : evidence.mainColorAuthority;
+
   const colorMap = Object.fromEntries(Object.entries(evidence.colorMap).filter(([part]) => !isHardwarePart(part)));
-  if (evidence.mainColorAuthority === "selected") colorMap.mainBody = evidence.promptHex;
-  if (!Object.keys(colorMap).length && evidence.promptHex) colorMap.mainBody = evidence.promptHex;
-  // 独立图的局部配色只读当前分析映射；人工统一色不再混入旧区域。
-  if (evidence.mode === "shared" && color.colorSelectionMode !== "uniform_override" && !evidence.regionsAnalyzed) {
-    const regions = evidence.mainColorAuthority === "selected"
-      ? unifyRegionsToMainColor(color.colorRegions, evidence.promptColorName, evidence.promptHex, color.baseHex || color.hex)
-      : color.colorRegions || [];
-    for (const region of regions) if (!isHardwarePart(region.part)) colorMap[region.part] = region.hex || region.colorName;
+  if (executionMode === "body_and_parts") {
+    if (effectiveMainHex) colorMap.mainBody = effectiveMainHex;
+    const seenKeys = new Map<string, number>();
+    for (const region of plan.regions) {
+      if (!region.enabled || region.part === "body" || isHardwarePart(region.part)) continue;
+      const baseLabel = [region.bandOrStripeIndex, region.location || region.part].filter(Boolean).join("·");
+      const count = seenKeys.get(baseLabel) || 0;
+      seenKeys.set(baseLabel, count + 1);
+      const mapKey = count ? `${baseLabel}#${count + 1}` : baseLabel;
+      const val = normalizeHexColor(region.targetColor.hex) || region.targetColor.name;
+      if (val) colorMap[mapKey] = val;
+    }
+  } else {
+    if (mainAuthority === "selected" && effectiveMainHex) colorMap.mainBody = effectiveMainHex;
+    if (!Object.keys(colorMap).length && effectiveMainHex) colorMap.mainBody = effectiveMainHex;
+    // 独立图的局部配色只读当前分析映射；人工统一色不再混入旧区域。
+    if (evidence.mode === "shared" && color.colorSelectionMode !== "uniform_override" && !evidence.regionsAnalyzed) {
+      const regions = mainAuthority === "selected"
+        ? unifyRegionsToMainColor(color.colorRegions, effectiveMainName, effectiveMainHex, color.baseHex || color.hex)
+        : color.colorRegions || [];
+      for (const region of regions) if (!isHardwarePart(region.part)) colorMap[region.part] = region.hex || region.colorName;
+    }
   }
+
   const specialSurfaceFinish = hasSpecialSurfaceFinish(color.materialFeatures);
   const useVerifiedColorOnly = color.colorSelectionMode === "uniform_override" && color.structureMode !== "explicit_variant" &&
     evidence.regionsAnalyzed && color.referenceRegionAnalysis?.profile.referenceEvidence?.fabricColors === "uniform" &&
-    evidence.mainColorAuthority === "selected" && /^#[0-9a-f]{6}$/i.test(evidence.promptHex) &&
-    !partOnly && !specialSurfaceFinish && Object.keys(colorMap).every(part => part === "mainBody");
+    mainAuthority === "selected" && /^#[0-9a-f]{6}$/i.test(effectiveMainHex) &&
+    !partOnly && executionMode === "uniform_body" && !specialSurfaceFinish && Object.keys(colorMap).every(part => part === "mainBody");
   return {
     version: 1, area,
-    mainColor: { name: evidence.promptColorName, hex: evidence.promptHex, authority: evidence.mainColorAuthority },
+    executionMode,
+    ...(hasPartOrPlan ? { regionPlanSnapshot: plan } : {}),
+    mainColor: { name: effectiveMainName, hex: effectiveMainHex, authority: mainAuthority },
     referenceImages: useVerifiedColorOnly ? [] : [...evidence.images],
     colorMap: filterRecolorMapToArea(colorMap, area), parts: structuredClone(parts), partOnly, buttons,
     occlusion: color.occlusionPolicy === "extend_uniform" && color.isUniformColor ? "extend_uniform" : "visible_only",
     specialSurfaceFinish,
-    referenceRegionsVerified: evidence.regionsAnalyzed || undefined,
+    referenceRegionsVerified: evidence.regionsAnalyzed || executionMode === "body_and_parts" || undefined,
   };
 }
 

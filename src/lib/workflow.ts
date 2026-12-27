@@ -1,4 +1,4 @@
-import { requireConfirmedGarment, confirmedGarmentFacts, confirmedGarmentSource, type ConfirmedGarmentSpec } from "./confirmed-garment";
+import { confirmedGarmentCurrent, requireConfirmedGarment, confirmedGarmentFacts, confirmedGarmentSource, type ConfirmedGarmentSpec } from "./confirmed-garment";
 import { confirmedGarmentLock } from "./confirmed-garment-lock";
 import "server-only";
 import crypto from "node:crypto";
@@ -71,6 +71,7 @@ import {
 } from "./ai/prompts/fashn-edit";
 import { inpaintPrompt, INPAINT_PROMPT_VERSION } from "./ai/prompts/inpaint";
 import { analyzePoseReferences } from "./ai/pose-reference-analysis";
+import { preparePoseSkeletonGuidance } from "./ai/pose-skeleton-verifier-service";
 import { assertDistinctPoseReferences, manualPoseSupplement, poseConsistencyJobPatch, poseTaskInstructions, POSE_QUALITY_REGRESSION_MESSAGE } from "./pose-task-contract";
 import { POSE_ANALYSIS_VERSION } from "./pose-analysis-version";
 import {
@@ -94,6 +95,8 @@ import {
 } from "./generation-performance";
 import { optimizePrompt } from "./ai/prompt-optimize";
 import { checkGarmentConsistency } from "./ai/garment-consistency";
+import { runUnifiedConsistencyCheck } from "./ai/qc-orchestrator";
+import { appendQcStageDiagnostic } from "./ai/qc-diagnostics";
 import { isOperationCancelled } from "./generation-cancel";
 import { correctionActionsFromRequest, correctionOverridePreface, lockForCorrection } from "./correction-actions";
 import { faceVisibilityPrompt } from "./ai/prompts/face-visibility";
@@ -126,6 +129,7 @@ import {
 import { randomGenerationSeed } from "./generation-seed";
 import {
   explainGenerationError,
+  generationCostDisclosure,
   providerContentSafetyStage,
   type GenerationFailureStage,
 } from "./generation-retry";
@@ -141,6 +145,7 @@ import { rotatedDimensions, normalizeToSize, padToRatio } from "./image-limits";
 import { checkCorrectionQuality } from "./correction-quality";
 import {
   checkRecolorColorMatch,
+  checkRecolorWithRegionPlan,
   resolveRecolorGroupColorConsistency,
 } from "./recolor-color-check";
 import { assertFormalImageSource, imageSourceVersions } from "./image-sources";
@@ -429,6 +434,8 @@ async function invalidate(p: Project, from: "tryon" | "pose" | "color") {
     });
 }
 
+const degradedButtonProtectionKeys = new Set<string>();
+
 async function runOne(args: {
   projectId: string;
   workflow: WorkflowType;
@@ -639,14 +646,56 @@ async function runOne(args: {
       if (Math.abs((original.width / original.height) / (current.width / current.height) - 1) > 0.005)
         throw new Error("当前图与最初纽扣底图的构图比例不同，不能准确保护原始纽扣；请使用原姿势底图重新复色");
     }
-    const buttonRegions = args.recolorTask?.buttons.mode === "preserve"
-      ? (manualRecolorButtonCheck(project.recolorRound, args.recolorRoundId, buttonSourceImage || args.images[0], sha(buttonSourceBuffer))?.regions ||
-        await locateRecolorButtons(buttonSourceBuffer, { roundId: args.recolorRoundId,
-          runtime: await resolveRecolorButtonModel(project.recolorRound?.buttonLocationModel),
-          onLocated: async regions => { await patchJob(id, { recolorButtonRegions: regions }); } })) : undefined;
+    let buttonRegions: Awaited<ReturnType<typeof locateRecolorButtons>> | undefined;
+    if (args.recolorTask?.buttons.mode === "preserve") {
+      const targetImage = buttonSourceImage || args.images[0];
+      const sourceHash = sha(buttonSourceBuffer);
+      const manualCheck = manualRecolorButtonCheck(project.recolorRound, args.recolorRoundId, targetImage, sourceHash);
+      const roundCheck = args.recolorRoundId && project.recolorRound?.id === args.recolorRoundId
+        ? project.recolorRound.recognitionChecks?.find(item => item.image === targetImage && item.passed)
+        : undefined;
+      const degradedKey = `${args.recolorRoundId || "legacy"}:${sourceHash}`;
+      if (manualCheck?.regions) {
+        buttonRegions = manualCheck.regions;
+      } else if (roundCheck) {
+        // 本轮预检已检查过该底图：有可靠轮廓则直接复用，已降级为提示词保护则不再每张重复调用视觉大模型。
+        buttonRegions = roundCheck.regions;
+      } else if (degradedButtonProtectionKeys.has(degradedKey)) {
+        buttonRegions = undefined;
+      } else {
+        try {
+          buttonRegions = await locateRecolorButtons(buttonSourceBuffer, {
+            roundId: args.recolorRoundId,
+            runtime: await resolveRecolorButtonModel(project.recolorRound?.buttonLocationModel),
+            onLocated: async regions => { await patchJob(id, { recolorButtonRegions: regions }); },
+          });
+        } catch (error) {
+          const message = error instanceof Error ? error.message : "纽扣定位未通过像素分离";
+          // 细小/浅色纽扣无法像素分离时，不强行贴回原像素，改由提示词保持原图纽扣，并记住本轮结论避免重复耗时。
+          if (/无法与周围面料可靠分离|未能可靠定位原图纽扣|纽扣选区|少于全图识别/.test(message)) {
+            if (degradedButtonProtectionKeys.size >= 80) degradedButtonProtectionKeys.clear();
+            degradedButtonProtectionKeys.add(degradedKey);
+            buttonRegions = undefined;
+          } else {
+            throw error;
+          }
+        }
+      }
+    }
     if (buttonRegions) await patchJob(id, { recolorButtonRegions: buttonRegions });
     const maskSize = await rotatedDimensions(prepared[0].buffer);
-    const providerMask = await recolorProviderMask(choice, buttonRegions, maskSize.width, maskSize.height, buttonSourceBuffer, args.mask, prepared[0].buffer);
+    let providerMask: Awaited<ReturnType<typeof recolorProviderMask>>;
+    try {
+      providerMask = await recolorProviderMask(choice, buttonRegions, maskSize.width, maskSize.height, buttonSourceBuffer, args.mask, prepared[0].buffer);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "";
+      if (buttonRegions && /无法与周围面料可靠分离|纽扣选区/.test(message)) {
+        buttonRegions = undefined;
+        providerMask = await recolorProviderMask(choice, undefined, maskSize.width, maskSize.height, buttonSourceBuffer, args.mask, prepared[0].buffer);
+      } else {
+        throw error;
+      }
+    }
     if (isOperationCancelled(currentOperationId())) return await interruptByUser();
     const preprocessMs = Date.now() - preprocessStart;
     await patchJob(id, { phase: "submitting" });
@@ -684,7 +733,17 @@ async function runOne(args: {
     failureStage = "result_received";
     const retryCount = 0;
     const apiDurationMs = Date.now() - apiStartedAt;
-    await patchJob(id, { phase: "downloading" });
+    await patchJob(id, {
+      phase: "downloading",
+      ...(generated.temporaryImageUrl
+        ? {
+            pendingResultUrl: generated.temporaryImageUrl,
+            pendingResultTrustedHost: generated.trustedImageHost,
+            pendingResultFolder: args.folder,
+            pendingResultFilename: args.filename,
+          }
+        : {}),
+    });
     const downloadStart = Date.now();
     const downloaded = generated.imageBase64
       ? {
@@ -768,27 +827,26 @@ async function runOne(args: {
       );
     }
     let recolorColorCheck;
-    // 条纹复色交由逐区域质检。整图主色可能恰好是条纹，不能用它判断衣身是否跑色。
-    if (args.workflow === "recolor" && args.recolorPartMode && !args.recolorTask?.sampledStripe) {
-      recolorColorCheck = await checkRecolorColorMatch(
-        sourceBuffers[0],
-        optimized.buffer,
-        undefined,
-        7,
-      );
-      if (!recolorColorCheck.passed)
-        recolorColorCheck.issues = [
-          `局部换色后衣身主体色与底图发生偏差（底图 ${recolorColorCheck.referenceHex || "未找到"}，结果 ${recolorColorCheck.outputHex || "未找到"}，色差 ${recolorColorCheck.distance}）；主体色应保持不变，只改指定部位`,
-        ];
-    } else if (
-      args.workflow === "recolor" && !args.recolorTask?.sampledStripe &&
-      (sourceBuffers.length >= 2 || args.recolorExpectedMainHex)
-    ) {
-      recolorColorCheck = await checkRecolorColorMatch(
-        sourceBuffers[1] || sourceBuffers[0],
-        optimized.buffer,
-        args.recolorExpectedMainHex,
-      );
+    // 使用与生成一致的区域配色快照 + 服装分割掩码 + CIEDE2000 (ΔE00) 进行无偏质检；
+    // 不再使用整图灰度世界白平衡误判主体色，也不在“主体+局部同时改色”时报错主体未保持底图。
+    if (args.workflow === "recolor" && !args.recolorTask?.sampledStripe) {
+      if (args.recolorTask?.regionPlanSnapshot || sourceBuffers[0]) {
+        recolorColorCheck = await checkRecolorWithRegionPlan({
+          basePoseBuffer: sourceBuffers[0],
+          outputBuffer: optimized.buffer,
+          plan: args.recolorTask?.regionPlanSnapshot,
+          expectedMainHex: args.recolorExpectedMainHex,
+          buttonRegions,
+        });
+      } else if (sourceBuffers.length >= 2 || args.recolorExpectedMainHex) {
+        recolorColorCheck = await checkRecolorColorMatch(
+          sourceBuffers[1] || sourceBuffers[0],
+          optimized.buffer,
+          args.recolorExpectedMainHex,
+          undefined,
+          sourceBuffers[0],
+        );
+      }
     }
     let poseColorCheck;
     if (args.workflow === "pose") {
@@ -849,7 +907,9 @@ async function runOne(args: {
             )
           : [],
       review =
-        checks.needsReview || Boolean(args.correctionPlan && !correctionCheck),
+        checks.needsReview ||
+        Boolean(args.correctionPlan && !correctionCheck) ||
+        Boolean(recolorColorCheck?.needsReviewOnly),
       finalStatus =
         Boolean(buttonProtectionIssue) || commandFailed ||
         qualityRegressed ||
@@ -895,6 +955,10 @@ async function runOne(args: {
       phase: awaitingPoseCheck ? "validating" : "success",
       outputImages: [url],
       outputImageVersions: [imageSourceVersions(url)],
+      pendingResultUrl: undefined,
+      pendingResultTrustedHost: undefined,
+      pendingResultFolder: undefined,
+      pendingResultFilename: undefined,
       error: undefined,
       errorMessage: commandFailed
         ? `咒语强制命令未完全命中：${correctionCheck?.summary || "请查看未命中项"}`
@@ -1055,6 +1119,68 @@ async function runOne(args: {
   }
 }
 
+/**
+ * 仅从服务商已返回的临时结果 URL 重新下载并落盘，绝不再次调用任何生图模型。
+ */
+export async function redownloadPendingJobResult(jobId: string) {
+  const job = await getJob(jobId);
+  if (!job) throw new Error("生成任务不存在");
+  if (!job.pendingResultUrl) throw new Error("该任务没有可重新下载的待取回图片地址");
+  if (job.outputImages.length > 0) return { url: job.outputImages[0], status: job.status };
+  const project = await getProject(job.projectId);
+  if (!project) throw new Error("所属商品项目不存在");
+
+  await patchJob(job.id, { status: "generating", requestStatus: "generating", phase: "downloading", error: undefined });
+  try {
+    const downloaded = await downloadImage(job.pendingResultUrl, undefined, job.pendingResultTrustedHost);
+    const sourceBuffer = job.inputImages[0] ? await localImage(job.inputImages[0]).catch(() => undefined) : undefined;
+    const checks = await validateOutput(downloaded.buffer, downloaded.mime, [], undefined, sourceBuffer);
+    const optimized = await optimizeFinalImage(downloaded.buffer, { preserveQuality: true });
+    const folder = job.pendingResultFolder || job.workflow;
+    const baseName = job.pendingResultFilename || `${safeSegment(project.sku)}_${job.workflow}_${job.slot || 1}.jpg`;
+    const filename = baseName.replace(
+      /\.[^.]+$/,
+      optimized.mime === "image/png" ? ".png" : optimized.mime === "image/webp" ? ".webp" : ".jpg",
+    );
+    const url = await saveOutput(project.sku, folder, filename, optimized.buffer);
+    const finishedAt = new Date().toISOString();
+    const awaitingPoseCheck = job.workflow === "pose" && Boolean(job.poseReferenceImage);
+    const nextStatus = awaitingPoseCheck ? "generating" : checks.needsReview ? "needs_review" : "success";
+    await patchJob(job.id, {
+      status: nextStatus,
+      requestStatus: nextStatus,
+      phase: awaitingPoseCheck ? "qc_queued" : "success",
+      outputImages: [url],
+      outputImageVersions: [imageSourceVersions(url)],
+      pendingResultUrl: undefined,
+      pendingResultTrustedHost: undefined,
+      pendingResultFolder: undefined,
+      pendingResultFilename: undefined,
+      error: undefined,
+      errorMessage: undefined,
+      finishedAt,
+      requestFinishedAt: finishedAt,
+      qualityIssues: checks.warnings.length ? checks.warnings : undefined,
+      qcStatus: checks.needsReview ? "NEEDS_REVIEW" : awaitingPoseCheck ? undefined : "PASS",
+    });
+    if (awaitingPoseCheck) {
+      await runUnifiedConsistencyCheck(project.id, job.id, { trigger: "auto" }).catch(() => undefined);
+    }
+    const updated = await getJob(job.id);
+    return { url, status: updated?.status || "needs_review" };
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : "重新下载失败";
+    await patchJob(job.id, {
+      status: "failed",
+      requestStatus: "failed",
+      phase: "failed",
+      error: `${detail} ${generationCostDisclosure("result_received")}`,
+      errorMessage: detail,
+    });
+    throw new Error(detail);
+  }
+}
+
 export async function executeTryon(v: {
   projectId: string;
   productType: ProductType;
@@ -1113,7 +1239,7 @@ export async function executeTryon(v: {
   const showsBack = modelAnalysis.garmentSide === "back";
   // 用户框选的主图本身就是背面视图时，它就是背面证据，不需要另外的产品背面图。
   const backImage =
-    lock.primaryView === "back" ? garmentSource : confirmedSpec.detailKeys.includes("productBackImage") ? confirmedBackGarmentImage(p, garmentSource) : undefined;
+    lock.primaryView === "back" ? garmentSource : (Array.isArray(confirmedSpec.detailKeys) && confirmedSpec.detailKeys.includes("productBackImage")) ? confirmedBackGarmentImage(p, garmentSource) : undefined;
   if (showsBack && !backImage) throw new Error(`换装已停止：${MISSING_BACK_IMAGE_ERROR}`);
   const singleGarmentModel = ["bfl", "fashn"].includes(choice.type);
   // 只能接收一张服装图的试衣模型：背面换装时把产品背面图作为这张服装图。
@@ -1373,51 +1499,11 @@ async function autoCheckRecolorConsistency(
     (result) => result.id && result.url && result.status !== "failed",
   );
   if (!candidates.length) return;
-  const project = await getProject(projectId);
-  if (!project) return;
-  await runWithConcurrency(candidates,2,async (candidate) => {
-    const job = await getJob(candidate.id!);
-    if (!job || !job.outputImages.length) return;
+  await runWithConcurrency(candidates, 2, async (candidate) => {
     try {
-      const check = await checkGarmentConsistency(project, job);
-      const issues =
-        check.status === "passed"
-          ? job.qualityIssues
-          : [
-              ...(job.qualityIssues || []),
-              ...check.issues.map((issue) => `复色校验：${issue}`),
-            ];
-      await patchJob(job.id, {
-        consistencyCheck: check,
-        ...(["failed", "needs_redo"].includes(check.status)
-          ? {
-              status: "needs_redo",
-              requestStatus: "needs_redo",
-              phase: "success",
-              error: `自动复色校验失败：${check.summary}`,
-              errorMessage: `自动复色校验失败：${check.summary}`,
-              qualityIssues: issues,
-              qcStatus: "FAIL",
-            }
-          : check.status === "needs_review"
-            ? {
-                status: "needs_review",
-                requestStatus: "needs_review",
-                qualityIssues: issues,
-                qcStatus: "NEEDS_REVIEW",
-              }
-            : { qcStatus: job.qcStatus || "PASS" }),
-      });
-    } catch (error) {
-      await patchJob(job.id, {
-        status: "needs_review",
-        requestStatus: "needs_review",
-        qcStatus: "NEEDS_REVIEW",
-        qualityIssues: [
-          ...(job.qualityIssues || []),
-          `复色一致性自动校验不可用：${error instanceof Error ? error.message : "未知错误"}`,
-        ],
-      });
+      await runUnifiedConsistencyCheck(projectId, candidate.id!, { trigger: "auto" });
+    } catch {
+      // runUnifiedConsistencyCheck(trigger:"auto") 已将失败安全回写为 needs_review，不阻断同组其他张
     }
   });
 }
@@ -1449,14 +1535,11 @@ async function autoCheckRecolorGroupColor(
       .map(async (job) => {
         const warning = groupCheck.issues[0];
         await patchJob(job.id, {
-          // 跨姿势色差可能来自自然光线差异，保留结果交给人工确认；
-          // 已被更严格单张检查判重做的结果不降级为人工审核。
-          status: job.status === "needs_redo" ? "needs_redo" : "needs_review",
-          requestStatus:
-            job.requestStatus === "needs_redo"
-              ? "needs_redo"
-              : "needs_review",
-          qcStatus: job.qcStatus === "FAIL" ? "FAIL" : "NEEDS_REVIEW",
+          // 同一色款跨姿势出现明显漂色（如一张军绿、一张变黑），直接标记需重做，
+          // 杜绝异色成片显示为绿色“生成成功”。
+          status: "needs_redo",
+          requestStatus: "needs_redo",
+          qcStatus: "FAIL",
           qualityIssues: uniqueStrings([
             ...(job.qualityIssues || []),
             `跨姿势颜色校验：${warning}`,
@@ -1594,7 +1677,9 @@ export async function executePose(v: {
   const p = await getProject(v.projectId);
   if (!p) throw new Error("项目不存在");
   const sceneSource = v.sceneSource ?? p.settings.pose?.sceneSource ?? "reference";
-  const confirmedSpec = p.confirmedGarmentSpec ? requireConfirmedGarment(p) : undefined;
+  // 复色阶段以已确认的三姿势底图为唯一服装结构依据；若第 1 步商品资料/特写后续被改动导致旧 spec 签名过期，
+  // 不应静默拦死整个独立复色批次，直接忽略过期的 spec 提示即可。
+  const confirmedSpec = p.confirmedGarmentSpec && confirmedGarmentCurrent(p) ? requireConfirmedGarment(p) : undefined;
   const choice = await resolveWorkflowModel(
     "pose",
     v.mode,
@@ -1610,20 +1695,40 @@ export async function executePose(v: {
     v.poseReferenceImages.some((image) => !image)
   )
     throw new Error("请先准备姿势01、姿势02、姿势03三张参考图");
+  const libraryReferences = p.poseTemplateSnapshot?.poses.map(item => item.referenceImagePath);
   const currentReferences = v.referenceMode === "library"
-    ? p.poseTemplateSnapshot?.poses.map(item => item.referenceImagePath)
+    ? (libraryReferences?.length ? libraryReferences : p.assets.poseReferenceImages)
     : p.assets.poseReferenceImages;
   if ((p.settings.pose?.referenceMode && p.settings.pose.referenceMode !== v.referenceMode) ||
       (currentReferences && currentReferences.some((image, index) => image !== v.poseReferenceImages[index])))
     throw new Error("姿势参考图已更换，请按当前参考图重新提交");
-  assertDistinctPoseReferences(await Promise.all(v.poseReferenceImages.map(async image => sha(await localImage(image)))), v.slot);
-  // 上传、姿势库、后台重试走同一入口，旧识别不能绕过新规则。
-  const previousAnalyses = p.settings.pose?.referenceAnalyses || [];
-  const analysesCurrent = v.poseReferenceImages.every((image) =>
-    previousAnalyses.some((item) => item.referenceImage === image && item.analysisVersion === POSE_ANALYSIS_VERSION),
+  const referenceHashes = await Promise.all(v.poseReferenceImages.map(async image => sha(await localImage(image))));
+  assertDistinctPoseReferences(referenceHashes, v.slot);
+  // 上传、姿势库、后台重试走同一入口，旧识别不能绕过新规则；
+  // 同一张图片重新落盘为新文件名时，按内容 SHA-256 直接复用已有 v6 识别结果，避免重复调用视觉模型。
+  const previousAnalyses = await Promise.all(
+    (p.settings.pose?.referenceAnalyses || []).map(async (item) => {
+      if (item.referenceImageHash) return item;
+      try {
+        return { ...item, referenceImageHash: sha(await localImage(item.referenceImage)) };
+      } catch {
+        return item;
+      }
+    }),
   );
-  const savedAnalyses = analysesCurrent
-    ? v.poseReferenceImages.map((image) => previousAnalyses.find((item) => item.referenceImage === image)!)
+  const matchedAnalyses: Array<PoseReferenceAnalysis | undefined> = v.poseReferenceImages.map((image, index) => {
+    const hash = referenceHashes[index];
+    const found = previousAnalyses.find(
+      (item) =>
+        item.analysisVersion === POSE_ANALYSIS_VERSION &&
+        (item.referenceImage === image || (item.referenceImageHash && item.referenceImageHash === hash)),
+    );
+    return found ? { ...found, referenceImage: image, referenceImageHash: hash } : undefined;
+  });
+  const savedAnalyses: PoseReferenceAnalysis[] = matchedAnalyses.every(
+    (item): item is PoseReferenceAnalysis => Boolean(item),
+  )
+    ? matchedAnalyses
     : await analyzePoseReferences(v.poseReferenceImages, {
         previous: previousAnalyses,
         onProgress: async (analyses) => {
@@ -1702,16 +1807,14 @@ export async function executePose(v: {
     stepStatuses: { ...p.stepStatuses, "3": "generating" },
   });
   const slotKey = `${choice.id}:${choice.model}`;
-  const previouslyRejected = (p.contentAuditLog || []).some(
-    (event) => event.source === "provider" && event.status === "rejected",
-  );
-  const specializedCategory = ["swimwear", "lingerie", "bodywear"].includes(
-    p.contentReview?.category || "",
-  );
+  // 火山方舟（Seedream）多图 2K 三姿势单张耗时约 80–100 秒；实测并发 2 张会导致
+  // 上游排队并跨过 ~98–115 秒空闲连接断连阈值触发 socket hang up (ECONNRESET)，
+  // 而单张串行生成均可稳定完成，因此对火山方舟三姿势固定串行排队（复色 1K 仍并行）。
   const maxConcurrency =
-    choice.type === "volcengine" && (previouslyRejected || specializedCategory)
+    choice.type === "volcengine"
       ? 1
       : generationProviderConcurrency(choice.type, v.mode);
+  const volcenginePoseSerialKey = choice.type === "volcengine" ? `${slotKey}:pose-serial` : undefined;
   let batchContentSafetyBlocked = false;
   // 已确认换装图只展示服装的一面。只发底图和姿势图时，转到背面/侧面的姿势
   // 会让模型自行编造口袋和拼接，所以必须同时发送服装证据图。
@@ -1752,26 +1855,39 @@ export async function executePose(v: {
       throw new Error(`姿势${backSlots.join("、")}已停止：${MISSING_BACK_IMAGE_ERROR}`);
   }
   const batchId = crypto.randomUUID();
+  const slotQcPromises: Array<Promise<unknown>> = [];
   const results = await Promise.all(
     slots.map(async (slot) => {
       const instruction = instructions[slot - 1],
         reference = v.poseReferenceImages[slot - 1];
       const release = await acquireProviderSlot(slotKey, maxConcurrency);
+      const releaseSerial = volcenginePoseSerialKey
+        ? await acquireProviderSlot(volcenginePoseSerialKey, 1)
+        : undefined;
       try {
-        const basePrompt = posePrompt(
-          instruction,
-          confirmedSpec?.productType || p.productType,
-          v.shotType,
-          v.faces?.[slot - 1] ?? v.face,
-          v.background,
-          protectedDetails,
-          garmentEvidence,
-          v.focus,
-          referenceSide(reference),
-          poseSpecialFinish,
-          manualPoseSupplement(v.poseInstructions?.[slot - 1]),
-          sceneSource,
-        );
+        const savedSlotSkeleton = p.settings.pose?.referenceSkeletons?.[slot - 1];
+        const skeletonGuidance = referenceTryon
+          ? null
+          : await preparePoseSkeletonGuidance(v.sourceImage, reference, savedSlotSkeleton).catch(() => null);
+        const basePrompt = [
+          posePrompt(
+            instruction,
+            confirmedSpec?.productType || p.productType,
+            v.shotType,
+            v.faces?.[slot - 1] ?? v.face,
+            v.background,
+            protectedDetails,
+            garmentEvidence,
+            v.focus,
+            referenceSide(reference),
+            poseSpecialFinish,
+            manualPoseSupplement(v.poseInstructions?.[slot - 1]),
+            sceneSource,
+          ),
+          skeletonGuidance?.constraintsText || "",
+        ]
+          .filter(Boolean)
+          .join("\n");
         const result = await runOne({
           projectId: p.id,
           workflow: "pose",
@@ -1819,15 +1935,35 @@ export async function executePose(v: {
         });
         if (result.error && providerContentSafetyStage(String(result.error)))
           batchContentSafetyBlocked = true;
+        // 单张姿势图一旦持久化，立即排入质检，与后续槽位生图重叠执行，让首张成片尽早可审核
+        if (result.id && result.url && !isOperationCancelled(currentOperationId())) {
+          void appendQcStageDiagnostic({
+            workflow: "pose",
+            projectId: p.id,
+            jobId: result.id,
+            slot,
+            checkItem: "image_saved",
+            outcome: "ok",
+          });
+          await patchJob(result.id, { phase: "qc_queued" }).catch(() => {});
+          slotQcPromises.push(
+            runUnifiedConsistencyCheck(p.id, result.id, { trigger: "auto" }).catch(() => undefined),
+          );
+        }
         return result;
       } finally {
+        releaseSerial?.();
         release();
       }
     }),
   );
   // 生成期间被暂停：不再花钱做质检，也不回写项目状态，状态已由暂停时的对账处理。
   if (isOperationCancelled(currentOperationId())) return results;
-  await autoCheckPoseConsistency(p.id, results);
+  if (slotQcPromises.length) {
+    await Promise.allSettled(slotQcPromises);
+  } else {
+    await autoCheckPoseConsistency(p.id, results);
+  }
   await rejectDuplicatePoseOutputs(results);
   await autoCheckPoseGroupColor(p.id);
   const status = slotState(await latestSlotJobs(p.id, "pose"), 3);
@@ -1891,7 +2027,9 @@ export async function executeRecolor(v: {
   const p = await getProject(v.projectId);
   if (!p) throw new Error("项目不存在");
   if (p.recolorRound || v.recolorRoundId) assertRecolorRound(p, v.recolorRoundId);
-  const confirmedSpec = p.confirmedGarmentSpec ? requireConfirmedGarment(p) : undefined;
+  // 复色阶段以已确认的三姿势底图为唯一服装结构依据；若第 1 步商品资料/特写后续被改动导致旧 spec 签名过期，
+  // 不应静默拦死整个独立复色批次，直接忽略过期的 spec 提示即可。
+  const confirmedSpec = p.confirmedGarmentSpec && confirmedGarmentCurrent(p) ? requireConfirmedGarment(p) : undefined;
   const choice = await resolveWorkflowModel(
     "recolor",
     v.mode,
@@ -1998,72 +2136,92 @@ export async function executeRecolor(v: {
   const specializedCategory = ["swimwear", "lingerie", "bodywear"].includes(
     p.contentReview?.category || "",
   );
-  // 火山会在请求已经受理后才返回文字/图片内容审核结果。同一颜色的三张
-  // 复色图若并发提交，第一张已经明确拒绝时另外两张也已产生调用记录，既
-  // 无法及时熔断，也让费用状态更难核对。复色在火山上固定串行；第一张
-  // 通过后才会提交下一张，其他服务仍沿用原并发策略。
+  // 敏感类目（泳衣/内衣等）或历史已被服务商拒审的素材保持串行，便于第一时间熔断；
+  // 常规服装复色允许 3 路并发，大幅缩短整批（如 6 色 × 3 姿势 = 18 张）的等待时间。
   const maxConcurrency =
-    choice.type === "volcengine"
+    previouslyRejected || specializedCategory
       ? 1
-      : previouslyRejected || specializedCategory
-        ? 1
-        : generationProviderConcurrency(choice.type, v.mode);
+      : Math.min(3, Math.max(3, generationProviderConcurrency(choice.type, v.mode)));
   let batchContentSafetyBlocked = false;
   const batchId = crypto.randomUUID();
-  const newResults = await Promise.all(
-    slots.map(async (slot) => {
-      const source = sources[slot - 1];
-      if (!source)
-        return { slot, status: "failed" as const, error: "对应姿势图不存在" };
-      const baseRefs = [source, ...task.referenceImages];
-      const approved = v.approvedResultImage && v.approvedResultImage !== source ? v.approvedResultImage : undefined;
-      const refs = approved ? [...baseRefs, approved] : baseRefs;
-      const expectedMainHex = !task.partOnly && /^#[0-9A-F]{6}$/i.test(task.mainColor.hex) && !task.specialSurfaceFinish
-        ? task.mainColor.hex : undefined;
-      const prompt = currentRecolorPrompt(task, confirmedSpec?.buttonCount, approved ? refs.length : undefined);
-      const release = await acquireProviderSlot(slotKey, maxConcurrency);
-      try {
-        const result = await runOne({
-          projectId: p.id,
-          workflow: "recolor",
-          mode: v.mode,
-          modelSlot: v.modelPreference,
-          images: refs,
-          prompt,
-          promptVersion: RECOLOR_TASK_PROMPT_VERSION,
-          recolorTask: task,
-          recolorRoundId: v.recolorRoundId,
-          folder: `recolor/${safeSegment(v.colorName)}`,
-          filename: `${safeSegment(p.sku)}_${safeSegment(v.colorName)}_pose${String(slot).padStart(2, "0")}.jpg`,
-          slot,
-          otherHashes: hashes,
-          targetColorId: targetId,
-          colorName: v.colorName,
-          sourceModelImage: source,
-          confirmedGarmentSpec: confirmedSpec ? buildConfirmedTryOnEditTask(confirmedSpec, recolorCorrectionActions).confirmedGarmentSpec : undefined,
-          batchId,
-          correctionPlan: v.correctionPlan,
-          correctionQualityBaseline: v.correctionQualityBaseline,
-          enforceSourceQuality: true,
-          // 无论是独立图、共享裁图还是人工色卡，只要当前色款已有
-          // 可用 HEX，就必须用同一目标做本地 Lab 验收；不再从包含邻衣与
-          // 背景的裁图里重新猜主色。
-          recolorExpectedMainHex: expectedMainHex,
-          recolorPartMode: task.partOnly,
-          editInstruction: currentRecolorEditInstruction(task),
-          submissionGuard: () =>
-            batchContentSafetyBlocked
-              ? "同批前一张图片已被服务商拒绝；为避免重复调用和可能的重复费用，本张没有提交。请先更换或调整对应参考素材，再手动生成。"
-              : undefined,
-        });
-        if (result.error && providerContentSafetyStage(String(result.error)))
-          batchContentSafetyBlocked = true;
-        return result;
-      } finally {
-        release();
+  const runSlot = async (slot: number, anchorUrl?: string) => {
+    const source = sources[slot - 1];
+    if (!source)
+      return { slot, status: "failed" as const, error: "对应姿势图不存在" };
+    const baseRefs = [source, ...task.referenceImages];
+    const resolvedApproved = v.approvedResultImage || anchorUrl;
+    const approved = resolvedApproved && resolvedApproved !== source ? resolvedApproved : undefined;
+    const refs = approved ? [...baseRefs, approved] : baseRefs;
+    const expectedMainHex = !task.partOnly && /^#[0-9A-F]{6}$/i.test(task.mainColor.hex) && !task.specialSurfaceFinish
+      ? task.mainColor.hex : undefined;
+    const prompt = currentRecolorPrompt(task, confirmedSpec?.buttonCount, approved ? refs.length : undefined);
+    const release = await acquireProviderSlot(slotKey, maxConcurrency);
+    try {
+      const result = await runOne({
+        projectId: p.id,
+        workflow: "recolor",
+        mode: v.mode,
+        modelSlot: v.modelPreference,
+        images: refs,
+        prompt,
+        promptVersion: RECOLOR_TASK_PROMPT_VERSION,
+        recolorTask: task,
+        recolorRoundId: v.recolorRoundId,
+        folder: `recolor/${safeSegment(v.colorName)}`,
+        filename: `${safeSegment(p.sku)}_${safeSegment(v.colorName)}_pose${String(slot).padStart(2, "0")}.jpg`,
+        slot,
+        otherHashes: hashes,
+        targetColorId: targetId,
+        colorName: v.colorName,
+        sourceModelImage: source,
+        confirmedGarmentSpec: confirmedSpec ? buildConfirmedTryOnEditTask(confirmedSpec, recolorCorrectionActions).confirmedGarmentSpec : undefined,
+        batchId,
+        correctionPlan: v.correctionPlan,
+        correctionQualityBaseline: v.correctionQualityBaseline,
+        enforceSourceQuality: true,
+        // 无论是独立图、共享裁图还是人工色卡，只要当前色款已有
+        // 可用 HEX，就必须用同一目标做本地 Lab 验收；不再从包含邻衣与
+        // 背景的裁图里重新猜主色。
+        recolorExpectedMainHex: expectedMainHex,
+        recolorPartMode: task.partOnly,
+        editInstruction: currentRecolorEditInstruction(task),
+        submissionGuard: () =>
+          batchContentSafetyBlocked
+            ? "同批前一张图片已被服务商拒绝；为避免重复调用和可能的重复费用，本张没有提交。请先更换或调整对应参考素材，再手动生成。"
+            : undefined,
+      });
+      if (result.error && providerContentSafetyStage(String(result.error)))
+        batchContentSafetyBlocked = true;
+      // 每张复色结果落盘后立即进入视觉质检，无需等待整批生成完成，缩短总耗时。
+      if (result && "id" in result && result.id && "url" in result && result.url) {
+        void runUnifiedConsistencyCheck(p.id, result.id, { trigger: "auto" }).catch(() => {});
       }
-    }),
-  );
+      return result;
+    } finally {
+      release();
+    }
+  };
+
+  // 同款多姿势自动锚定：先生成第 1 张姿势图，拿到其成片后作为“跨姿势颜色锚定图”
+  // 并行发给其余姿势（姿势 2/3/4），彻底杜绝同一色款在不同姿势里漂成两种颜色（例如一张军绿、一张变黑）。
+  let newResults: Array<Awaited<ReturnType<typeof runSlot>>>;
+  if (!v.approvedResultImage && slots.length >= 2) {
+    const existingAnchor = completedRoundJobs.find((job) => job.outputImages[0])?.outputImages[0];
+    if (existingAnchor) {
+      newResults = await Promise.all(slots.map((slot) => runSlot(slot, existingAnchor)));
+    } else {
+      const [firstSlot, ...restSlots] = slots;
+      const firstResult = await runSlot(firstSlot);
+      const anchorUrl =
+        firstResult && "url" in firstResult && typeof firstResult.url === "string" && firstResult.status !== "needs_redo"
+          ? firstResult.url
+          : undefined;
+      const restResults = await Promise.all(restSlots.map((slot) => runSlot(slot, anchorUrl)));
+      newResults = [firstResult, ...restResults];
+    }
+  } else {
+    newResults = await Promise.all(slots.map((slot) => runSlot(slot)));
+  }
   const results = [...newResults, ...completedRoundJobs.map(job => ({ id: job.id, slot: job.slot!, url: job.outputImages[0], provider: job.provider, providerId: job.providerId || "", providerType: job.providerType || "", model: job.model, status: job.status }))];
   if (isOperationCancelled(currentOperationId())) return results;
   await autoCheckRecolorConsistency(p.id, newResults);

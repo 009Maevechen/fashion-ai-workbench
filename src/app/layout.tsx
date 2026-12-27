@@ -8,8 +8,8 @@ import ProductionNavigationGuard from "@/components/workbench/ProductionNavigati
 import { Suspense } from "react";
 
 export const metadata = {
-  title: { default: "AI服装工作台", template: "%s｜AI服装工作台" },
-  description: "跨境电商服装图片生产工作台。",
+  title: { default: "跨境视觉服务系统", template: "%s｜跨境视觉服务系统" },
+  description: "跨境视觉服务系统。",
   icons: { icon: "/icon.png", apple: "/apple-touch-icon.png" },
 };
 export default function Layout({ children }: { children: React.ReactNode }) {

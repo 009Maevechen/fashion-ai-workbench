@@ -16,6 +16,8 @@ const TYPE_LABEL: Record<ApiProviderType, string> = {
   fashn: "FASHN",
   bfl: "BFL / FLUX",
   volcengine: "火山方舟",
+  gemini: "Google Gemini (Nano Banana)",
+  dashscope: "阿里云百炼 (千问)",
   flux: "FLUX兼容接口",
   custom: "自定义兼容接口",
   deepseek: "DeepSeek 文本模型",

@@ -13,7 +13,8 @@ import {localColorFallbackResult,visualFailureReason} from "./color-analysis-fal
 import { colorAnalysisCacheKey, getCachedColorAnalysis, putCachedColorAnalysis } from "../color-analysis-cache";
 import { surfaceFinishMaterialText } from "../surface-finish";
 import { auditColorCount, nameContradictsHex } from "../color-count-audit";
-import { resolveAutoStripeColor } from "../auto-stripe-color";
+import { detectAutoStripeColorFromRegion, resolveAutoStripeColor } from "../auto-stripe-color";
+import { detectAutoColorCropRegion } from "../auto-color-crop";
 import type { TargetColor } from "../db";
 import { describeColorAnalysisError } from "./color-analysis-error";
 import type { ColorAnalysisImageSize } from "./color-analysis-normalize";
@@ -131,8 +132,8 @@ export async function analyzeGarmentColors(
     if (cached?.colors?.length) return { ...cached, analysisSource: "cache" };
   }
   const [normalized,normalizedBase]=await Promise.all([
-    resizeToJpeg(input,1280,88),
-    baseInput?resizeToJpeg(baseInput,1280,88):Promise.resolve(undefined),
+    resizeToJpeg(input,960,82),
+    baseInput?resizeToJpeg(baseInput,960,82):Promise.resolve(undefined),
   ]);
 
   try {
@@ -161,11 +162,10 @@ export async function analyzeGarmentColors(
     ]);
     if(!remoteAnalysis.ok)return {...localColorFallbackResult(structured,remoteAnalysis.error),analysisSource:"local-pixels" as const,failureReason:visualFailureReason(remoteAnalysis.error)};
     let parsed = parseColorAnalysisPayload(remoteAnalysis.raw, coordinateSize);
-    // 自检：图里有几件，识别结果就必须是几款；名字必须和色值对得上。发现问题带着具体提示再识别一次
-    // （只是一次文字识别调用，不生成图片）。重试失败或结果更差时保留第一次的结果，并如实标记人工确认。
+    // 仅在真正漏件或多件（countProblem）时重跑一次；颜色与命名一律以框内真实像素吸色为准，不再白跑第二次大模型。
     let audit = auditColorCount(parsed.garmentCount, parsed.colors);
     let retried = false;
-    if (audit.retryHint) {
+    if (audit.countProblem && audit.retryHint) {
       retried = true;
       try {
         const retryPrompt = `${stripePrompt}\n【上一次识别有误，请重新数并纠正】${audit.retryHint}。请重新仔细数一遍图中不同颜色的服装件数，逐件列出，不要漏件，名字必须和色值一致。`;
@@ -188,32 +188,74 @@ export async function analyzeGarmentColors(
 
     // 视觉语义与本地 Lab 感知色差表交叉校准，不再额外调用一次颜色命名模型。
     const detectedNames=new Map(parsed.colors.map(item=>[item.hex.toUpperCase(),item.name]));
-    const stripePixels = parsed.colors.some((item) => item.stripeSampleBoxes.length >= 2)
-      ? await sharp(input).rotate().resize({ width: 1600, height: 1600, fit: "inside", withoutEnlargement: true })
-        .toColourspace("srgb").ensureAlpha().raw().toBuffer({ resolveWithObject: true })
-      : undefined;
-    const resolvedColors = await Promise.all(parsed.colors.map(async (item) => {
+    // 始终解码像素图，保证每一款都能在框内精准汲取主体色与条纹色（不再依赖模型是否返回 stripeSampleBoxes）
+    const stripePixels = await sharp(input).rotate().resize({ width: 1400, height: 1400, fit: "inside", withoutEnlargement: true })
+      .toColourspace("srgb").ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+    const allAutoCropCandidates = parsed.colors.map((item, idx) => ({
+      id: `variant-${idx}`,
+      name: item.name,
+      hex: item.hex.toUpperCase(),
+    }));
+    const resolvedColors = await Promise.all(parsed.colors.map(async (item, index) => {
       const remoteHex = item.hex.toUpperCase();
-      const localPalette=await extractColorwayPalette(normalized,item.boundingBox);
-      const localMatch=[...localPalette].sort((left,right)=>colorDistance(left.hex,remoteHex)-colorDistance(right.hex,remoteHex))[0];
-      const evidenceDistance=localMatch?colorDistance(localMatch.hex,remoteHex):Number.POSITIVE_INFINITY;
-      const reliablePixelEvidence=Boolean(localMatch&&localMatch.pixelRatio>=.015&&evidenceDistance<=22);
-      const upper=reliablePixelEvidence?localMatch!.hex.toUpperCase():remoteHex;
+      // 若模型未给出有效 boundingBox，先用本地像素算法自动定位该色款区域
+      let effectiveBox = item.boundingBox;
+      if (!effectiveBox || effectiveBox.width < 0.05 || effectiveBox.height < 0.08) {
+        const autoLocated = await detectAutoColorCropRegion(
+          normalized,
+          allAutoCropCandidates[index],
+          allAutoCropCandidates,
+        );
+        effectiveBox = autoLocated.region;
+      }
+      const localPalette=await extractColorwayPalette(normalized,effectiveBox);
+      // 每一款强制从原图框内真实像素吸取主体色（按像素占比最高的主色簇优先，不再用模型猜测色覆盖真实像素色）
+      const dominantLocal=[...localPalette].sort((left,right)=>right.pixelRatio-left.pixelRatio)[0];
+      const closestLocal=[...localPalette].sort((left,right)=>colorDistance(left.hex,remoteHex)-colorDistance(right.hex,remoteHex))[0];
+      const pickedLocal=
+        closestLocal && closestLocal.pixelRatio>=.12 && colorDistance(closestLocal.hex,remoteHex)<=24
+          ? closestLocal
+          : dominantLocal;
+      const evidenceDistance=pickedLocal?colorDistance(pickedLocal.hex,remoteHex):Number.POSITIVE_INFINITY;
+      const reliablePixelEvidence=Boolean(pickedLocal&&pickedLocal.pixelRatio>=.015);
+      // 只要框内有真实像素，就强制使用实拍吸取的真实 HEX
+      const upper=reliablePixelEvidence?pickedLocal!.hex.toUpperCase():remoteHex;
       const evidenceConfidence=reliablePixelEvidence
-        ?Math.max(.55,Math.min(.98,.55+localMatch!.pixelRatio*.55+(22-evidenceDistance)/70))
-        :(item.boundingBox?.width&&item.boundingBox?.height ? .5 : .4);
-      const confidence=Math.min(.98,Number((item.confidence*.7+evidenceConfidence*.3).toFixed(3)));
+        ?Math.max(.72,Math.min(.98,.72+pickedLocal!.pixelRatio*.26))
+        :(effectiveBox?.width&&effectiveBox?.height ? .5 : .4);
+      const confidence=Math.min(.98,Number((item.confidence*.5+evidenceConfidence*.5).toFixed(3)));
       const hexName=readableColorName(upper,[]);
       const nameConflictsWithHex=nameContradictsHex(item.name,upper);
-      // 模型起的名字和这一件的色值明显对不上（粉色叫成米白色）时，以色值为准，不信这个名字。
+      // 模型起的名字和实拍吸取的真实色值对不上时，直接以实拍吸取的色值为准自动命名。
       const name=nameConflictsWithHex?hexName:chooseSpecificColorName(item.name,hexName);
       const detectedTrimPart=normalizeTrimPart(item.trimPart,item.designDetails);
-      const colorRegions=item.colorRegions.map(region=>({...region,hex:region.hex.toUpperCase()}));
-      const complexColorway=isComplexColorPart(detectedTrimPart)||colorRegions.some(region=>isComplexColorPart(region.part));
-      const trimPart=complexColorway?detectedTrimPart:"";
-      const trimColorName=complexColorway?item.trimColorName:"";
-      const trimHex=complexColorway?item.trimHex.toUpperCase():"";
-      const hasVisiblePattern=colorRegions.some(region=>isComplexColorPart(region.part))||item.designDetails.some(detail=>/波点|圆点|条纹|格纹|印花|刺绣|Logo|字母|花卉/i.test(detail));
+      // 优先使用像素级“上下衣身夹心条纹带”自动识别精准条纹色（排除了相邻色款和背景干扰）
+      const pixelStripe = effectiveBox
+        ? detectAutoStripeColorFromRegion(
+            { data: stripePixels.data, width: stripePixels.info.width, height: stripePixels.info.height, channels: stripePixels.info.channels },
+            effectiveBox,
+            upper,
+          )
+        : undefined;
+      // 若款内存在明显对比色簇（条纹/包边），优先采用像素级条纹识别结果，其次回退到局部对比色簇
+      const contrastLocal=pixelStripe
+        ? { hex: pixelStripe.hex, pixelRatio: 0.1 }
+        : (reliablePixelEvidence
+          ? [...localPalette]
+              .filter(entry=>entry.pixelRatio>=.02&&colorDistance(entry.hex,upper)>=26)
+              .sort((left,right)=>right.pixelRatio-left.pixelRatio)[0]
+          : undefined);
+      const colorRegions=item.colorRegions.map(region=>({
+        ...region,
+        colorName: contrastLocal&&isComplexColorPart(region.part)?readableColorName(contrastLocal.hex,[]):region.colorName,
+        hex:(contrastLocal&&isComplexColorPart(region.part)?contrastLocal.hex:region.hex).toUpperCase(),
+      }));
+      const detectedStrongStripe = Boolean(pixelStripe && pixelStripe.sampleCount >= 20);
+      const complexColorway=isComplexColorPart(detectedTrimPart)||colorRegions.some(region=>isComplexColorPart(region.part))||detectedStrongStripe;
+      const trimPart=complexColorway?(detectedTrimPart || (detectedStrongStripe ? "条纹" : "")):"";
+      const trimColorName=complexColorway?(contrastLocal?readableColorName(contrastLocal.hex,[]):item.trimColorName):"";
+      const trimHex=complexColorway?(contrastLocal?contrastLocal.hex.toUpperCase():item.trimHex.toUpperCase()):"";
+      const hasVisiblePattern=colorRegions.some(region=>isComplexColorPart(region.part))||item.designDetails.some(detail=>/波点|圆点|条纹|格纹|印花|刺绣|Logo|字母|花卉/i.test(detail))||detectedStrongStripe;
       const specialFinish=item.surfaceFinish!=="none";
       const isUniformColor=item.isUniformColor&&!specialFinish&&!hasVisiblePattern&&colorRegions.length===0;
       // 特殊表面工艺写进 materialFeatures，复色提示词和验收都读这一段。
@@ -224,40 +266,46 @@ export async function analyzeGarmentColors(
       const structureNeedsReview=recolorStructureNeedsReview(item.styleRelation,item.structureDifferenceConfidence,item.structureDifferences,item.occlusion);
       const colorEvidenceNeedsReview=!reliablePixelEvidence;
       const reviewReason=colorEvidenceNeedsReview
-        ?localMatch
-          ?`当前颜色款的视觉判断与框内像素色差较大（ΔE ${evidenceDistance.toFixed(1)}），请检查主体色与框选范围`
-          :"当前颜色款缺少可靠的框内像素证据，请重新框选完整单件服装"
+        ?"当前颜色款缺少可靠的框内像素证据，请重新框选完整单件服装"
         :structureNeedsReview
         ?"颜色款结构差异证据不足或被遮挡，请确认；未确认前必须沿用原款布局"
         :occlusionNeedsReview
         ?item.occlusionReason||"参考图存在遮挡，且无法确认整件服装为统一颜色，禁止自动推断遮挡区域"
         :undefined;
+      void evidenceDistance;
       const nameReviewReason=nameConflictsWithHex?`模型给这件起的名字“${item.name}”与色值 ${upper} 对不上，已改用按色值得出的“${name}”，请核对`:undefined;
       const hasStripe = /条纹|stripe/i.test(trimPart) || colorRegions.some(({ part }) => /条纹|stripe/i.test(part));
-      const stripe = hasStripe && !specialFinish && stripePixels && item.boundingBox && !audit.countProblem
+      const boxStripe = hasStripe && !specialFinish && effectiveBox && !audit.countProblem
         ? resolveAutoStripeColor({ data: stripePixels.data, width: stripePixels.info.width, height: stripePixels.info.height }, {
-          hex: upper, trimPart, trimHex, colorRegions, boundingBox: item.boundingBox,
+          hex: upper, trimPart, trimHex, colorRegions, boundingBox: effectiveBox,
           stripeSampleBoxes: item.stripeSampleBoxes.filter((box) => box !== undefined),
         })
         : undefined;
+      const stripe = boxStripe || (hasStripe && !specialFinish && pixelStripe && !audit.countProblem
+        ? { name: pixelStripe.name, hex: pixelStripe.hex, regions: pixelStripe.regions }
+        : undefined);
       const otherPattern = colorRegions.some(({ part }) =>
         isComplexColorPart(part) && !/条纹|stripe/i.test(part),
       ) || (isComplexColorPart(trimPart) && !/条纹|stripe/i.test(trimPart));
-      const verifiedStripe = stripe && !otherPattern && reliablePixelEvidence && structureMode === "same_style" &&
+      // 仅当模型明确提供了多点条纹采样框且无其他图案时标为“纯同底色条纹款”sampledStripe；
+      // 多底色条纹款（如 R19589 6色）保留主体色名，通过 trimColorName/trimHex 精准保存条纹色。
+      const verifiedStripe = boxStripe && !otherPattern && reliablePixelEvidence && structureMode === "same_style" &&
         !structureNeedsReview && !item.structureDifferences.length;
       const calibratedRegions = stripe ? colorRegions.map((region) =>
-        stripe.regions.includes(region.part) ? { ...region, colorName: stripe.name, hex: stripe.hex } : region,
+        stripe.regions.includes(region.part) || /条纹|stripe/i.test(region.part)
+          ? { ...region, colorName: stripe.name, hex: stripe.hex }
+          : region,
       ) : colorRegions;
       const calibratedTrim = stripe && /条纹|stripe/i.test(trimPart)
         ? { trimColorName: stripe.name, trimHex: stripe.hex }
         : { trimColorName, trimHex };
       const stripeNeedsReview = hasStripe && !stripe;
       return {
-        ...item, hex: upper, confidence, ...calibratedTrim, name, trimPart,
+        ...item, boundingBox: effectiveBox, hex: upper, confidence, ...calibratedTrim, name, trimPart,
         colorRegions: calibratedRegions, isUniformColor, materialFeatures,
-        generationName: verifiedStripe ? `${stripe.name}条纹` : generationColorName(name, calibratedTrim.trimColorName, trimPart, calibratedRegions),
+        generationName: verifiedStripe ? `${boxStripe.name}条纹` : generationColorName(name, calibratedTrim.trimColorName, trimPart, calibratedRegions),
         occlusionPolicy, structureMode,
-        ...(verifiedStripe ? { sampledStripe: { ...stripe, source: "automatic" as const } } : {}),
+        ...(verifiedStripe ? { sampledStripe: { ...boxStripe, source: "automatic" as const } } : {}),
         stripeNeedsReview,
         needsReview: !verifiedStripe && (colorEvidenceNeedsReview || occlusionNeedsReview || structureNeedsReview || nameConflictsWithHex || stripeNeedsReview),
         reviewReason: verifiedStripe ? undefined : reviewReason || nameReviewReason || (stripeNeedsReview ? "条纹取样证据不足，请核对颜色或手动校色" : undefined),

@@ -70,8 +70,17 @@ export function resolveRecolorReferenceEvidence(
   // 用户取色后的“统一单色”模式不再提供参考图；但带金箔、涂层等特殊表面工艺的款式
   // 必须继续让模型看到参考图，否则材质只剩一句文字，会被画成普通纯色布。
   const keepsSpecialFinish = hasSpecialSurfaceFinish(color?.materialFeatures);
+  const hasMultiRegionEvidence = Boolean(
+    color?.partRecolor?.enabled ||
+      color?.regionPlan?.regions?.some((region) => region.enabled && region.part !== "body") ||
+      (color && isComplexColorway(color)) ||
+      (color?.colorRegions && color.colorRegions.length > 0),
+  );
   const uniformOverride =
-    color?.colorSelectionMode === "uniform_override" && !keepsSpecialFinish && !needsReferenceRegionAnalysis(color);
+    color?.colorSelectionMode === "uniform_override" &&
+    !keepsSpecialFinish &&
+    !needsReferenceRegionAnalysis(color) &&
+    !hasMultiRegionEvidence;
   const activeIndependent = uniformOverride
     ? undefined
     : activeIndependentReference(color);

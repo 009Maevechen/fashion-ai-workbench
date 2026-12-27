@@ -204,5 +204,5 @@ test("Windows 桌面安装包启用独立界面适配和系统身份", () => {
   assert.match(globalStyles, /Windows 桌面安装包/);
   assert.match(globalStyles, /Segoe UI Variable/);
   assert.match(globalStyles, /@media \(forced-colors: active\)/);
-  assert.match(electronMain, /setAppUserModelId\("com\.ai-fashion-workbench\.desktop"\)/);
+  assert.match(electronMain, /setAppUserModelId\("com\.cross-border-visual-service-system\.desktop"\)/);
 });

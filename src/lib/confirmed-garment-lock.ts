@@ -17,7 +17,8 @@ export function confirmedGarmentLock(project: Project): GarmentDetailLock {
   if (spec.buttonCount !== undefined) fields.buttonCount = {
     value: String(spec.buttonCount), confidence: 1, visibility: spec.buttonCount === 0 ? "not_applicable" : "visible", sourceRoles: ["manual_confirmed_profile"],
   };
-  const selectedProject = { ...project, assets: Object.fromEntries(Object.entries(project.assets).filter(([key]) => spec.detailKeys.includes(key as typeof spec.detailKeys[number]))) as Project["assets"] };
+  const safeDetailKeys = Array.isArray(spec.detailKeys) ? spec.detailKeys : [];
+  const selectedProject = { ...project, assets: Object.fromEntries(Object.entries(project.assets).filter(([key]) => safeDetailKeys.includes(key as typeof spec.detailKeys[number]))) as Project["assets"] };
   return { version: "garment-detail-lock-v2", status: "locked", sourceImage: source, sourceSignature: spec.sourceSignature,
     productType: spec.productType, fields, protectedDetails: [], issues: [], lockedAt: spec.confirmedAt,
     primaryView: spec.primaryView || (source === project.assets.productBackImage ? "back" : "unknown"),

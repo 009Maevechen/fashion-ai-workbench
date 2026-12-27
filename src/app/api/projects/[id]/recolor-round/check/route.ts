@@ -12,6 +12,7 @@ import { buttonProtectionMask, buttonRegionsSchema, validateButtonRegions, type 
 import { sha } from "@/lib/ai/validators";
 import { rotatedDimensions } from "@/lib/image-limits";
 import { computeTargetSize, resolveSizeTier } from "@/lib/generation-size";
+import { classifyRecolorBatchOperation } from "@/lib/recolor-operation-state";
 
 const schema = z.object({ recolorRoundId: z.string().uuid(), colorIds: z.array(z.string()).optional(),
   expectedSources: z.array(z.string().startsWith("/api/files/")).min(2).max(4).optional(),
@@ -47,12 +48,29 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     if (targetColors.length !== colorIds.length) throw new Error("所选色款已变化，请刷新后再预检");
     if (input.expectedSources) {
       const existing = await listOperations(project.id);
-      const alreadySubmitted = existing.some(operation => {
-        const payload = operation.payload as Record<string, unknown>;
-        return operation.workflow === "recolor" && payload.recolorRoundId === input.recolorRoundId &&
-          colorIds.includes(String(payload.targetColorId)) && !payload.slot;
-      });
-      if (alreadySubmitted) throw new Error("所选颜色里已有本轮整组任务，请重试需要处理的单张，或开启新一轮复色");
+      for (const color of targetColors) {
+        const hasResults = Boolean(
+          (color.poseResults || []).some(Boolean) ||
+            (color.confirmedPoseResults || []).some(Boolean),
+        );
+        const state = classifyRecolorBatchOperation(
+          existing,
+          input.recolorRoundId,
+          color.id,
+          hasResults,
+        );
+        if (state.state === "active") {
+          throw new Error(`颜色款“${color.userConfirmedName || color.name}”本轮整组任务正在排队或执行中，请等待完成`);
+        }
+        if (state.state === "submitted_or_completed") {
+          throw new Error(
+            state.uncertainSubmission
+              ? `颜色款“${color.userConfirmedName || color.name}”${state.reason}`
+              : `颜色款“${color.userConfirmedName || color.name}”已有本轮整组任务，请重试需要处理的单张，或开启新一轮复色`,
+          );
+        }
+        // state === "pre_submission_failed"（提交前失败且未创建任何单张任务）：允许当前轮次重新提交该色款
+      }
     }
     const selection = input.buttonLocationModel || project.recolorRound?.buttonLocationModel;
     const needsButtonProtection = !targetColors.length || targetColors.some((color) => buildRecolorTask(color, area).buttons.mode === "preserve");
@@ -75,24 +93,33 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
           }
           const verified = !input.buttonLocationModel && manualRecolorButtonCheck(project.recolorRound, input.recolorRoundId, image, sourceHash);
           if (verified) return { ...verified, slot: check.slot };
-          regions = await locateRecolorButtons(source, { roundId: input.recolorRoundId, runtime, onLocated: async value => { regions = value; } });
+          regions = await Promise.race([
+            locateRecolorButtons(source, { roundId: input.recolorRoundId, runtime, onLocated: async value => { regions = value; } }),
+            new Promise<never>((_, reject) =>
+              setTimeout(() => reject(new Error("纽扣定位超时，已降级为提示词保护")), 25_000),
+            ),
+          ]);
           return { ...check, passed: true, regions };
         } catch (error) {
-          return { ...check, passed: false, regions, error: error instanceof Error ? error.message : "识别检查失败" };
+          const message = error instanceof Error ? error.message : "识别检查失败";
+          // 人工补标提交仍然严格校验；自动识别遇到细小/浅色/窄门襟纽扣无法像素分离或超时时，
+          // 降级为提示词级纽扣保护（不做像素硬贴回），避免整批复色被长时间卡住或永久锁死。
+          if (!manual.has(image) && /无法与周围面料可靠分离|未能可靠定位原图纽扣|纽扣选区|少于全图识别|纽扣定位超时/.test(message)) {
+            return { ...check, passed: true, regions: undefined };
+          }
+          return { ...check, passed: false, regions, error: message };
         }
       })),
-      (async () => {
-        const results: Array<{ id: string; passed: boolean; error?: string }> = [];
-        for (const id of colorIds) {
+      Promise.all(
+        colorIds.map(async (id): Promise<{ id: string; passed: boolean; error?: string }> => {
           try {
             await ensureRecolorRegionAnalysis(project.id, id, undefined, { roundId: input.recolorRoundId, area });
-            results.push({ id, passed: true });
+            return { id, passed: true };
           } catch (error) {
-            results.push({ id, passed: false, error: error instanceof Error ? error.message : "配色识别失败" });
+            return { id, passed: false, error: error instanceof Error ? error.message : "配色识别失败" };
           }
-        }
-        return results;
-      })(),
+        }),
+      ),
     ]);
     const buttonPassed = checks.every((check) => check.passed);
     const updated = await updateProjectWith(project.id, (current) => {

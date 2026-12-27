@@ -32,7 +32,7 @@ import ColorCropper, { type CropRegion } from "./ColorCropper";
 import GenerationControls from "./GenerationControls";
 import LazyThumbnail from "./LazyThumbnail";
 import { projectStepHref } from "@/lib/project-navigation";
-import { modelAccessLabel } from "@/lib/ai/provider-model-status";
+import { modelAccessLabel, workflowModelBlockReason } from "@/lib/ai/provider-model-status";
 import SheinPoseSkill from "@/components/SheinPoseSkill";
 import { DEFAULT_FASHN_TRYON_MODEL, fashnCreditsPerImage } from "@/lib/ai/provider-contracts";
 import { confirmedGarmentCurrent, confirmedGarmentFacts, confirmedGarmentUsesCurrentPhoto, requireConfirmedGarment } from "@/lib/confirmed-garment";
@@ -183,15 +183,26 @@ export default function TryonPanel({
       : health.tryonProvider === "volcengine"
         ? "Seedream 5.0"
         : "BFL VTO";
-  const configured = routed
-    ? (route.primary.usable ?? route.primary.configured)
-    : health.tryonProvider === "custom"
+  const legacyConfigured =
+    health.tryonProvider === "custom"
       ? health.custom
       : mode === "quality"
         ? health.fashn
         : health.tryonProvider === "volcengine"
           ? health.volcengine
           : health.bfl;
+  const configured = routed
+    ? Boolean(route.primary.configured && (route.primary.usable ?? true))
+    : legacyConfigured;
+  const modelBlockReason = routed
+    ? workflowModelBlockReason(route.primary, "当前模型 API 尚未配置")
+    : !legacyConfigured
+      ? health.tryonProvider === "custom"
+        ? "请到模型设置完成连接"
+        : mode === "quality"
+          ? "请到模型设置配置精细模式服务"
+          : "当前模型 API 尚未配置"
+      : "";
   const modelName = routed
     ? route.primary.model
     : health.tryonProvider === "custom"
@@ -1152,6 +1163,7 @@ export default function TryonPanel({
                         !model.url ||
                         !configured
                       }
+                      title={modelBlockReason || undefined}
                       onClick={() => run(() => start())}
                     >
                       {busy || autoTryonPending ? busyLabel : "▷ 开始换装"}
@@ -1164,14 +1176,8 @@ export default function TryonPanel({
                       clearWorkflowErrors={clearWorkflowErrors}
                       run={run}
                     />
-                    <div className="status-line">
-                      {configured
-                        ? "输入与设置会保存在当前项目"
-                        : health.tryonProvider === "custom"
-                          ? "请到模型设置完成连接"
-                          : mode === "quality"
-                            ? "请到模型设置配置精细模式服务"
-                            : "当前模型 API 尚未配置"}
+                    <div className={`status-line${modelBlockReason ? " danger-text" : ""}`}>
+                      {modelBlockReason || "输入与设置会保存在当前项目"}
                     </div>
                   </div>
                 </div>

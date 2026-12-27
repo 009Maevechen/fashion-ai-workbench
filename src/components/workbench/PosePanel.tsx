@@ -22,9 +22,10 @@ import { useProjectDraftAutosave } from "./useProjectDraftAutosave";
 import { buildProductProtectionPrompt } from "@/lib/product-structure";
 import { thumbnailUrl } from "@/lib/image-url";
 import GenerationControls from "./GenerationControls";
+import PoseSkeletonControlPanel from "./PoseSkeletonControlPanel";
 import LazyThumbnail from "./LazyThumbnail";
 import ColorCropper, { type CropRegion } from "./ColorCropper";
-import { modelAccessLabel } from "@/lib/ai/provider-model-status";
+import { modelAccessLabel, workflowModelBlockReason } from "@/lib/ai/provider-model-status";
 import { normalizePoseFaceSlots, updatePoseFaceSlot } from "@/lib/pose-face-slots";
 import { editablePoseDetailRequirements } from "@/lib/tryon-detail-requirements";
 import { POSE_ANALYSIS_VERSION } from "@/lib/pose-analysis-version";
@@ -281,15 +282,22 @@ export default function PosePanel({
     referenceUrls = references.map((item) => item.url || ""),
     route = modelRouting.pose,
     routed = route.primary.source === "stored";
-  const configured = routed
-    ? (route.primary.usable ?? route.primary.configured)
-    : health.poseProvider === "volcengine"
+  const legacyConfigured =
+    health.poseProvider === "volcengine"
       ? health.volcengine
       : mode === "standard"
         ? health.volcengine
         : mode === "fast"
           ? health.fluxKlein
           : health.fluxPro;
+  const configured = routed
+    ? Boolean(route.primary.configured && (route.primary.usable ?? true))
+    : legacyConfigured;
+  const modelBlockReason = routed
+    ? workflowModelBlockReason(route.primary, "请先配置三种姿势模型")
+    : !legacyConfigured
+      ? "请先配置三种姿势模型"
+      : "";
   // 识别规则升级后，旧识别结果可能把大半身构图写成“全身、头到脚”，必须重新识别。
   const analysesCurrent =
       referenceAnalyses.length === 3 &&
@@ -630,8 +638,8 @@ export default function PosePanel({
       poseReviewStates: { ...reviews, [String(slot)]: state },
     });
   }
-  async function checkConsistency(jobId: string) {
-    await post(`/api/projects/${p.id}/consistency-check`, { jobId });
+  async function checkConsistency(jobId: string, scope?: "garment" | "pose_anatomy" | "pose_skeleton") {
+    await post(`/api/projects/${p.id}/consistency-check`, scope ? { jobId, scope } : { jobId });
   }
   async function checkAllConsistency() {
     const checkable = jobs
@@ -1315,6 +1323,18 @@ export default function PosePanel({
                     job={job}
                     busy={busy}
                     onCheck={() => job && run(() => checkConsistency(job.id))}
+                    onCheckItem={(scope) => job && run(() => checkConsistency(job.id, scope))}
+                    onApplyPoseCorrection={(correction) => {
+                      setInstructions((current) =>
+                        current.map((item, idx) =>
+                          idx === slot - 1
+                            ? item.includes(correction)
+                              ? item
+                              : [item, correction].filter(Boolean).join("；")
+                            : item,
+                        ),
+                      );
+                    }}
                   />
                   {url && (
                     <div className="pose-review-actions">
@@ -1460,6 +1480,7 @@ export default function PosePanel({
                     referenceUrls.some((url) => !url) ||
                     !configured
                   }
+                  title={modelBlockReason || undefined}
                   onClick={() => run(() => start())}
                 >
                   严格按3张参考生成姿势
@@ -1475,6 +1496,8 @@ export default function PosePanel({
                   <small>请先准备商品模特图</small>
                 ) : referenceUrls.some((url) => !url) ? (
                   <small>请准备完整的3张姿势参考图</small>
+                ) : modelBlockReason ? (
+                  <small className="danger-text">{modelBlockReason}</small>
                 ) : null}
               </div>
             </div>
@@ -1635,6 +1658,16 @@ export default function PosePanel({
               ))}
             </div>
           </details>
+          <PoseSkeletonControlPanel
+            projectId={p.id}
+            referenceUrls={referenceUrls}
+            initialSkeletons={saved?.referenceSkeletons}
+            providerType={route.primary.providerType}
+            providerName={route.primary.providerName || modelLabel}
+            onPreview={(src, title) =>
+              setPreview({ images: [src], index: 0, title })
+            }
+          />
         </section>
       </div>
       {preview && (

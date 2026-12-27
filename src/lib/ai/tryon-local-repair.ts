@@ -14,7 +14,7 @@ export function tryOnEditCapability(
     return /\/images\/edits\/?$/i.test(runtime.baseUrl)
       ? "masked_edit"
       : "image_edit";
-  if (["volcengine", "custom"].includes(runtime.type)) return "image_edit";
+  if (["volcengine", "gemini", "dashscope", "custom"].includes(runtime.type)) return "image_edit";
   return "tryon_only";
 }
 

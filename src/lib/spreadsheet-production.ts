@@ -167,7 +167,8 @@ export async function importSkuSpreadsheet(buffer: Buffer, fileName: string, bas
   }
 
   for (let index = 0; index < document.rows.length; index++) {
-    const row = normalizeSkuRow(document.rows[index], index + 2);
+    const actualRowNumber = document.rowNumbers?.[index] ?? index + 2;
+    const row = normalizeSkuRow(document.rows[index], actualRowNumber);
     if (!row.sku) {
       results.push({ rowNumber: row.rowNumber, status: "skipped", issues: row.issues });
       failedCount++;

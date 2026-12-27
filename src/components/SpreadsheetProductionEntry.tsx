@@ -2,8 +2,11 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
+import TableLookupModal from "./workbench/TableLookupModal";
 
 type ProductSystemId = "cocomoda" | "tooerp-us";
+type ProductSystemLoginState = "checking" | "logged_in" | "needs_login";
+type ProductSystemStatusItem = { id: ProductSystemId; name: string; status: ProductSystemLoginState; updatedAt?: string | null };
 type ProductLookupAttempt = { system: ProductSystemId; systemName: string; code: string };
 type ProductLookupResult = {
   ok: boolean;
@@ -18,6 +21,8 @@ type ProductLookupResult = {
 };
 type DesktopBridge = {
   openProductSystemLogin?: (systemId: ProductSystemId) => Promise<{ ok: boolean; message?: string }>;
+  getProductSystemStatus?: () => Promise<ProductSystemStatusItem[]>;
+  onProductSystemStatusChange?: (listener: (items: ProductSystemStatusItem[]) => void) => () => void;
   lookupProduct?: (sku: string) => Promise<ProductLookupResult>;
 };
 
@@ -38,11 +43,40 @@ export default function SpreadsheetProductionEntry() {
   const [lookupSelectedUrl, setLookupSelectedUrl] = useState("");
   const [lookupImportBusy, setLookupImportBusy] = useState(false);
   const [lookupNotice, setLookupNotice] = useState("");
+  const [tableModalOpen, setTableModalOpen] = useState(false);
+  const [systemStatuses, setSystemStatuses] = useState<Record<ProductSystemId, ProductSystemLoginState>>({
+    cocomoda: "checking",
+    "tooerp-us": "checking",
+  });
   const lookupInFlight = useRef(false);
 
   useEffect(() => {
     const sku = new URLSearchParams(window.location.search).get("sku")?.trim() || "";
     if (sku) setLookupSku(sku);
+  }, []);
+
+  useEffect(() => {
+    const bridge = desktopBridge();
+    if (!bridge?.getProductSystemStatus) return;
+    let active = true;
+    const applyStatuses = (items: ProductSystemStatusItem[]) => {
+      if (!active || !Array.isArray(items)) return;
+      setSystemStatuses((prev) => {
+        const next = { ...prev };
+        for (const item of items) {
+          if (item?.id === "cocomoda" || item?.id === "tooerp-us") {
+            next[item.id] = item.status;
+          }
+        }
+        return next;
+      });
+    };
+    void bridge.getProductSystemStatus().then(applyStatuses).catch(() => {});
+    const unsubscribe = bridge.onProductSystemStatusChange?.(applyStatuses);
+    return () => {
+      active = false;
+      unsubscribe?.();
+    };
   }, []);
 
   const queryProduct = useCallback(async (rawSku: string) => {
@@ -54,7 +88,7 @@ export default function SpreadsheetProductionEntry() {
     }
     const bridge = desktopBridge();
     if (!bridge?.lookupProduct) {
-      setLookupResult({ ok: false, code: "desktop_only", error: "双系统自动查询只在工作台桌面版可用。请从桌面的 AI服装工作台.app 打开。" });
+      setLookupResult({ ok: false, code: "desktop_only", error: "双系统自动查询只在工作台桌面版可用。请从桌面的 跨境视觉服务系统.app 打开。" });
       return;
     }
     if (lookupInFlight.current) return;
@@ -136,8 +170,23 @@ export default function SpreadsheetProductionEntry() {
     <div className="spreadsheet-import-box product-lookup-box">
       <div className="product-system-lookup">
         <label className="field product-system-lookup-field"><span>商品货号</span><input autoFocus value={lookupSku} onChange={(event) => setLookupSku(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") void queryProduct(lookupSku); }} placeholder="例如 JR00507" inputMode="text" /></label>
-        <button className="primary product-lookup-action" type="button" disabled={lookupBusy} onClick={() => void queryProduct(lookupSku)}>{lookupBusy ? "正在查询两个系统…" : "搜索高清商品图片"}</button>
-        <div className="product-system-login-actions"><span>首次使用请分别登录一次：</span>{systems.map((system) => <button className="secondary" type="button" key={system.id} onClick={() => void openProductLogin(system.id)}>登录{system.shortName}</button>)}</div>
+        <div className="product-lookup-btn-row">
+          <button className="primary product-lookup-action" type="button" disabled={lookupBusy} onClick={() => void queryProduct(lookupSku)}>{lookupBusy ? "正在查询两个系统…" : "搜索高清商品图片"}</button>
+          <button className="secondary table-lookup-trigger-btn" type="button" onClick={() => setTableModalOpen(true)}>从表格查找</button>
+        </div>
+        <div className="product-system-login-actions">
+          <span>首次登录后自动记住并后台常驻，之后直接搜货号：</span>
+          {systems.map((system) => {
+            const status = systemStatuses[system.id];
+            const badgeText = status === "logged_in" ? "已登录" : status === "needs_login" ? "待登录" : "检查中";
+            return (
+              <button className={`secondary product-system-login-btn ${status}`} type="button" key={system.id} onClick={() => void openProductLogin(system.id)}>
+                <span>{status === "logged_in" ? `${system.shortName}` : `打开${system.shortName}`}</span>
+                <em className={`product-system-status-dot ${status}`}>{badgeText}</em>
+              </button>
+            );
+          })}
+        </div>
         {lookupBusy && <div className="product-system-search-progress"><span className="spinner" />主系统找不到会自动查询备用系统，无需重复点击。</div>}
         {lookupResult?.attempts?.length ? <div className="product-system-attempts">{lookupResult.attempts.map((attempt) => <span key={attempt.system} className={attempt.code === "success" ? "success" : attempt.code === "needs_login" || attempt.code === "image_unreadable" || attempt.code === "connection_failed" ? "wait" : "muted"}>{attempt.systemName}：{attempt.code === "success" ? "已找到" : attempt.code === "needs_login" ? "需要登录" : attempt.code === "image_unreadable" ? "已找到货号，图片读取失败" : attempt.code === "connection_failed" ? "页面加载失败，可重试" : "未找到，已切换"}</span>)}</div> : null}
         {lookupResult?.ok && lookupResult.exactMatch && lookupResult.urls?.length === 1 && <div className="product-system-result">
@@ -146,8 +195,17 @@ export default function SpreadsheetProductionEntry() {
         </div>}
         {lookupResult && !lookupResult.ok && <div className="error product-system-error">{lookupResult.error}</div>}
         {lookupNotice && <div className="notice product-system-notice">{lookupNotice}</div>}
-        <small>登录状态仅保存在桌面工作台的本机隔离会话中；账号和密码不会写入项目、前端页面或日志。</small>
+        <small>登录状态加密保存在本机，重启 App 后自动恢复；网站退出登录或会话过期时需要重新登录。工作台不会读取登录密码输入框。</small>
       </div>
     </div>
+    <TableLookupModal
+      open={tableModalOpen}
+      initialSku={lookupSku}
+      onClose={() => setTableModalOpen(false)}
+      onLookupHdProduct={(sku) => {
+        setLookupSku(sku);
+        void queryProduct(sku);
+      }}
+    />
   </section>;
 }

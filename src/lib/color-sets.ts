@@ -3,10 +3,8 @@ import { colorDistance } from "./color-palette";
 import { familyFromHex } from "./color-count-audit";
 import { rewriteSurfaceFinishBaseColor } from "./surface-finish";
 import {isAutomaticStripeName,stripeVariantName} from "./color-shared-base";
-import {
-  isButtonColorPart,
-  isComplexColorPart,
-} from "./ai/color-analysis-normalize";
+import { isButtonColorPart, isComplexColorPart } from "./ai/color-analysis-normalize";
+import { usesPartRecolor } from "./part-recolor";
 
 export type AnalyzedGarmentColor = {
   name: string;
@@ -168,6 +166,9 @@ export function userSelectedMainColorPatch(
         | "isUniformColor"
         | "hex"
         | "baseHex"
+        | "trimColorName"
+        | "trimHex"
+        | "trimPart"
       >
     >,
   selection: Pick<
@@ -184,6 +185,7 @@ export function userSelectedMainColorPatch(
   // 换主色之前的主体色：局部配色里和它同一种颜色的部位（条纹、领口、袖口、下摆）要一起换成新主色。
   const previousMain = (color.colorMap?.mainBody || color.hex || color.baseHex || "").toUpperCase();
   const previousMainHex = /^#[0-9A-F]{6}$/.test(previousMain) ? previousMain : undefined;
+  const hasExistingTrim = Boolean(color.trimColorName || color.trimHex || color.trimPart);
   return {
     name,
     userConfirmedName: name,
@@ -204,13 +206,14 @@ export function userSelectedMainColorPatch(
       printColors: [],
       confidence: 1,
     },
-    trimColorName: undefined,
-    trimHex: undefined,
-    trimPart: undefined,
+    // 只替换主体色时，保留该款已有的条纹/包边辅色，不能因为微调主色把黑色/白色条纹抹掉。
+    trimColorName: color.trimColorName,
+    trimHex: color.trimHex,
+    trimPart: color.trimPart,
     // 只替换主色，款式的其余部分保持原样：材质、设计细节、局部配色位置都是这件衣服的一部分，
     // 不能因为换了主色就变成“普通纯色款”。特殊表面工艺（金箔、涂层等）更不能被抹掉。
     colorRegions: unifyRegionsToMainColor(color.colorRegions, name, hex, previousMainHex),
-    isUniformColor: color.isUniformColor ?? true,
+    isUniformColor: hasExistingTrim ? false : (color.isUniformColor ?? true),
     uniformColorConfidence: 1,
     designDetails: color.designDetails ?? [],
     designOverrides: [],
@@ -460,9 +463,11 @@ export function colorSetIssue(
   if (!name) return "需要命名";
   if (duplicates.has(name.toLocaleLowerCase())) return "名称重复";
   const count = colorResultCount(color);
-  if (!color.hex && !color.baseHex && !color.cropImage && count === 0)
+  const partMode = usesPartRecolor(color);
+  if (!partMode && !color.hex && !color.baseHex && !color.cropImage && count === 0)
     return "需要设置颜色";
   if (
+    !partMode &&
     !(color.referenceImages?.length || color.cropImage) &&
     isComplexColorway(color) &&
     count === 0

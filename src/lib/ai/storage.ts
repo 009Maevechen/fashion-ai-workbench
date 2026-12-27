@@ -1,7 +1,10 @@
 import "server-only";
+import {execFile} from "node:child_process";
 import fs from "node:fs/promises";
 import crypto from "node:crypto";
 import {lookup} from "node:dns/promises";
+import https from "node:https";
+import os from "node:os";
 import path from "node:path";
 import {timeout} from "./config";
 import {isPrivateAddress,isProxySyntheticAddress,validateRemoteImageUrl} from "./remote-url";
@@ -12,7 +15,8 @@ import {durableWriteFile} from "../durable-json";
 import {createThumbnail} from "../image-limits";
 import {readIndexedImage} from "../image-index";
 import {findRecoverableOutput} from "../output-trash-recovery";
-import {retryableImageDownloadError} from "./image-download-retry";
+import {retryableImageDownloadError,unwrapDownloadError} from "./image-download-retry";
+import {createProxyAwareTlsConnection,resolveHttpProxyForUrl} from "./network-proxy";
 
 let root=runtimeOutputsDir();
 export function updateOutputRoot(next:string){root=path.resolve(next)}
@@ -102,34 +106,178 @@ async function readLimited(response:Response){
   }catch(error){await reader.cancel().catch(()=>{});throw error}
   return Buffer.concat(chunks.map(chunk=>Buffer.from(chunk)),total);
 }
-async function downloadImageOnce(raw:string,signal?:AbortSignal,trustedHostname?:string){
+const DOWNLOAD_ATTEMPT_TIMEOUT_MS = 45_000;
+
+function httpsDownloadBuffer(url:URL,timeoutMs:number,signal?:AbortSignal,proxyUrl?:string){
+  return new Promise<{status:number;location?:string;mime:string;buffer:Buffer}>((resolve,reject)=>{
+    let settled=false;
+    let total=0;
+    const chunks:Buffer[]=[];
+    const req=https.request({
+      protocol:url.protocol,
+      hostname:url.hostname,
+      port:url.port||443,
+      method:"GET",
+      path:`${url.pathname}${url.search}`,
+      agent:false,
+      ...(proxyUrl?{createConnection:createProxyAwareTlsConnection(proxyUrl,Math.min(timeoutMs,25_000))}:{}),
+      headers:{Accept:"image/jpeg,image/png,image/webp",Connection:"close"},
+    },response=>{
+      const status=response.statusCode||0;
+      const location=typeof response.headers.location==="string"?response.headers.location:undefined;
+      const mime=typeof response.headers["content-type"]==="string"?response.headers["content-type"]:"";
+      if([301,302,303,307,308].includes(status)){
+        response.resume();
+        finish(()=>resolve({status,location,mime,buffer:Buffer.alloc(0)}));
+        return;
+      }
+      const declared=Number(response.headers["content-length"]||0);
+      if(declared>MAX_DOWNLOAD_BYTES){
+        req.destroy(new Error("模型返回图片超过 30MB 限制"));
+        return;
+      }
+      response.on("data",(chunk:Buffer)=>{
+        total+=chunk.length;
+        if(total>MAX_DOWNLOAD_BYTES){
+          req.destroy(new Error("模型返回图片超过 30MB 限制"));
+          return;
+        }
+        chunks.push(Buffer.from(chunk));
+      });
+      response.on("aborted",()=>finish(()=>reject(Object.assign(new Error("图片下载连接被中途关闭"),{code:"ECONNRESET"}))));
+      response.on("error",error=>finish(()=>reject(error)));
+      response.on("end",()=>finish(()=>resolve({status,location,mime,buffer:Buffer.concat(chunks,total)})));
+    });
+    const timer=setTimeout(()=>req.destroy(Object.assign(new Error(`图片下载超过 ${Math.round(timeoutMs/1000)} 秒未完成`),{code:"ETIMEDOUT"})),timeoutMs);
+    const onAbort=()=>req.destroy(Object.assign(new Error("下载已取消"),{name:"AbortError"}));
+    const finish=(fn:()=>void)=>{
+      if(settled)return;
+      settled=true;
+      clearTimeout(timer);
+      if(signal)signal.removeEventListener("abort",onAbort);
+      fn();
+    };
+    if(signal){
+      if(signal.aborted){onAbort();return}
+      signal.addEventListener("abort",onAbort,{once:true});
+    }
+    req.on("socket",socket=>socket.setKeepAlive(true,15_000));
+    req.on("error",error=>finish(()=>reject(error)));
+    req.end();
+  });
+}
+
+async function curlDownloadBuffer(url:URL,timeoutMs:number,signal?:AbortSignal,proxyUrl?:string){
+  const prefix=path.join(os.tmpdir(),`cbv-dl-${crypto.randomUUID()}`);
+  const headerPath=`${prefix}.hdr`,bodyPath=`${prefix}.bin`;
+  try{
+    const maxSeconds=Math.max(15,Math.ceil(timeoutMs/1000));
+    const connectSeconds=Math.min(12,maxSeconds);
+    const args=[
+      "-sS","--show-error","--http1.1","--proto","=https","--max-redirs","0",
+      "--connect-timeout",String(connectSeconds),
+      "--speed-limit","2048","--speed-time","12",
+      "--max-time",String(maxSeconds),
+      "--max-filesize",String(MAX_DOWNLOAD_BYTES),
+      "-H","Accept: image/jpeg,image/png,image/webp",
+      "-D",headerPath,"-o",bodyPath,"-w","%{http_code}",
+      ...(proxyUrl?["-x",proxyUrl]:["--noproxy","*"]),
+      url.toString(),
+    ];
+    const codeText=await new Promise<string>((resolve,reject)=>{
+      execFile("curl",args,{signal,maxBuffer:1024*64,windowsHide:true},(error,stdout,stderr)=>{
+        if(error){
+          const detail=(stderr||error.message||"curl 下载失败").trim();
+          reject(Object.assign(new Error(detail),{code:(error as NodeJS.ErrnoException).code}));
+          return;
+        }
+        resolve(stdout.trim());
+      });
+    });
+    const status=Number(codeText)||0;
+    const rawHeaders=await fs.readFile(headerPath,"utf8").catch(()=>"");
+    let location:string|undefined,mime="";
+    for(const line of rawHeaders.split(/\r?\n/)){
+      const match=line.match(/^([^:]+):\s*(.*)$/);
+      if(!match)continue;
+      const key=match[1].toLowerCase(),val=match[2].trim();
+      if(key==="location")location=val;
+      if(key==="content-type")mime=val;
+    }
+    const buffer=[301,302,303,307,308].includes(status)?Buffer.alloc(0):await fs.readFile(bodyPath).catch(()=>Buffer.alloc(0));
+    return {status,location,mime,buffer};
+  }finally{
+    await Promise.all([fs.rm(headerPath,{force:true}),fs.rm(bodyPath,{force:true})]).catch(()=>{});
+  }
+}
+
+async function downloadImageWithFetch(url:URL,timeoutMs:number,signal?:AbortSignal){
+  const requestSignal=signal?AbortSignal.any([signal,AbortSignal.timeout(timeoutMs)]):AbortSignal.timeout(timeoutMs);
+  const response=await fetch(url,{signal:requestSignal,redirect:"manual",headers:{Accept:"image/jpeg,image/png,image/webp"}});
+  if([301,302,303,307,308].includes(response.status)){
+    return {status:response.status,location:response.headers.get("location")||undefined,mime:"",buffer:Buffer.alloc(0)};
+  }
+  if(!response.ok)throw new Error(`下载生成图片失败：HTTP ${response.status}`);
+  return {status:response.status,location:undefined,mime:response.headers.get("content-type")||"",buffer:await readLimited(response)};
+}
+
+async function downloadImageOnce(raw:string,signal?:AbortSignal,trustedHostname?:string,preferFetch=false){
   let current=raw;
-  const requestSignal=signal?AbortSignal.any([signal,AbortSignal.timeout(timeout())]):AbortSignal.timeout(timeout());
+  const attemptTimeoutMs=Math.min(timeout(),DOWNLOAD_ATTEMPT_TIMEOUT_MS);
   for(let redirect=0;redirect<=5;redirect++){
     const url=await assertPublicRemoteUrl(current,trustedHostname);
-    const response=await fetch(url,{signal:requestSignal,redirect:"manual",headers:{Accept:"image/jpeg,image/png,image/webp"}});
-    if([301,302,303,307,308].includes(response.status)){
-      const location=response.headers.get("location");if(!location)throw new Error("模型图片跳转地址缺失");
-      current=new URL(location,url).toString();continue;
+    const proxyUrl=resolveHttpProxyForUrl(url.toString());
+    // 桌面端代理/Clash Fake-IP 环境下，undici fetch 默认只有 10 秒建连上限且不走 macOS 系统代理，
+    // 容易在 TOS/CDN 握手时 ECONNRESET 或 UND_ERR_CONNECT_TIMEOUT。优先走带系统代理隧道的
+    // HTTP/1.1 socket，失败时自动切换系统 curl（Native TLS/代理）或直连通道。
+    let res:{status:number;location?:string;mime:string;buffer:Buffer}|undefined;
+    const channels:Array<()=>Promise<{status:number;location?:string;mime:string;buffer:Buffer}>>=preferFetch
+      ?[
+          ()=>curlDownloadBuffer(url,attemptTimeoutMs,signal,proxyUrl),
+          ...(proxyUrl?[()=>curlDownloadBuffer(url,attemptTimeoutMs,signal,undefined)]:[]),
+          ()=>httpsDownloadBuffer(url,attemptTimeoutMs,signal,undefined),
+          ()=>downloadImageWithFetch(url,attemptTimeoutMs,signal),
+        ]
+      :[
+          ()=>httpsDownloadBuffer(url,attemptTimeoutMs,signal,proxyUrl),
+          ()=>curlDownloadBuffer(url,attemptTimeoutMs,signal,proxyUrl),
+          ...(proxyUrl?[()=>curlDownloadBuffer(url,attemptTimeoutMs,signal,undefined)]:[]),
+          ()=>downloadImageWithFetch(url,attemptTimeoutMs,signal),
+        ];
+    let channelError:unknown;
+    for(const runChannel of channels){
+      try{
+        res=await runChannel();
+        break;
+      }catch(err){
+        channelError=err;
+        if(signal?.aborted||!retryableImageDownloadError(err))throw err;
+      }
     }
-    if(!response.ok)throw new Error(`下载生成图片失败：HTTP ${response.status}`);
-    const mime=response.headers.get("content-type")||"";
-    return {buffer:await readLimited(response),mime};
+    if(!res)throw channelError||new Error("下载生成图片失败");
+    if([301,302,303,307,308].includes(res.status)){
+      if(!res.location)throw new Error("模型图片跳转地址缺失");
+      current=new URL(res.location,url).toString();continue;
+    }
+    if(res.status<200||res.status>=300)throw new Error(`下载生成图片失败：HTTP ${res.status}`);
+    return {buffer:res.buffer,mime:res.mime};
   }
   throw new Error("模型图片地址跳转次数过多");
 }
 export async function downloadImage(raw:string,signal?:AbortSignal,trustedHostname?:string){
   let lastError:unknown;
   for(let attempt=1;attempt<=3;attempt++){
-    try{return await downloadImageOnce(raw,signal,trustedHostname)}catch(error){
+    try{return await downloadImageOnce(raw,signal,trustedHostname,attempt===2)}catch(error){
       lastError=error;
       // 这里只重复下载同一个服务商结果 URL，不会再次调用图片生成模型。
       // 用户主动取消、地址校验失败以及确定性的 4xx 均不重复请求。
-      if(signal?.aborted||attempt===3||!retryableImageDownloadError(error))throw error;
-      await new Promise(resolve=>setTimeout(resolve,attempt*400));
+      if(signal?.aborted||attempt===3||!retryableImageDownloadError(error)){
+        throw new Error(`下载生成图片失败：${unwrapDownloadError(error)}`,{cause:error});
+      }
+      await new Promise(resolve=>setTimeout(resolve,attempt*600));
     }
   }
-  throw lastError;
+  throw new Error(`下载生成图片失败：${unwrapDownloadError(lastError)}`,{cause:lastError});
 }
 /**
  * 仅供服务端已经完成 URL 路径校验的固定官方资源域名使用。

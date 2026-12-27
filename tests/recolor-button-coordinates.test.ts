@@ -166,3 +166,28 @@ test("显式纽扣定位模型按模型和轮次隔离缓存，不复用旧识�
     assert.equal(requests.length, 3, "新轮次必须重新识别");
   });
 });
+
+test("门襟局部放大复核仅因画幅边缘切断门襟而标 complete=false 但已逐颗定位全部可见纽扣时允许放行", async () => {
+  const { analyzeRecolorButtons } = await import("../src/lib/ai/recolor-button-protection");
+  const source = await readFile(new URL("./fixtures/recolor-button-location.png", import.meta.url));
+  const coarse = { ...scaled(1000), coordinateUnit: "normalized_1000", buttons: scaled(1000).buttons.map(({ polygon }) => ({
+    polygon: polygon.map(({ x, y }) => ({ x: x + 116, y })),
+  })) };
+  const crop = { left: 58, top: 6, width: 48, height: 169 };
+  const edgeClippedDetail = {
+    ...normalized,
+    coordinateUnit: "normalized_1000",
+    complete: false,
+    confidence: 0.9,
+    reason: "门襟局部图清晰可见5颗圆形纽扣，图片底部边缘切断了门襟，因此complete=false，已逐颗独立定位其可见轮廓。",
+    buttons: normalized.buttons.map(({ polygon }) => ({
+      polygon: polygon.map(({ x, y }) => ({ x: (x * 120 - crop.left) / crop.width * 1000, y: (y * 210 - crop.top) / crop.height * 1000 })),
+    })),
+  };
+  await probe(coarse, async (runtime, requests) => {
+    const result = await analyzeRecolorButtons(source, runtime);
+    assert.equal(requests.length, 2);
+    assert.equal(result.buttons.length, 5);
+    assert.equal(result.complete, true);
+  }, edgeClippedDetail);
+});

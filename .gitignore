@@ -35,5 +35,7 @@ tmp/
 
 # 本机配置备份可能包含密钥；停滞构建是可重建缓存。
 .backups/
+.claude/
+.codex/
 .next-stalled-*/
 .next-*-stalled-*/

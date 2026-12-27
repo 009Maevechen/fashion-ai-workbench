@@ -2,7 +2,7 @@ import "server-only";
 import crypto from "node:crypto";
 import {addOperation,cancelWorkflowGeneration,getJob,getOperation,getProject,listOperations,markInterruptedJobs,markInterruptedOperations,patchOperation,reconcileGeneratingProjects,type Operation} from "./db";
 import type {ModelSlot} from "./ai/provider-settings-types";
-import {executeInpaint,executePose,executeRecolor,executeTryon} from "./workflow";
+import {executePose,executeRecolor,executeTryon} from "./workflow";
 import {refineCorrectionRequest} from "./ai/correction-refine";
 import type {CorrectionCommandPlan} from "./correction-command";
 import {normalizeCorrectionCommandPlan} from "./correction-command";
@@ -26,7 +26,8 @@ type JobRuntimeGlobal=typeof globalThis&{
 const jobRuntime=globalThis as JobRuntimeGlobal;
 // 一次只展开一个完整工作流。单个工作流本身可能包含 2 至 4 张大图，
 // Windows 上再并行多个工作流会让 Node、Sharp 和 Electron 同时争抢内存。
-const MAX_CONCURRENT_RECOLOR_OPERATIONS=2;
+// 复色按色款顺序逐款推进（同款内姿势 1 锚定后，姿势 2/3 并行出图），避免多款同时乱序插队。
+const MAX_CONCURRENT_RECOLOR_OPERATIONS=1;
 function activeOperationScope(workflow:WorkflowType,payload:Record<string,unknown>){
   if(workflow==="recolor")return `${workflow}:${String(payload.recolorRoundId||"legacy")}:${String(payload.targetColorId||payload.colorName||"unscoped").trim().toLocaleLowerCase("zh-CN")}:slot-${String(payload.slot||"batch")}`;
   if(workflow==="inpaint")return `${workflow}:${String(payload.sourceImageId||payload.sourceImage||payload.maskImage||"unscoped")}`;
@@ -40,7 +41,7 @@ export async function initializeJobState(){
   }
   await jobRuntime.__workbenchJobStateInitialization;
 }
-async function execute(workflow:WorkflowType,payload:unknown){if(workflow==="tryon")return executeTryon(payload as Parameters<typeof executeTryon>[0]);if(workflow==="pose")return executePose(payload as Parameters<typeof executePose>[0]);if(workflow==="inpaint")return executeInpaint(payload as Parameters<typeof executeInpaint>[0]);return executeRecolor(payload as Parameters<typeof executeRecolor>[0])}
+async function execute(workflow:WorkflowType,payload:unknown){if(workflow==="tryon")return executeTryon(payload as Parameters<typeof executeTryon>[0]);if(workflow==="pose")return executePose(payload as Parameters<typeof executePose>[0]);if(workflow==="inpaint")throw new Error("内部局部重绘已停用，请使用外部局部返修");return executeRecolor(payload as Parameters<typeof executeRecolor>[0])}
 async function run(operation: Operation) {
   try {
     // 排队期间被暂停的任务不再启动，也不会把“已中断”改回“运行中”。
@@ -64,13 +65,19 @@ async function run(operation: Operation) {
       ),
       errors = results.flatMap((result) =>
         "error" in result && result.error ? [String(result.error)] : [],
-      );
+      ),
+      uniqueErrors = [...new Set(errors)],
+      errorSummary = uniqueErrors.length
+        ? uniqueErrors.length === 1 && errors.length > 1
+          ? `共 ${errors.length} 张均失败：${uniqueErrors[0]}`
+          : uniqueErrors.join("；")
+        : undefined;
     // 任务创建时已逐个挂上；这里合并而不是覆盖，防止丢掉中途已挂上的编号。
     const linked = (await getOperation(operation.id))?.jobIds || [];
     await patchOperation(operation.id, {
       status: errors.length === results.length ? "failed" : "success",
       jobIds: [...new Set([...linked, ...jobIds])],
-      error: errors.length ? errors.join("；") : undefined,
+      error: errorSummary,
     });
   } catch (error) {
     if (isOperationCancelled(operation.id)) {
@@ -188,9 +195,7 @@ export async function retryJob(id:string,modelPreference:ModelSlot="primary",cor
     const plan=confirmedPlan?normalizeCorrectionCommandPlan(confirmedPlan,correction):await refineCorrectionRequest(correction);
     payload.correctionPlan=plan;
     if(job.workflow==="inpaint"){
-      payload.sourceUrl=job.outputImages[0];
-      payload.sourceImageId=job.id;
-      payload.editPrompt=correction;
+      throw new Error("内部局部重绘已停用，请改用「外部局部返修」继续修改此图");
     }else if(job.workflow==="tryon"){
       payload.modelImage=job.outputImages[0];
     }else if(job.workflow==="pose"){

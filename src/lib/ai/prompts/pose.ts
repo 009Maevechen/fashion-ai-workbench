@@ -4,7 +4,7 @@ import {PHOTOREAL_QUALITY_PROMPT,QUALITY_SELF_CHECK_PROMPT} from "./image-qualit
 import {COMMERCIAL_FASHION_CONTEXT_PROMPT} from "./commercial-fashion";
 import {hasSpecialSurfaceFinish} from "../../surface-finish";
 
-export const POSE_PROMPT_VERSION="pose-v23-reference-scene";
+export const POSE_PROMPT_VERSION="pose-v24-strict-back-view-isolation";
 
 /**
  * 三姿势的默认取景规则。通用的“不得裁剪服装、只能缩小人物扩展背景”规则会让模型
@@ -58,7 +58,34 @@ export function resolvePoseReferenceSide(analysisSide?:PoseReferenceSide,instruc
   return "unknown";
 }
 
-const POSE_BACK_VIEW_RULE=`【本张姿势参考图展示服装背面 · 最高优先级】姿势参考图中人物背对镜头，输出画面里露出的是服装的背面，不是正面。必须按服装真实的背面结构生成，严禁把正面的任何设计带到背面：正面的立体花朵、胸前或肩部装饰、正面印花与图案、正面领口造型、前襟/拉链/纽扣、正面纹理与肌理、正面专有的拼接和褶皱，一律不得出现在背面，也不得镜像、平移或缩小后搬到背面。背面的款式、开口、肩带、腰头、后片拼接和缝线只能来自产品背面图或产品图中的背面视图；产品图里完全看不到背面时，背面保持与面料同色同质的简洁平整后片，只保留与正面一致的颜色、面料和基础剪裁，不得发明装饰、图案或纹理。人物底图（正面）提供人物身份、肤色、场景以及已确认服装的固有色、面料和基础版型，它的正面服装设计不能当作背面依据。`;
+const FRONT_ONLY_DETAIL_PATTERN =
+  /(?:抽绳|系带|蝴蝶结|绑带|前腰|前襟|门襟|排扣|纽扣|扣子|前拉链|裤门襟|拉链门襟|胸前|前领|v领|圆领|方领|翻领|前片|前袋|前贴袋|前插袋)/i;
+const EXPLICIT_BACK_CLAUSE_PATTERN = /(?:后腰|后袋|后片|后背|背面|背后|后中缝|后领|后开叉|臀部)/;
+
+/**
+ * 背面姿势生成时，自动剥离文字细节里属于服装正面的结构描述（如前腰抽绳/系带/门襟/纽扣/前领/前袋），
+ * 防止文字提示词把正面特征反向引导到服装背面。
+ */
+export function sanitizeDetailsForBackView(details: string): string {
+  const clauses = (details || "")
+    .split(/[；;\n]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const kept = clauses.filter((clause) => {
+    if (EXPLICIT_BACK_CLAUSE_PATTERN.test(clause)) return true;
+    return !FRONT_ONLY_DETAIL_PATTERN.test(clause);
+  });
+  const suffix = "【背面特征锁定】仅保留同款面料纹理、颜色、廓形与裤型/裙型；正面专有的抽绳、系带、门襟、拉链、纽扣、前领口和前袋已自动屏蔽，绝对禁止画到背面。";
+  return kept.length ? `${kept.join("；")}；${suffix}` : suffix;
+}
+
+const POSE_BACK_VIEW_RULE=`【本张姿势参考图展示服装背面 · 绝对禁止把正面特征画到背面（最高优先级）】姿势参考图中人物背对镜头，输出画面里露出的是服装的背面，绝对不是正面！
+1. 严禁把服装正面的任何结构搬到背面：前腰抽绳/系带/蝴蝶结、前门襟/拉链/排扣/暗扣/纽扣、前领口造型、胸前条纹/印花/立体花朵/图案、前贴袋/前插袋、正面专有褶皱或拼接，一律绝对禁止出现在后腰、臀部或后背上！绝不允许把正面镜像、平移或缩小后画在背面！
+2. 背面必须生成真实、合理的背面结构：优先对照产品背面图或产品图中的背面视图（如后腰头、后中缝、后口袋、后片拼接与车线）。
+3. 若产品图只展示了正面与局部面料特写、没有专门的背面视图，则背面只继承产品图的固有色、面料织法肌理（如竖向坑条/针织纹理/垂感）和整体版型廓形，后腰头与后片必须保持平整、简洁、自然的真实背面结构（例如平滑松紧后腰头、干净后中缝），绝不允许在后腰画出前腰抽绳或前门襟！
+4. 人物底图（正面）只提供人物身份、肤色、场景以及服装固有色、面料和基础版型，其正面结构绝不能照抄到背面。`;
+
+const POSE_UNIVERSAL_BACK_GUARD=`【朝向与正背面严格隔离】生成前先核对最后一张姿势参考图是正面、侧面还是背面：只要参考图人物背对镜头露出服装背面，就绝对禁止把产品正面才有的抽绳、系带、蝴蝶结、前门襟、拉链、排扣、前领口、胸前装饰或前袋画到后腰或后背上；背面只参考产品图中的背面视图，产品图无背面视图时保持同面料同色的简洁自然后片与平滑后腰头。`;
 
 export function posePrompt(
   pose: string, productType: string, shot: string, face: boolean, background: boolean, details: string,
@@ -68,7 +95,9 @@ export function posePrompt(
 ) {
   const backViewRule = referenceSide === "back" ? `\n${sceneSource === "reference" ? POSE_BACK_VIEW_RULE.replace("人物身份、肤色、场景", "人物身份、肤色") : POSE_BACK_VIEW_RULE}\n`
     : referenceSide === "front" ? "\n【本张正面姿势锁定】胸腹与前腰朝向镜头，不能转成背面或侧面；身体转角按本张参考图，禁止沿用底图朝向。\n"
-    : referenceSide === "side" ? "\n【本张侧面姿势锁定】严格保留本张参考图左侧或右侧朝向、躯干和骨盆的侧转角度，不得改成正面或背面，不得镜像。\n" : "";
+    : referenceSide === "side" ? `\n【本张侧面姿势锁定】严格保留本张参考图左侧或右侧朝向、躯干和骨盆的侧转角度，不得改成正面或背面，不得镜像。\n${POSE_UNIVERSAL_BACK_GUARD}\n`
+    : `\n${POSE_UNIVERSAL_BACK_GUARD}\n`;
+  const effectiveDetails = referenceSide === "back" ? sanitizeDetailsForBackView(details) : details;
   const evidence: PoseGarmentEvidence[] = Array.isArray(hasGarmentSource) ? hasGarmentSource
     : hasGarmentSource ? [{ image: "", role: "primary", label: "产品主图" }] : [];
   const garmentRoles = evidence.length ? garmentEvidenceRoleText(evidence) : "";
@@ -130,7 +159,9 @@ ${evidence.length?GARMENT_HIDDEN_SIDE_RULE:""}${evidence.length?`\n${POSE_PART_M
 
 必须保持同一个模特、同一套产品服装、颜色、版型、长度、全部服装细节和正常人体比例；每次只输出一张独立图片。
 服装材质与设计拥有与姿势同等的强制优先级：姿势变化后仍须保持已确认模特图中服装的面料材质、织法/针法、罗纹或纹理方向与密度、粗细、绒感、透视度、光泽和垂坠特征；保持渐变方向与过渡范围、色块边界与比例、拼接、包边、印花及特殊装饰布局。按新姿势重绘布料的自然透视、受力褶皱和真实遮挡，可见部位保留同款服装设计与正确的身体相对落点。
-【扣子与小细节重点强化】新姿势下仍可见的扣子，其数量、位置、大小、颜色、形状、排列方式（单排/双排/明门襟/暗门襟）和门襟左右方向按同款服装对应部位。仍可见的口袋、条纹、印花、拼接、包边、车线都必须保留；若被肢体遮住或在画外，照新姿势自然处理。
+${referenceSide === "back"
+  ? "【背面细节重点核对】本张展示服装背面：严禁出现正面才有的前腰抽绳、系带、门襟、拉链、纽扣或前袋；只保留产品背面视图的真实结构，无背面视图时保持同色同面料的简洁平整后片与平滑后腰头。"
+  : "【扣子与小细节重点强化】新姿势下仍可见的扣子，其数量、位置、大小、颜色、形状、排列方式（单排/双排/明门襟/暗门襟）和门襟左右方向按同款服装对应部位。仍可见的口袋、条纹、印花、拼接、包边、车线都必须保留；若被肢体遮住或在画外，照新姿势自然处理。"}
 ${GARMENT_ONE_TO_ONE_RULE}
 ${GARMENT_NO_PHOTO_LIGHTING_RULE}
 ${GARMENT_SCALE_CONSISTENCY_RULE}
@@ -140,7 +171,7 @@ ${effectiveFocus?`页面景别设置：${shot}，用于服装展示重点；参�
 ${focusText?`${focusText}
 `:""}${faceRule}
 背景要求：${referenceScene ? sceneAnchor : background ? "严格保持已确认换装图背景" : "背景可自然调整，但不得影响姿势复刻"}
-细节保护（以下文字可能含自动识别误差；不得覆盖已确认模特图的可见服装和本张姿势参考图）：${details}
+细节保护（以下文字可能含自动识别误差；不得覆盖已确认模特图的可见服装和本张姿势参考图）：${effectiveDetails}
 ${POSE_REFERENCE_FRAME_RULE}
 最后再核对一遍姿势：独立检查左右臂和双腿是否分别符合最后一张姿势参考图，再核对手的接触点、躯干转向、骨盆与身体重心。腿部交叉、前后站位、支撑脚或迈步不同，哪怕手和道具正确，也不属于合格姿势。
 输出前必须逐项核对：①人物身份是否与第一张完全一致；②是否错误复制了姿势参考图的人物；③脸部可见状态、五官、发型、肤色、体型和配饰是否保持；④只改变了姿势所必需的区域${evidence.length?"；⑤画面中露出的服装背面、侧面细节（口袋数量与形状、袋盖、腰头拼接、车线）是否与产品图对应视图逐项一致":""}。任一人物身份不一致${evidence.length?"或服装细节与模特图已确认服装不一致":""}均为失败，不得作为合格结果输出。

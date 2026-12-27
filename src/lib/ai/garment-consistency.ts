@@ -1,11 +1,11 @@
 import "server-only";
 import { z } from "zod";
 import type { GarmentConsistencyCheck, Job, Project } from "@/lib/db";
-import { localImage, toDataUrl } from "./storage";
 import { resolveQcModel } from "./provider-settings";
 import { requestMultiVisionJson } from "./vision-chat";
 import { garmentConsistencyPrompt } from "./prompts/consistency";
-import { resizeToJpeg } from "../image-limits";
+import { compactImageDataUrlCached } from "./qc-image-cache";
+import { appendQcStageDiagnostic } from "./qc-diagnostics";
 import { resolveRecolorConsistencyStatus } from "../recolor-structure";
 import { resolveTryonDetailStatus } from "../garment-detail-lock";
 import { resolveRecolorReferenceEvidence } from "../recolor-reference-source";
@@ -15,7 +15,9 @@ import { assertCompleteTryonDetailChecks } from "../garment-evidence-policy";
 import { auditConfirmedButtonCount } from "../garment-button-count";
 import { auditRecolorRegions } from "../recolor-region-evidence";
 import { checkPoseAnatomy } from "./pose-anatomy-check";
+import { verifyGeneratedPoseSkeleton } from "./pose-skeleton-verifier-service";
 import type { PoseAnatomyCheck } from "../pose-anatomy";
+import type { PoseSkeletonVerification } from "../pose-skeleton-verification";
 
 const issueText = z
   .string()
@@ -93,9 +95,28 @@ export const checkSchema = z.object({
   repairTargets: lenientList(repairTarget, 8),
 });
 
+export type QcCheckScope = "full" | "garment" | "pose_anatomy" | "pose_skeleton";
+
+const DEFAULT_QC_SUBCHECK_TIMEOUT_MS = Math.max(
+  30_000,
+  Number(process.env.QC_SUBCHECK_TIMEOUT_MS) || 95_000,
+);
+
+function withQcDeadline<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${label}超时（超过 ${Math.round(timeoutMs / 1000)}s），已保留已完成分项`)), timeoutMs);
+      timer.unref?.();
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
 async function compactImage(url: string, maxEdge = 1024, quality = 82) {
-  const input = await localImage(url);
-  return toDataUrl(await resizeToJpeg(input, maxEdge, quality), "image/jpeg");
+  return compactImageDataUrlCached(url, maxEdge, quality);
 }
 
 /** 让质检回答保持简短：回答越长，越容易撞上网关约 75 秒的等待上限。 */
@@ -105,11 +126,15 @@ const CONCISE_QC_RULE =
 export async function checkGarmentConsistency(
   project: Project,
   job: Job,
+  options: { scope?: QcCheckScope; subcheckTimeoutMs?: number } = {},
 ): Promise<GarmentConsistencyCheck> {
+  const scope: QcCheckScope = options.scope || "full";
+  const subcheckTimeoutMs = options.subcheckTimeoutMs ?? DEFAULT_QC_SUBCHECK_TIMEOUT_MS;
   if (!["tryon", "pose", "recolor"].includes(job.workflow))
     throw new Error("当前生成结果不支持服装一致性检测");
   const output = job.outputImages[0];
   if (!output) throw new Error("该任务还没有可检测的生成结果");
+  const priorCheck = job.consistencyCheck;
   const posePersonSource =
     job.workflow === "pose"
       ? job.sourceModelImage ||
@@ -200,23 +225,135 @@ export async function checkGarmentConsistency(
       return ask(job.workflow === "tryon" ? 1400 : 768);
     }
   }
-  const [garment, anatomy] = await Promise.allSettled([
-    checkGarment(),
-    job.workflow === "pose" && job.poseReferenceImage ? checkPoseAnatomy(job.poseReferenceImage, output, runtime, requireReferenceScene) : undefined,
+  const savedSlotSkeleton =
+    job.workflow === "pose" && job.slot ? project.settings.pose?.referenceSkeletons?.[job.slot - 1] : undefined;
+  const runGarment = scope === "full" || scope === "garment" || !priorCheck?.checks;
+  const runAnatomy =
+    job.workflow === "pose" &&
+    Boolean(job.poseReferenceImage) &&
+    (scope === "full" || scope === "pose_anatomy" || !priorCheck?.poseAnatomy);
+  const runSkeleton =
+    job.workflow === "pose" &&
+    Boolean(job.poseReferenceImage) &&
+    (scope === "full" || scope === "pose_skeleton" || !priorCheck?.poseSkeletonCheck);
+
+  const timedRun = async <T>(
+    checkItem: "garment_vision" | "pose_anatomy" | "pose_skeleton",
+    label: string,
+    fn: () => Promise<T>,
+  ): Promise<T> => {
+    const started = Date.now();
+    try {
+      const result = await withQcDeadline(fn(), subcheckTimeoutMs, label);
+      void appendQcStageDiagnostic({
+        workflow: job.workflow,
+        projectId: project.id,
+        jobId: job.id,
+        slot: job.slot,
+        checkItem,
+        durationMs: Date.now() - started,
+        outcome: "ok",
+        model: checkItem === "pose_skeleton" ? "dwpose-onnx" : runtime.model,
+        scope,
+      });
+      return result;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "未知错误";
+      const isTimeout = /超时|timeout/i.test(msg);
+      void appendQcStageDiagnostic({
+        workflow: job.workflow,
+        projectId: project.id,
+        jobId: job.id,
+        slot: job.slot,
+        checkItem: isTimeout ? "qc_timeout" : checkItem,
+        durationMs: Date.now() - started,
+        outcome: isTimeout ? "timeout" : "error",
+        model: checkItem === "pose_skeleton" ? "dwpose-onnx" : runtime.model,
+        scope,
+        note: msg,
+      });
+      throw error;
+    }
+  };
+
+  const [garment, anatomy, skeletonCheckResult] = await Promise.allSettled([
+    runGarment ? timedRun("garment_vision", "服装视觉质检", checkGarment) : Promise.resolve(undefined),
+    runAnatomy
+      ? timedRun("pose_anatomy", "人体姿势视觉验收", () =>
+          checkPoseAnatomy(job.poseReferenceImage!, output, runtime, requireReferenceScene),
+        )
+      : Promise.resolve(priorCheck?.poseAnatomy),
+    runSkeleton
+      ? timedRun("pose_skeleton", "本地骨骼精准验收", () =>
+          verifyGeneratedPoseSkeleton(posePersonSource, job.poseReferenceImage!, output, savedSlotSkeleton),
+        )
+      : Promise.resolve(priorCheck?.poseSkeletonCheck),
   ]);
+  const timedOutItems: Array<"garment" | "pose_anatomy" | "pose_skeleton"> = [];
+  let technicalError: string | undefined;
+
+  const poseSkeletonCheck: PoseSkeletonVerification | undefined =
+    job.workflow === "pose" && skeletonCheckResult.status === "fulfilled" ? skeletonCheckResult.value : undefined;
+  if (job.workflow === "pose" && skeletonCheckResult.status === "rejected") {
+    timedOutItems.push("pose_skeleton");
+  }
   const poseAnatomy: PoseAnatomyCheck | undefined = job.workflow !== "pose" ? undefined
     : anatomy.status === "fulfilled" && anatomy.value ? anatomy.value
-    : { status: "needs_review", issues: [anatomy.status === "rejected"
-      ? `人体姿势验收暂不可用：${anatomy.reason instanceof Error ? anatomy.reason.message : "未知错误"}`
-      : "找不到本次生成使用的姿势参考图"] };
+    : (() => {
+        if (anatomy.status === "rejected") {
+          timedOutItems.push("pose_anatomy");
+          technicalError = anatomy.reason instanceof Error ? anatomy.reason.message : "姿势视觉验收请求失败";
+        }
+        return {
+          status: "needs_review" as const,
+          issues: [anatomy.status === "rejected"
+            ? `人体姿势验收暂不可用：${anatomy.reason instanceof Error ? anatomy.reason.message : "未知错误"}`
+            : "找不到本次生成使用的姿势参考图"],
+        };
+      })();
   if (garment.status === "rejected") {
-    if (!poseAnatomy) throw garment.reason;
-    const issue = `服装一致性检查暂不可用：${garment.reason instanceof Error ? garment.reason.message : "未知错误"}`;
-    return { status: poseAnatomy.status === "failed" ? "failed" : "needs_review",
-      summary: poseAnatomy.issues[0] || issue, issues: [...poseAnatomy.issues, issue], poseAnatomy,
-      checkedAt: new Date().toISOString(), model: runtime.model };
+    timedOutItems.push("garment");
+    const reasonText = garment.reason instanceof Error ? garment.reason.message : "未知错误";
+    technicalError = technicalError ? `${technicalError}；${reasonText}` : reasonText;
+    if (!poseAnatomy && !poseSkeletonCheck) throw garment.reason;
+    const issue = `服装一致性检查暂不可用：${reasonText}`;
+    const skelFailed = poseSkeletonCheck?.status === "failed";
+    return {
+      status: poseAnatomy?.status === "failed" || skelFailed ? "failed" : "needs_review",
+      summary: poseAnatomy?.issues[0] || poseSkeletonCheck?.vetoReasons[0] || issue,
+      issues: [...new Set([...(poseAnatomy?.issues || []), ...(poseSkeletonCheck?.vetoReasons || []), issue])],
+      ...(poseAnatomy ? { poseAnatomy } : {}),
+      ...(poseSkeletonCheck ? { poseSkeletonCheck } : {}),
+      timedOutItems,
+      technicalError,
+      checkedAt: new Date().toISOString(),
+      model: runtime.model,
+    };
   }
-  const { parsed, countAudit, regionChecks } = garment.value;
+  // 局部复检（如仅复检 pose_anatomy 或 pose_skeleton）时，复用已有的服装检查结果
+  const garmentValue = garment.value;
+  if (!garmentValue && priorCheck?.checks) {
+    const issues = [
+      ...(poseAnatomy?.issues || []),
+      ...(poseSkeletonCheck?.vetoReasons || []),
+      ...priorCheck.issues.filter((item) => !item.startsWith("人体姿势验收暂不可用：")),
+    ];
+    const uniqueIssues = [...new Set(issues)];
+    const failed = poseAnatomy?.status === "failed" || poseSkeletonCheck?.status === "failed" || priorCheck.status === "failed";
+    const needsReview = !failed && (timedOutItems.length > 0 || poseAnatomy?.status === "needs_review" || poseSkeletonCheck?.status === "needs_review" || priorCheck.status === "needs_review");
+    return {
+      ...priorCheck,
+      status: failed ? "failed" : needsReview ? "needs_review" : "passed",
+      summary: failed ? (poseAnatomy?.issues[0] || poseSkeletonCheck?.vetoReasons[0] || priorCheck.summary) : priorCheck.summary,
+      issues: uniqueIssues,
+      ...(poseAnatomy ? { poseAnatomy } : {}),
+      ...(poseSkeletonCheck ? { poseSkeletonCheck } : {}),
+      ...(timedOutItems.length ? { timedOutItems } : { timedOutItems: undefined }),
+      ...(technicalError ? { technicalError } : { technicalError: undefined }),
+      checkedAt: new Date().toISOString(),
+    };
+  }
+  const { parsed, countAudit, regionChecks } = garmentValue!;
   if (requireReferenceScene) {
     const observations = poseAnatomy?.observations;
     const view = [observations?.head.verdict, observations?.torso.verdict];
@@ -246,6 +383,20 @@ export async function checkGarmentConsistency(
     parsed.summary = poseAnatomy.issues[0];
   }
   if (poseAnatomy?.issues.length) parsed.issues = [...new Set([...poseAnatomy.issues, ...parsed.issues])];
+  if (poseSkeletonCheck?.status === "failed") {
+    parsed.consistent = false;
+    parsed.checks.poseLimbs = false;
+    const leadVeto = poseSkeletonCheck.vetoReasons[0] || poseSkeletonCheck.deviations[0]?.message;
+    if (leadVeto) {
+      parsed.summary = leadVeto;
+      parsed.issues = [...new Set([`骨骼精准验收：${leadVeto}`, ...parsed.issues])];
+    }
+  } else if (poseSkeletonCheck?.deviations.length) {
+    const majorDeviations = poseSkeletonCheck.deviations
+      .filter((item) => item.severity !== "minor")
+      .map((item) => `骨骼验收提示：${item.message}`);
+    if (majorDeviations.length) parsed.issues = [...new Set([...majorDeviations, ...parsed.issues])];
+  }
   for (const region of regionChecks || []) if (!region.matched) {
     parsed.consistent = false;
     parsed.checks.colorMapping = false;
@@ -316,6 +467,9 @@ export async function checkGarmentConsistency(
     model: runtime.model,
     regionChecks,
     ...(poseAnatomy ? { poseAnatomy } : {}),
+    ...(poseSkeletonCheck ? { poseSkeletonCheck } : {}),
+    ...(timedOutItems.length ? { timedOutItems } : {}),
+    ...(technicalError ? { technicalError } : {}),
     ...(job.tryonEditTask?.confirmedButtonCount === undefined ? {} : {
       expectedButtonCount: job.tryonEditTask.confirmedButtonCount,
       observedButtonCount: countAudit?.observed,

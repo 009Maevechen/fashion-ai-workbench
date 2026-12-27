@@ -1,5 +1,5 @@
 /* eslint-disable @typescript-eslint/no-require-imports */
-const {app,BrowserWindow,Menu,clipboard,ipcMain,nativeImage,safeStorage,shell}=require("electron");
+const {app,BrowserWindow,Menu,clipboard,ipcMain,nativeImage,safeStorage,session,shell}=require("electron");
 const {spawn,execFile}=require("node:child_process");
 const crypto=require("node:crypto");
 const fs=require("node:fs");
@@ -9,9 +9,10 @@ const path=require("node:path");
 const {PRODUCT_SYSTEMS,productSystemById,productSearchUrl}=require("./product-systems.cjs");
 const {createSheinReferenceFinder}=require("./shein-references.cjs");
 
-app.setName("AI服装工作台");
+app.setName("跨境视觉服务系统");
+app.setPath("userData",path.join(app.getPath("appData"),"跨境视觉服务系统"));
 if(process.platform==="win32"){
-  app.setAppUserModelId("com.ai-fashion-workbench.desktop");
+  app.setAppUserModelId("com.cross-border-visual-service-system.desktop");
   // Windows 显卡驱动在同时解码大量高分辨率图片时可能拖垮整机。
   // 工作台不是 3D 应用，使用软件绘制更稳，缩略图仍由服务端生成。
   app.disableHardwareAcceleration();
@@ -22,12 +23,15 @@ if(!app.requestSingleInstanceLock())app.quit();
 let mainWindow=null,serverProcess=null,serverPort=null,quitting=false;
 let bundledRelease=null;
 const productSystemWindows=new Map();
+const productSystemStatuses=new Map(PRODUCT_SYSTEMS.map(system=>[system.id,{id:system.id,name:system.name,status:"checking",updatedAt:null}]));
+const {createProductSessionStore}=require("./product-session-store.cjs");
+const productSessions=createProductSessionStore({systems:PRODUCT_SYSTEMS,fromPartition:partition=>session.fromPartition(partition),safeStorage,directory:()=>path.join(directories().settings,"product-sessions"),onError:system=>{void writeLog(`Product session persistence failed system=${system.id}`)}});
 const sheinReferenceFinder=createSheinReferenceFinder(BrowserWindow);
 let recoveredLaunch=false;
 const workbenchPrefixes=["/workbench","/projects/","/history","/libraries/","/settings"];
 
 function directories(){
-  const base=app.getPath("userData"),pictures=path.join(app.getPath("pictures"),"AI服装工作台");
+  const base=app.getPath("userData"),pictures=path.join(app.getPath("pictures"),"跨境视觉服务系统");
   return {base,data:path.join(base,"data"),settings:path.join(base,"settings"),logs:path.join(base,"logs"),temp:path.join(base,"temp"),pictures,outputs:path.join(pictures,"outputs")};
 }
 const redact=value=>String(value).replace(/(api[_ -]?key|authorization|bearer)\s*[:=]?\s*[^\s,;]+/gi,"$1=[REDACTED]").replace(/data:image\/[a-z+.-]+;base64,[A-Za-z0-9+/=]+/gi,"[BASE64_IMAGE]");
@@ -65,12 +69,33 @@ function waitForListeningPort(port,timeoutMs=45000){
   const deadline=Date.now()+timeoutMs;
   return new Promise((resolve,reject)=>{const poll=()=>{const socket=net.createConnection({host:"127.0.0.1",port,family:4});let settled=false;const retry=()=>{if(settled)return;settled=true;socket.destroy();if(Date.now()>deadline)return reject(new Error("本机服务端口未就绪"));setTimeout(poll,250)};socket.setTimeout(1000);socket.once("connect",()=>{if(settled)return;settled=true;socket.end();resolve(true)});socket.once("timeout",retry);socket.once("error",retry)};poll()});
 }
+function readDarwinSystemProxy(){
+  if(process.platform!=="darwin")return "";
+  return new Promise(resolve=>{
+    execFile("scutil",["--proxy"],{encoding:"utf8",timeout:800},(error,stdout)=>{
+      if(error||!stdout){resolve("");return}
+      const map=new Map();
+      for(const line of stdout.split(/\r?\n/)){
+        const m=line.match(/^\s*([A-Za-z0-9_]+)\s*:\s*(.+?)\s*$/);
+        if(m)map.set(m[1],m[2]);
+      }
+      for(const [enKey,hKey,pKey] of [["HTTPSEnable","HTTPSProxy","HTTPSPort"],["HTTPEnable","HTTPProxy","HTTPPort"]]){
+        if(map.get(enKey)==="1"){
+          const h=map.get(hKey),p=Number(map.get(pKey));
+          if(h&&Number.isInteger(p)&&p>0&&p<=65535){resolve(`http://${h}:${p}`);return}
+        }
+      }
+      resolve("");
+    });
+  });
+}
 async function startServer(){
   if(process.env.ELECTRON_DEV_URL)return process.env.ELECTRON_DEV_URL;
   if(serverProcess)return `http://127.0.0.1:${serverPort}`;
   await ensureDirectories();serverPort=await findFreePort();
+  const systemProxy=await readDarwinSystemProxy();
   const root=runtimeRoot(),entry=path.join(root,"server.js");if(!fs.existsSync(entry))throw new Error("未找到桌面版运行文件，请先执行 build:desktop");verifyBundledRelease(root);
-  const d=directories();serverProcess=spawn(process.execPath,[entry],{cwd:root,windowsHide:true,detached:process.platform!=="win32",env:{...process.env,ELECTRON_RUN_AS_NODE:"1",NODE_OPTIONS:[process.env.NODE_OPTIONS,"--max-old-space-size=1024"].filter(Boolean).join(" "),NODE_ENV:"production",HOSTNAME:"127.0.0.1",PORT:String(serverPort),AI_STUDIO_DATA_DIR:d.data,AI_STUDIO_OUTPUTS_DIR:d.outputs,AI_STUDIO_TEMP_DIR:d.temp,AI_STUDIO_LOG_DIR:d.logs,AI_STUDIO_RECOVERED:recoveredLaunch?"1":"0",PROVIDER_SETTINGS_SECRET:await getProviderSecret(),VOLCENGINE_PYTHON_BRIDGE:app.isPackaged?path.join(process.resourcesPath,"volcengine-seedream.py"):process.env.VOLCENGINE_PYTHON_BRIDGE},stdio:["ignore","pipe","pipe"]});
+  const d=directories();serverProcess=spawn(process.execPath,[entry],{cwd:root,windowsHide:true,detached:process.platform!=="win32",env:{...process.env,ELECTRON_RUN_AS_NODE:"1",NODE_OPTIONS:[process.env.NODE_OPTIONS,"--max-old-space-size=1024"].filter(Boolean).join(" "),NODE_ENV:"production",HOSTNAME:"127.0.0.1",PORT:String(serverPort),AI_STUDIO_DATA_DIR:d.data,AI_STUDIO_OUTPUTS_DIR:d.outputs,AI_STUDIO_TEMP_DIR:d.temp,AI_STUDIO_LOG_DIR:d.logs,AI_STUDIO_RECOVERED:recoveredLaunch?"1":"0",...(systemProxy?{AI_STUDIO_SYSTEM_PROXY:systemProxy}:{}),PROVIDER_SETTINGS_SECRET:await getProviderSecret(),VOLCENGINE_PYTHON_BRIDGE:app.isPackaged?path.join(process.resourcesPath,"volcengine-seedream.py"):process.env.VOLCENGINE_PYTHON_BRIDGE},stdio:["ignore","pipe","pipe"]});
   const child=serverProcess;child.stdout.on("data",data=>writeLog(`[next:${child.pid}] ${data}`));child.stderr.on("data",data=>writeLog(`[next:${child.pid}:error] ${data}`));child.once("exit",code=>{void writeLog(`Next.js service exited pid=${child.pid} code=${code}`);if(serverProcess===child)serverProcess=null});
   await writeLog(`Starting Next.js service pid=${child.pid} port=${serverPort}`);
   // Electron's macOS main-process HTTP client can report a socket hang-up even
@@ -87,23 +112,98 @@ function isExternalUrl(raw){try{return ["http:","https:"].includes(new URL(raw).
 function isWorkbenchPath(raw){try{const pathname=new URL(raw).pathname;return workbenchPrefixes.some(prefix=>pathname===prefix||pathname.startsWith(prefix))}catch{return false}}
 const workbenchUrl=base=>`${base.replace(/\/$/,"")}/workbench`;
 function validProductSku(value){return typeof value==="string"&&/^[A-Za-z0-9][A-Za-z0-9._-]{1,79}$/.test(value.trim())}
-function productSystemWindowOptions(system,show){return {title:system.name,show,width:1440,height:960,webPreferences:{partition:system.partition,nodeIntegration:false,contextIsolation:true,sandbox:true,webSecurity:true}}}
+function productSystemWindowOptions(system,show){return {title:system.name,show,width:1440,height:960,webPreferences:{preload:path.join(__dirname,"product-session-preload.cjs"),partition:system.partition,nodeIntegration:false,contextIsolation:true,sandbox:true,webSecurity:true}}}
 function allowProductNavigation(system,url){try{return new URL(url).origin===system.origin}catch{return false}}
-function ensureProductSystemWindow(system,show=false){
+function productSystemStatusList(){
+  return PRODUCT_SYSTEMS.map(system=>productSystemStatuses.get(system.id)||{id:system.id,name:system.name,status:"checking",updatedAt:null});
+}
+function setProductSystemStatus(system,status){
+  const current=productSystemStatuses.get(system.id);
+  const next={id:system.id,name:system.name,status,updatedAt:new Date().toISOString()};
+  productSystemStatuses.set(system.id,next);
+  if(current?.status!==status&&mainWindow&&!mainWindow.isDestroyed()){
+    mainWindow.webContents.send("desktop:product-system-status-changed",productSystemStatusList());
+  }
+}
+async function snapshotAndFlushSystem(system,window){
+  if(!window||window.isDestroyed()||!allowProductNavigation(system,window.webContents.getURL()))return;
+  try{
+    const snapshot=await window.webContents.executeJavaScript(`({
+      sessionStorage:Object.keys(sessionStorage).map(key=>[key,sessionStorage.getItem(key)]).filter(([,v])=>typeof v==="string"),
+      localStorage:Object.keys(localStorage).map(key=>[key,localStorage.getItem(key)]).filter(([,v])=>typeof v==="string"),
+    })`);
+    if(Array.isArray(snapshot?.sessionStorage))productSessions.updateStorage(system,snapshot.sessionStorage);
+    if(Array.isArray(snapshot?.localStorage))productSessions.updateLocalStorage(system,snapshot.localStorage);
+    await productSessions.flushSystem(system);
+  }catch{void writeLog(`Product session snapshot failed system=${system.id}`)}
+}
+function syncWindowLoginStatus(system,window){
+  if(!window||window.isDestroyed())return;
+  const currentUrl=window.webContents.getURL()||"";
+  if(!allowProductNavigation(system,currentUrl))return;
+  if(currentUrl.includes("/login")){
+    setProductSystemStatus(system,"needs_login");
+  }else{
+    setProductSystemStatus(system,"logged_in");
+    void snapshotAndFlushSystem(system,window);
+  }
+}
+async function ensureProductSystemWindow(system,show=false){
+  await productSessions.ready(system);
   const current=productSystemWindows.get(system.id);
-  if(current&&!current.isDestroyed()){if(show)current.show();return current}
+  if(current&&!current.isDestroyed()){if(show){current.show();current.focus()}return current}
   const window=new BrowserWindow(productSystemWindowOptions(system,show));
   productSystemWindows.set(system.id,window);
   window.webContents.setWindowOpenHandler(({url})=>({action:allowProductNavigation(system,url)?"allow":"deny"}));
   window.webContents.on("will-navigate",(event,url)=>{if(!allowProductNavigation(system,url))event.preventDefault()});
+  window.webContents.on("did-navigate",()=>{syncWindowLoginStatus(system,window)});
+  window.webContents.on("did-navigate-in-page",()=>{syncWindowLoginStatus(system,window)});
+  window.webContents.on("did-finish-load",()=>{syncWindowLoginStatus(system,window)});
+  window.on("close",(event)=>{
+    if(quitting)return;
+    // 关闭窗口时改为隐藏常驻后台，保留已登录的 SPA 页面与内存态，加速下次货号查询
+    event.preventDefault();
+    window.hide();
+    void snapshotAndFlushSystem(system,window);
+  });
   window.on("closed",()=>{productSystemWindows.delete(system.id)});
   return window;
 }
-function productSystemLogin(systemId){
+async function warmProductSystems(){
+  await Promise.all(PRODUCT_SYSTEMS.map(async(system)=>{
+    try{
+      await productSessions.ready(system);
+      if(!productSessions.hasSavedSession(system)){
+        setProductSystemStatus(system,"needs_login");
+        return;
+      }
+      const window=await ensureProductSystemWindow(system,false);
+      if(!window.webContents.getURL()||!allowProductNavigation(system,window.webContents.getURL())){
+        try{await window.loadURL(system.productUrl)}catch(error){
+          if(!isAbortedNavigation(error))throw error;
+        }
+      }
+      await wait(1200);
+      if(!window.isDestroyed()){
+        const check=await window.webContents.executeJavaScript(`({url:location.href,loginText:/登录密码|请输入密码|忘记密码|手机号登录/.test((document.body?.innerText||"").slice(0,8000))})`).catch(()=>null);
+        if(check&&(check.url.includes("/login")||check.loginText)){
+          setProductSystemStatus(system,"needs_login");
+        }else if(check){
+          setProductSystemStatus(system,"logged_in");
+          void snapshotAndFlushSystem(system,window);
+        }
+      }
+    }catch(error){
+      void writeLog(`Warm product system failed system=${system.id} error=${error?.message||error}`);
+      setProductSystemStatus(system,"needs_login");
+    }
+  }));
+}
+async function productSystemLogin(systemId){
   const system=productSystemById(systemId)||PRODUCT_SYSTEMS[0];
-  const window=ensureProductSystemWindow(system,true);
-  if(!window.webContents.getURL()||!allowProductNavigation(system,window.webContents.getURL()))void window.loadURL(system.loginUrl);
-  return {ok:true,system:system.id,message:`已打开${system.name}登录页。登录状态只保存在本机受控浏览器会话中，工作台不会保存或读取密码。`};
+  const window=await ensureProductSystemWindow(system,true);
+  if(!window.webContents.getURL()||!allowProductNavigation(system,window.webContents.getURL()))void window.loadURL(system.productUrl).catch(()=>{void writeLog(`Product system entry failed system=${system.id}`)});
+  return {ok:true,system:system.id,message:`已打开${system.name}。优先使用已保存的登录状态；登录完成后直接关闭窗口即可自动常驻并记住登录态。`};
 }
 function wait(ms){return new Promise(resolve=>setTimeout(resolve,ms))}
 function withTimeout(promise,timeoutMs,message){
@@ -128,20 +228,27 @@ async function loadWorkbenchWindow(url){
   }
 }
 async function lookupProductInSystem(system,sku){
-  const window=ensureProductSystemWindow(system,false);
+  const window=await ensureProductSystemWindow(system,false);
   try{
     const searchUrl=productSearchUrl(system,sku);
-    try{await window.loadURL(searchUrl)}catch(error){
-      // Hash-based product portals can abort Electron's loadURL promise while
-      // their own router continues to the requested product page.
-      if(!isAbortedNavigation(error))throw error;
-      await writeLog(`Product system continued after internal navigation system=${system.id} sku=${sku} url=${window.webContents.getURL()}`);
+    const currentUrl=window.webContents.getURL()||"";
+    const productBase=system.productUrl.split("?")[0];
+    const alreadyOnProductPage=allowProductNavigation(system,currentUrl)&&!currentUrl.includes("/login")&&currentUrl.startsWith(productBase);
+    if(!alreadyOnProductPage){
+      try{await window.loadURL(searchUrl)}catch(error){
+        // Hash-based product portals can abort Electron's loadURL promise while
+        // their own router continues to the requested product page.
+        if(!isAbortedNavigation(error))throw error;
+        await writeLog(`Product system continued after internal navigation system=${system.id} sku=${sku} url=${window.webContents.getURL()}`);
+      }
     }
     let formSubmitted=false;
+    let postSubmitChecks=0;
+    let emptyStableCount=0;
     let sawExactRow=false;
     let loggedExactImageDiagnostics=false;
-    for(let attempt=0;attempt<24;attempt++){
-      await wait(500);
+    for(let attempt=0;attempt<30;attempt++){
+      await wait(attempt===0&&alreadyOnProductPage?80:250);
       const state=await window.webContents.executeJavaScript(String.raw`(() => {
         const url=location.href;
         const text=(document.body?.innerText||"").slice(0,120000);
@@ -203,14 +310,27 @@ async function lookupProductInSystem(system,sku){
           const parsed=new URL(name);
           return /\.(?:avif|gif|jpe?g|png|webp)$/i.test(parsed.pathname)&&candidateFiles.has(parsed.pathname.split("/").pop()||"");
         }catch{return false}}))].slice(0,12);
-        return {url,text,hasSearchForm:inputs.length>0,exactMatch:Boolean(exactRow),urls,candidatePreview,resourceMatches};
+        const loadingVisible=[...document.querySelectorAll(".el-loading-mask,.ant-spin-spinning,.vxe-loading")].some((el)=>{
+          const style=getComputedStyle(el);
+          const r=el.getBoundingClientRect();
+          return style.display!=="none"&&style.visibility!=="hidden"&&Number(style.opacity||"1")>0&&r.width>0&&r.height>0;
+        });
+        const tableContainer=document.querySelector(".el-table,.ant-table-wrapper,.vxe-table,[role='grid'],table");
+        const tableText=(tableContainer?.textContent||"").slice(0,2000);
+        const explicitEmpty=/暂无数据|无匹配|没有找到|无数据|No Data|共\s*0\s*条|Total\s*0/i.test(tableText)||Boolean(document.querySelector(".el-table__empty-block,.ant-empty,.vxe-table--empty-block"));
+        return {url,text,hasSearchForm:inputs.length>0,exactMatch:Boolean(exactRow),urls,candidatePreview,resourceMatches,loadingVisible,explicitEmpty};
       })()`);
-      if(state.url.includes("/login")||/登录密码|请输入密码|忘记密码|手机号登录/.test(state.text))return {ok:false,system:system.id,systemName:system.name,code:"needs_login",error:`${system.name}尚未登录`};
+      if(state.url.includes("/login")||/登录密码|请输入密码|忘记密码|手机号登录/.test(state.text)){
+        setProductSystemStatus(system,"needs_login");
+        return {ok:false,system:system.id,systemName:system.name,code:"needs_login",error:`${system.name}尚未登录`};
+      }
+      setProductSystemStatus(system,"logged_in");
       const urls=[...new Set(state.urls)]
         .map((value)=>value.replace(/\/thumbnails\//,"/"))
         .sort((left,right)=>Number(right.includes("/files/x/"))-Number(left.includes("/files/x/")));
       if(state.exactMatch){
         sawExactRow=true;
+        if(urls.length)void snapshotAndFlushSystem(system,window);
         if(!urls.length&&!loggedExactImageDiagnostics){loggedExactImageDiagnostics=true;await writeLog(`Product system exact row image diagnostics system=${system.id} sku=${sku} candidates=${JSON.stringify(state.candidatePreview||[])} resources=${JSON.stringify(state.resourceMatches||[])}`)}
       }
       if(state.exactMatch&&urls.length)return {ok:true,exactMatch:true,sku,urls:[urls[0]],source:system.id,sourceName:system.name};
@@ -227,7 +347,17 @@ async function lookupProductInSystem(system,sku){
           else input.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",code:"Enter",bubbles:true}));
           return true;
         })()`);
-        if(formSubmitted)await wait(900);
+        if(formSubmitted)await wait(350);
+        continue;
+      }
+      if(formSubmitted){
+        postSubmitChecks++;
+        if(!state.loadingVisible&&state.explicitEmpty&&postSubmitChecks>=2){
+          emptyStableCount++;
+          if(emptyStableCount>=2)break;
+        }else{
+          emptyStableCount=0;
+        }
       }
     }
     if(sawExactRow){
@@ -263,7 +393,7 @@ async function productSystemLookup(rawSku){
   return {ok:false,sku,code,attempts,error};
 }
 async function createWindow(){
-  mainWindow=new BrowserWindow({title:"AI服装工作台",...readWindowState(),minWidth:1080,minHeight:720,show:false,backgroundColor:"#f6f7fb",webPreferences:{preload:path.join(__dirname,"preload.cjs"),nodeIntegration:false,contextIsolation:true,sandbox:true,webSecurity:true}});
+  mainWindow=new BrowserWindow({title:"跨境视觉服务系统",...readWindowState(),minWidth:1080,minHeight:720,show:false,backgroundColor:"#f6f7fb",webPreferences:{preload:path.join(__dirname,"preload.cjs"),nodeIntegration:false,contextIsolation:true,sandbox:true,webSecurity:true}});
   mainWindow.on("close",()=>{void saveWindowState()});mainWindow.on("session-end",()=>{void stopServer()});
   mainWindow.on("closed",()=>{mainWindow=null});
   mainWindow.webContents.on("did-fail-load",(event,errorCode,errorDescription,validatedURL,isMainFrame)=>{if(isMainFrame)void writeLog(`Workbench navigation failed code=${errorCode} description=${errorDescription} url=${validatedURL}`)});
@@ -287,11 +417,12 @@ async function createWindow(){
   });
   mainWindow.webContents.setWindowOpenHandler(({url})=>{if(isExternalUrl(url))void shell.openExternal(url);return {action:"deny"}});
   mainWindow.webContents.on("will-navigate",(event,url)=>{const local=serverPort&&url.startsWith(`http://127.0.0.1:${serverPort}`),dev=process.env.ELECTRON_DEV_URL&&url.startsWith(process.env.ELECTRON_DEV_URL);if((local||dev)&&!isWorkbenchPath(url)){event.preventDefault();void mainWindow.loadURL(workbenchUrl(new URL(url).origin));return}if(!local&&!dev){event.preventDefault();if(isExternalUrl(url))void shell.openExternal(url)}});
-  const loadingPage=`data:text/html;charset=utf-8,${encodeURIComponent(`<!doctype html><meta charset=utf-8><style>body{font:16px system-ui;padding:48px;background:#f6f7fb;color:#222}main{max-width:720px;margin:12vh auto;background:white;padding:36px;border-radius:20px;box-shadow:0 12px 36px #20204014}h1{margin:0 0 12px;font-size:28px}p{color:#62677a}</style><main><h1>AI服装工作台</h1><p>正在启动本机服务，请稍候…</p></main>`)};`;
+  const loadingPage=`data:text/html;charset=utf-8,${encodeURIComponent(`<!doctype html><meta charset=utf-8><style>body{font:16px system-ui;padding:48px;background:#f6f7fb;color:#222}main{max-width:720px;margin:12vh auto;background:white;padding:36px;border-radius:20px;box-shadow:0 12px 36px #20204014}h1{margin:0 0 12px;font-size:28px}p{color:#62677a}</style><main><h1>跨境视觉服务系统</h1><p>正在启动本机服务，请稍候…</p></main>`)};`;
   try{
     await mainWindow.loadURL(loadingPage);
     mainWindow.show();
     await loadWorkbenchWindow(workbenchUrl(await startServer()));
+    void warmProductSystems();
   }catch(error){
     await writeLog(`Startup failed: ${error?.stack||error}`);
     const message=redact(error instanceof Error?error.message:String(error)).replace(/[<>&]/g,char=>({"<":"&lt;",">":"&gt;","&":"&amp;"}[char]));
@@ -314,7 +445,28 @@ function isTrustedRenderer(event){
   catch{return false}
 }
 ipcMain.handle("desktop:get-app-info",()=>({version:app.getVersion(),releaseLabel:bundledRelease?.releaseLabel,workflowRuntimeVersion:bundledRelease?.workflowRuntimeVersion,platform:process.platform}));ipcMain.handle("desktop:open-output-folder",()=>shell.openPath(directories().pictures));ipcMain.handle("desktop:open-data-folder",()=>shell.openPath(directories().base));ipcMain.handle("desktop:open-log-folder",()=>shell.openPath(directories().logs));
+function productSessionSystem(event){
+  return PRODUCT_SYSTEMS.find(system=>{
+    const window=productSystemWindows.get(system.id);
+    return window&&!window.isDestroyed()&&window.webContents===event.sender&&event.senderFrame===event.sender.mainFrame&&allowProductNavigation(system,event.senderFrame.url);
+  });
+}
+ipcMain.on("product-session:restore",event=>{
+  const system=productSessionSystem(event);
+  event.returnValue=system?{sessionStorage:productSessions.storage(system),localStorage:productSessions.localStorage(system)}:{sessionStorage:[],localStorage:[]};
+});
+ipcMain.on("product-session:save",(event,payload)=>{
+  const system=productSessionSystem(event);
+  if(!system)return;
+  if(Array.isArray(payload)){
+    productSessions.updateStorage(system,payload);
+    return;
+  }
+  if(Array.isArray(payload?.sessionStorage))productSessions.updateStorage(system,payload.sessionStorage);
+  if(Array.isArray(payload?.localStorage))productSessions.updateLocalStorage(system,payload.localStorage);
+});
 ipcMain.handle("desktop:product-system-login",(event,systemId)=>{if(!isTrustedRenderer(event))throw new Error("未授权的桌面调用");return productSystemLogin(systemId)});
+ipcMain.handle("desktop:product-system-status",(event)=>{if(!isTrustedRenderer(event))throw new Error("未授权的桌面调用");return productSystemStatusList()});
 ipcMain.handle("desktop:product-system-lookup",async(event,sku)=>{if(!isTrustedRenderer(event))throw new Error("未授权的桌面调用");return productSystemLookup(sku)});
 ipcMain.handle("desktop:shein-find-references",async(event,input)=>{
   if(!isTrustedRenderer(event))throw new Error("未授权的桌面调用");
@@ -334,5 +486,20 @@ ipcMain.handle("desktop:copy-image",(_,value)=>{try{const bytes=value instanceof
 app.on("second-instance",()=>{if(mainWindow&&!mainWindow.isDestroyed()){if(mainWindow.isMinimized())mainWindow.restore();mainWindow.show();mainWindow.focus()}else void createWindow()});
 app.whenReady().then(async()=>{await ensureDirectories();await markDesktopSession("running");if(!process.env.ELECTRON_DEV_URL)verifyBundledRelease(runtimeRoot());installMenu();await createWindow()}).catch(error=>{void writeLog(error?.stack||error);app.quit()});
 app.on("activate",()=>{if(BrowserWindow.getAllWindows().length===0)void createWindow()});app.on("window-all-closed",()=>{if(process.platform!=="darwin")app.quit()});
-app.on("before-quit",event=>{if(quitting)return;quitting=true;event.preventDefault();sheinReferenceFinder.close();for(const window of productSystemWindows.values()){try{window.destroy()}catch{}}productSystemWindows.clear();void stopServer().then(()=>markDesktopSession("clean")).finally(()=>app.exit(0))});
-process.on("uncaughtException",error=>{void writeLog(`uncaughtException ${error.stack||error}`)});process.on("unhandledRejection",error=>{void writeLog(`unhandledRejection ${error}`)});
+app.on("before-quit",event=>{
+  if(quitting)return;quitting=true;event.preventDefault();sheinReferenceFinder.close();
+  void (async()=>{
+    try{
+      for(const system of PRODUCT_SYSTEMS){
+        const window=productSystemWindows.get(system.id);
+        if(window&&!window.isDestroyed()&&allowProductNavigation(system,window.webContents.getURL())){
+          await snapshotAndFlushSystem(system,window);
+        }
+      }
+      await productSessions.flush();
+    }catch{await writeLog("Product login session could not be saved")}
+    for(const window of productSystemWindows.values()){try{window.destroy()}catch{}}
+    productSystemWindows.clear();
+    await stopServer();await markDesktopSession("clean");
+  })().finally(()=>app.exit(0));
+});

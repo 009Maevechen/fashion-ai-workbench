@@ -9,6 +9,7 @@ allowBuilds:
   esbuild: true
   fs-xattr: true
   macos-alias: true
+  onnxruntime-node: set this to true or false
   sharp: true
   unrs-resolver: true
 

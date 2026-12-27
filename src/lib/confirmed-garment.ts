@@ -41,8 +41,9 @@ export const CONFIRMED_GARMENT_FIELDS = [
 export function confirmedGarmentSource(project: Pick<Project, "assets">) {
   return project.assets.garmentCropImage || project.assets.garmentEnhancedImage || project.assets.garmentImage;
 }
-export function confirmedGarmentSourceSignature(project: Pick<Project, "assets">, keys: readonly string[]) {
-  return JSON.stringify([confirmedGarmentSource(project), ...CONFIRMED_DETAIL_KEYS.filter((key) => keys.includes(key)).map((key) => [key, project.assets[key]])]);
+export function confirmedGarmentSourceSignature(project: Pick<Project, "assets">, keys?: readonly string[] | null) {
+  const safeKeys = Array.isArray(keys) ? keys : [];
+  return JSON.stringify([confirmedGarmentSource(project), ...CONFIRMED_DETAIL_KEYS.filter((key) => safeKeys.includes(key)).map((key) => [key, project.assets[key]])]);
 }
 export function confirmedGarmentCurrent(project: Pick<Project, "assets" | "confirmedGarmentSpec">) {
   const spec = project.confirmedGarmentSpec;

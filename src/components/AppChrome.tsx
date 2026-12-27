@@ -28,6 +28,7 @@ import {
 import TaskCenter from "@/components/TaskCenter";
 import LocalFilesMenu from "@/components/LocalFilesMenu";
 import ModelStatusMenu from "@/components/ModelStatusMenu";
+import type { OverdueProviderAlert } from "@/lib/ai/provider-model-status";
 import {useProductionNavigation} from "@/components/workbench/ProductionNavigationGuard";
 import {Button, Modal, Tooltip} from "@/components/ui/StudioUI";
 
@@ -49,16 +50,18 @@ export default function AppChrome({ children }: { children: React.ReactNode }) {
     [apiState, setApiState] = useState("检查中"),
     [monthly, setMonthly] = useState(0),
     [projects, setProjects] = useState<Project[]>([]),
-    [projectsLoaded, setProjectsLoaded] = useState(false),
     [projectQuery, setProjectQuery] = useState(""),
     [activeMenu, setActiveMenu] = useState<"tasks" | "files" | "model" | null>(null),
     [runningCount, setRunningCount] = useState(0),
     [refreshing, setRefreshing] = useState(false),
     [recoveryNotice,setRecoveryNotice]=useState(""),
-    [desktopVersion,setDesktopVersion]=useState("");
+    [desktopVersion,setDesktopVersion]=useState(""),
+    [overdueAlerts,setOverdueAlerts]=useState<OverdueProviderAlert[]>([]),
+    [recheckingOverdue,setRecheckingOverdue]=useState(false),
+    [recheckNotice,setRecheckNotice]=useState("");
   const parts = pathname.split("/"),
     projectId = pathname.startsWith("/projects/") ? parts[2] : "",
-    activeModule = parts[3] || "",
+    activeModule = pathname.startsWith("/workbench/") ? parts[2] : parts[3] || "",
     activeWorkflow = (["tryon", "pose", "recolor"] as const).includes(
       activeModule as GenerationWorkflow,
     )
@@ -72,7 +75,6 @@ export default function AppChrome({ children }: { children: React.ReactNode }) {
     ),
     workbenchHref = current ? workbenchSkuHref(current.sku) : "/workbench";
   useEffect(() => {
-    setProjectsLoaded(false);
     fetch("/api/projects", { cache: "no-store" })
       .then(async (response) => {
         const items = await response.json();
@@ -84,14 +86,14 @@ export default function AppChrome({ children }: { children: React.ReactNode }) {
         );
         if (found) setProjectQuery(`${found.sku} ${found.productName}`);
       })
-      .catch(() => setProjects([]))
-      .finally(() => setProjectsLoaded(true));
+      .catch(() => setProjects([]));
     Promise.all([
-      fetch("/api/settings").then((response) => response.json()),
-      fetch("/api/jobs").then((response) => response.json()),
+      fetch("/api/settings", { cache: "no-store" }).then((response) => response.json()),
+      fetch("/api/jobs", { cache: "no-store" }).then((response) => response.json()),
     ])
       .then(([health, jobs]) => {
         setApiState(health.overallStatus || "全部未配置");
+        setOverdueAlerts(Array.isArray(health.overdueAlerts) ? health.overdueAlerts : []);
         const start = new Date();
         start.setDate(1);
         start.setHours(0, 0, 0, 0);
@@ -107,6 +109,70 @@ export default function AppChrome({ children }: { children: React.ReactNode }) {
       .catch(() => setApiState("API异常"));
     fetch("/api/health",{cache:"no-store"}).then(response=>response.json()).then(data=>{if(data.persistence?.recovered)setRecoveryNotice("检测到上次工作台异常关闭，已恢复未完成项目；未完成任务已标记为中断，不会自动重复调用 API。")}).catch(()=>{});
   }, [projectId]);
+  useEffect(() => {
+    const syncModelStatus = () => {
+      void fetch("/api/settings", { cache: "no-store" })
+        .then((response) => response.json())
+        .then((settingsData) => {
+          if (settingsData?.overallStatus) setApiState(settingsData.overallStatus);
+          if (Array.isArray(settingsData?.overdueAlerts)) {
+            setOverdueAlerts(settingsData.overdueAlerts);
+          }
+        })
+        .catch(() => undefined);
+    };
+    window.addEventListener("workbench:model-status-changed", syncModelStatus);
+    window.addEventListener("workbench:model-settings-changed", syncModelStatus);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") syncModelStatus();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("workbench:model-status-changed", syncModelStatus);
+      window.removeEventListener("workbench:model-settings-changed", syncModelStatus);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, []);
+  async function recheckOverdue() {
+    if (recheckingOverdue) return;
+    setRecheckingOverdue(true);
+    setRecheckNotice("");
+    try {
+      const checkResponse = await fetch("/api/settings/recheck-overdue", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ verifyLive: false }),
+      });
+      let data = await checkResponse.json();
+      if (!data?.cleared && data?.needsLiveCheck) {
+        if (
+          !confirm(
+            "检测到仍存在欠费拦截记录。是否立即向欠费账号发起一次轻量生图校验，以确认充值已经生效？（若已充值成功，会正常消耗 1 次测试图额度）",
+          )
+        ) {
+          return;
+        }
+        const liveResponse = await fetch("/api/settings/recheck-overdue", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ verifyLive: true }),
+        });
+        data = await liveResponse.json();
+      }
+      await refreshCurrentPage();
+      window.dispatchEvent(new Event("workbench:model-status-changed"));
+      if (data?.cleared) {
+        setOverdueAlerts([]);
+        setRecheckNotice(data.message || "已确认充值成功，账号恢复正常。");
+      } else if (data?.message) {
+        setRecheckNotice(data.message);
+      }
+    } catch {
+      setRecheckNotice("欠费状态检查失败，请稍后重试。");
+    } finally {
+      setRecheckingOverdue(false);
+    }
+  }
   useEffect(() => {
     const desktop = (
       window as typeof window & {
@@ -150,8 +216,8 @@ export default function AppChrome({ children }: { children: React.ReactNode }) {
       // 2. 重新拉取头部相关状态（项目列表、API 状态、本月任务数）
       const [projectData, settingsData, jobsData] = await Promise.all([
         fetch("/api/projects", { cache: "no-store" }).then((r) => r.json()).catch(() => []),
-        fetch("/api/settings").then((r) => r.json()).catch(() => null),
-        fetch("/api/jobs").then((r) => r.json()).catch(() => []),
+        fetch("/api/settings", { cache: "no-store" }).then((r) => r.json()).catch(() => null),
+        fetch("/api/jobs", { cache: "no-store" }).then((r) => r.json()).catch(() => []),
       ]);
       if (Array.isArray(projectData)) {
         setProjects(projectData);
@@ -161,6 +227,9 @@ export default function AppChrome({ children }: { children: React.ReactNode }) {
         if (found) setProjectQuery(`${found.sku} ${found.productName}`);
       }
       if (settingsData?.overallStatus) setApiState(settingsData.overallStatus);
+      if (Array.isArray(settingsData?.overdueAlerts)) {
+        setOverdueAlerts(settingsData.overdueAlerts);
+      }
       if (Array.isArray(jobsData)) {
         const start = new Date();
         start.setDate(1);
@@ -179,8 +248,6 @@ export default function AppChrome({ children }: { children: React.ReactNode }) {
     projectModuleHref(
       segment,
       projectId,
-      projects.map((project) => project.id),
-      projectsLoaded,
     );
   useEffect(()=>{
     const handler=(event:KeyboardEvent)=>{
@@ -199,7 +266,7 @@ export default function AppChrome({ children }: { children: React.ReactNode }) {
       <header className="global-header">
         <Link className="wordmark" href={workbenchHref}>
           <span className="wordmark-icon"><AppLogo /></span>
-          <b>AI服装工作台</b>
+          <b>跨境视觉服务系统</b>
         </Link>
         <div className={`project-selector ${projectSearchOpen?"open":""}`}>
           <button type="button" className="project-search-trigger" aria-label="搜索并切换商品" aria-expanded={projectSearchOpen} onClick={()=>{const next=!projectSearchOpen;setProjectSearchOpen(next);if(next)requestAnimationFrame(()=>projectInputRef.current?.focus())}}>⌕</button>
@@ -232,8 +299,8 @@ export default function AppChrome({ children }: { children: React.ReactNode }) {
           </Link>
         </div>
         <div className="global-spacer" />
-        <button className={`api-pill ${apiState === "API正常" ? "ok" : "warn"}`} onClick={() => setActiveMenu("model")} title="模型状态">
-          ● {apiState}
+        <button className={`api-pill ${apiState === "API正常" ? "ok" : apiState === "账号欠费" || overdueAlerts.length > 0 ? "err" : "warn"}`} onClick={() => setActiveMenu("model")} title={overdueAlerts.length > 0 ? "服务商账号欠费，点击查看详情" : "模型状态"}>
+          ● {overdueAlerts.length > 0 ? "账号欠费" : apiState}
         </button>
         {activeWorkflow && current && (
           <WorkflowSkuExport
@@ -285,23 +352,15 @@ export default function AppChrome({ children }: { children: React.ReactNode }) {
                     <span className="nav-label">{item.label}</span>
                   </>
                 );
-              return href ? (
+              if (!href) return null;
+              return (
                 <button
                   type="button"
                   className={`${activeModule === item.segment ? "nav-link active" : "nav-link"} workflow-nav-button`}
                   onClick={() => navigate(href)}
                   key={item.segment}
                   title={item.label}
-                >
-                  {content}
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  className="nav-link disabled"
-                  key={item.segment}
-                  title={projectsLoaded ? "请先在商品表格选择一个 SKU" : "正在加载商品项目"}
-                  onClick={() => navigate("/workbench#sku-project-list")}
+                  aria-current={activeModule === item.segment ? "page" : undefined}
                 >
                   {content}
                 </button>
@@ -381,7 +440,7 @@ export default function AppChrome({ children }: { children: React.ReactNode }) {
           <IconChevron style={{ transform: collapsed ? "rotate(180deg)" : "none" }} />
         </button>
       </aside>
-      <main id="studio-main" className="app-main" tabIndex={-1}>{recoveryNotice&&<div className="notice workspace-notice" role="status">{recoveryNotice}<button type="button" className="text-button" onClick={()=>setRecoveryNotice("")}>知道了</button></div>}{children}</main>
+      <main id="studio-main" className="app-main" tabIndex={-1}>{overdueAlerts.length>0&&<div className="overdue-workbench-alert" role="alert"><div className="overdue-workbench-alert-body"><b>账号欠费提醒：</b><span>{overdueAlerts.map((item)=>`${item.providerName}（余额不足/欠费${item.workflows.length?`，已暂停：${item.workflows.join("、")}`:""}）`).join("；")}。请先到服务商控制台充值结清欠费，再重新检查或切换模型。</span>{recheckNotice&&<div style={{marginTop:"4px",fontSize:"12px"}}>{recheckNotice}</div>}</div><div className="overdue-workbench-alert-actions">{pathname!=="/settings"&&<Link className="overdue-alert-link" href="/settings">前往 API 与模型设置 →</Link>}<button type="button" className="text-button" onClick={()=>void recheckOverdue()} disabled={recheckingOverdue||refreshing}>{recheckingOverdue?"校验中…":"重新检查"}</button></div></div>}{overdueAlerts.length===0&&recheckNotice&&<div className="notice workspace-notice" role="status">{recheckNotice}<button type="button" className="text-button" onClick={()=>setRecheckNotice("")}>知道了</button></div>}{recoveryNotice&&<div className="notice workspace-notice" role="status">{recoveryNotice}<button type="button" className="text-button" onClick={()=>setRecoveryNotice("")}>知道了</button></div>}{children}</main>
       <Modal open={shortcutsOpen} title="键盘快捷键" onClose={()=>setShortcutsOpen(false)}><dl className="studio-shortcut-list"><div><dt>搜索并切换商品</dt><dd><kbd>⌘ / Ctrl</kbd> + <kbd>K</kbd></dd></div><div><dt>打开快捷键帮助</dt><dd><kbd>?</kbd></dd></div><div><dt>关闭弹窗</dt><dd><kbd>Esc</kbd></dd></div><div><dt>预览上一张 / 下一张</dt><dd><kbd>←</kbd> <kbd>→</kbd></dd></div><div><dt>移动 / 操作焦点</dt><dd><kbd>Tab</kbd> / <kbd>Enter</kbd></dd></div><div><dt>上传卡片粘贴图片</dt><dd><kbd>⌘ / Ctrl</kbd> + <kbd>V</kbd></dd></div></dl></Modal>
       <TaskCenter open={activeMenu === "tasks"} onClose={() => setActiveMenu(null)} onRunningCount={setRunningCount} />
       <LocalFilesMenu open={activeMenu === "files"} onClose={() => setActiveMenu(null)} sku={current?.sku} />

@@ -13,7 +13,14 @@ import type { ColorAdjustment } from "./color-adjustment";
 import type { CorrectionCommandPlan } from "./correction-command";
 import type { CorrectionQualityCheck } from "./correction-quality";
 import type { ImageSourceVersions } from "./image-sources";
+import type { PoseDetectionRecord } from "./pose-skeleton";
 import type { InpaintBoundaryCheck } from "./inpaint-qc";
+import type {
+  ExternalRepairPixelVerification,
+  ExternalRepairTask,
+  ExternalRepairTool,
+} from "./external-repair-types";
+import type { CalibratedVariantPalette } from "./recolor-calibration-types";
 import type {
   ColorVariantBinding,
   GarmentProductionProfile,
@@ -362,6 +369,8 @@ export type ProductProfile = {
 };
 export type PoseReferenceAnalysis = {
   referenceImage: string;
+  /** 图片内容 SHA-256，同一张图重新保存为新文件名时直接复用已有识别结果，避免重复调用视觉模型。 */
+  referenceImageHash?: string;
   shotType: "全身" | "上半身" | "下半身";
   poseDescription: string;
   framingDescription: string;
@@ -431,7 +440,17 @@ export type PartColorOverride = {
   /** AI 识别且置信度偏低的部位，用户确认前不允许生成。 */
   confirmed?: boolean;
 };
+export type BoundingBox = {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+};
 export type TargetColor = {
+  /** 唯一有效的逐区域配色方案（版本2，与执行、重试、质检快照一致）。 */
+  regionPlan?: import("./recolor-region-plan").RecolorVariantPlan;
+  /** 分区无损复色校准：锁定的多部位目标色、各姿势蒙版、单姿微调及色差/质感验收记录。 */
+  calibratedPalette?: CalibratedVariantPalette;
   recolorRoundId?: string;
   id: string;
   name: string;
@@ -560,6 +579,7 @@ export type WorkflowSettings = {
     detailRequirements: string;
     poseInstructions: string[];
     referenceAnalyses?: PoseReferenceAnalysis[];
+    referenceSkeletons?: Array<PoseDetectionRecord | null>;
     sourceMode: "confirmed" | "standalone";
     referenceMode?: "library" | "upload";
     selectedResultImages?: string[];
@@ -665,12 +685,19 @@ export type JobPhase =
   | "validating"
   | "optimizing"
   | "saving"
+  | "qc_queued"
+  | "qc_running"
   | "success"
   | "failed"
   | "interrupted";
 export type GarmentConsistencyCheck = {
   regionChecks?: import("./recolor-region-evidence").RecolorRegionCheck[];
   poseAnatomy?: import("./pose-anatomy").PoseAnatomyCheck;
+  poseSkeletonCheck?: import("./pose-skeleton-verification").PoseSkeletonVerification;
+  /** 本次质检中因超时或上游故障未能完成的分项（如 garment / pose_anatomy），支持单独「复检此项」 */
+  timedOutItems?: Array<"garment" | "pose_anatomy" | "pose_skeleton">;
+  /** 技术故障原因（与成片不合格原因区分展示） */
+  technicalError?: string;
   expectedButtonCount?: number;
   observedButtonCount?: number;
   buttonCountFullyVisible?: boolean;
@@ -760,6 +787,11 @@ export type Job = {
   mode: GenerationMode;
   inputImages: string[];
   outputImages: string[];
+  /** 服务商已返回临时生成图 URL 但本地下载/保存失败时保留，供用户不重新计费直接重下。 */
+  pendingResultUrl?: string;
+  pendingResultTrustedHost?: string;
+  pendingResultFolder?: string;
+  pendingResultFilename?: string;
   inputImageVersions?: ImageSourceVersions[];
   outputImageVersions?: ImageSourceVersions[];
   promptVersion: string;
@@ -790,6 +822,8 @@ export type Job = {
   targetColorId?: string;
   colorName?: string;
   batchId?: string;
+  /** 分区无损复色校准：锁定的多部位目标色、各姿势蒙版、单姿微调及色差/质感验收记录。 */
+  calibratedPalette?: CalibratedVariantPalette;
   recolorRoundId?: string;
   garmentDetailLockVersion?: GarmentDetailLock["version"];
   detailReferenceImages?: GarmentDetailReference[];
@@ -803,13 +837,7 @@ export type Job = {
   correctionCheck?: CorrectionInstructionCheck;
   correctionQualityBaseline?: string;
   correctionQualityCheck?: CorrectionQualityCheck;
-  recolorColorCheck?: {
-    passed: boolean;
-    referenceHex?: string;
-    outputHex?: string;
-    distance: number;
-    issues: string[];
-  };
+  recolorColorCheck?: import("./recolor-color-check").RecolorColorCheck;
   poseColorCheck?: {
     passed: boolean;
     referenceHex?: string;
@@ -856,7 +884,14 @@ export type InpaintMeta = {
   forbiddenChanges?: string[];
   acceptanceCriteria?: string[];
   decision?: "pending" | "accepted" | "kept_source";
+  mode?: "internal_legacy" | "external_repair";
+  externalRepairTaskId?: string;
+  externalSource?: ExternalRepairTool;
+  annotatedPreviewUrl?: string;
+  importedExternalUrl?: string;
+  pixelVerification?: ExternalRepairPixelVerification;
 };
+export type { ExternalRepairTask, ExternalRepairTool, ExternalRepairPixelVerification };
 export type OperationStatus =
   "queued" | "running" | "success" | "failed" | "interrupted";
 export type Operation = {
@@ -876,6 +911,7 @@ export type Store = {
   jobs: Job[];
   operations: Operation[];
   poseTemplateGroups: PoseTemplateGroup[];
+  externalRepairTasks: ExternalRepairTask[];
 };
 
 const dataDir = runtimeDataDir(),
@@ -892,6 +928,7 @@ const normalizeStore = (parsed: Partial<Store>): Store => ({
   jobs: parsed.jobs || [],
   operations: parsed.operations || [],
   poseTemplateGroups: parsed.poseTemplateGroups || [],
+  externalRepairTasks: parsed.externalRepairTasks || [],
 });
 const defaults = (): Store => ({
   schemaVersion: SCHEMA_VERSION,
@@ -899,6 +936,7 @@ const defaults = (): Store => ({
   jobs: [],
   operations: [],
   poseTemplateGroups: [],
+  externalRepairTasks: [],
 });
 const isStore = (value: unknown): value is Store => {
   const item = value as Partial<Store> | null;
@@ -976,6 +1014,9 @@ async function persistProjectProcessFiles(store: Store, projectIds?: string[]) {
       jobs: store.jobs.filter((job) => job.projectId === project.id),
       operations: store.operations.filter(
         (operation) => operation.projectId === project.id,
+      ),
+      externalRepairTasks: (store.externalRepairTasks || []).filter(
+        (task) => task.projectId === project.id,
       ),
     };
     try {
@@ -1178,6 +1219,9 @@ export const deleteProject = (id: string) =>
     s.projects = s.projects.filter((x) => x.id !== id);
     s.jobs = s.jobs.filter((x) => x.projectId !== id);
     s.operations = s.operations.filter((x) => x.projectId !== id);
+    s.externalRepairTasks = (s.externalRepairTasks || []).filter(
+      (x) => x.projectId !== id,
+    );
   });
 export const listJobs = async (filters?: {
   sku?: string;
@@ -1397,3 +1441,81 @@ export const removePoseTemplateGroup = (id: string) =>
     );
     return group;
   });
+
+export const listExternalRepairTasks = async (filters?: {
+  projectId?: string;
+  sourceImageId?: string;
+  sourceUrl?: string;
+  status?: ExternalRepairTask["status"];
+}) => {
+  let tasks = (await load()).externalRepairTasks || [];
+  if (filters?.projectId) {
+    tasks = tasks.filter((item) => item.projectId === filters.projectId);
+  }
+  if (filters?.sourceImageId) {
+    tasks = tasks.filter((item) => item.sourceImageId === filters.sourceImageId);
+  }
+  if (filters?.sourceUrl) {
+    tasks = tasks.filter((item) => item.sourceUrl === filters.sourceUrl);
+  }
+  if (filters?.status) {
+    tasks = tasks.filter((item) => item.status === filters.status);
+  }
+  return [...tasks].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+};
+
+export const getExternalRepairTask = async (id: string) =>
+  ((await load()).externalRepairTasks || []).find((item) => item.id === id);
+
+export const upsertExternalRepairTask = (task: ExternalRepairTask) =>
+  mutate(
+    (s) => {
+      s.externalRepairTasks = s.externalRepairTasks || [];
+      const index = s.externalRepairTasks.findIndex(
+        (item) => item.id === task.id,
+      );
+      if (index >= 0) {
+        s.externalRepairTasks[index] = task;
+      } else {
+        s.externalRepairTasks.push(task);
+      }
+      return task;
+    },
+    [task.projectId],
+  );
+
+export const patchExternalRepairTask = (
+  id: string,
+  patch: Partial<ExternalRepairTask>,
+) => {
+  let projectId = "";
+  return mutate(
+    (s) => {
+      const task = (s.externalRepairTasks || []).find((item) => item.id === id);
+      if (!task) return undefined;
+      projectId = task.projectId;
+      Object.assign(task, patch, {
+        id: task.id,
+        updatedAt: new Date().toISOString(),
+      });
+      return task;
+    },
+    () => (projectId ? [projectId] : []),
+  );
+};
+
+export const deleteExternalRepairTask = (id: string) => {
+  let projectId = "";
+  return mutate(
+    (s) => {
+      const task = (s.externalRepairTasks || []).find((item) => item.id === id);
+      if (!task) return false;
+      projectId = task.projectId;
+      s.externalRepairTasks = (s.externalRepairTasks || []).filter(
+        (item) => item.id !== id,
+      );
+      return true;
+    },
+    () => (projectId ? [projectId] : []),
+  );
+};

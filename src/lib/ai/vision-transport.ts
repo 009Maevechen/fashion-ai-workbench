@@ -1,5 +1,6 @@
 import http from "node:http";
 import https from "node:https";
+import { createProxyAwareTlsConnection, resolveHttpProxyForUrl } from "./network-proxy";
 
 export type VisionTransportTiming = {
   startedAt: number;
@@ -70,10 +71,12 @@ export function freshVisionFetch(
         reject(error);
       } else controller?.close();
     };
+    const proxyUrl = url.protocol === "https:" ? resolveHttpProxyForUrl(url.toString()) : undefined;
     const request = transport.request(url, {
       method: init.method || "GET",
       headers: Object.fromEntries(new Headers(init.headers).entries()),
       agent: false,
+      ...(proxyUrl ? { createConnection: createProxyAwareTlsConnection(proxyUrl, connectMs) } : {}),
       signal: init.signal ?? undefined,
     });
     request.once("error", (error) => finish(error));

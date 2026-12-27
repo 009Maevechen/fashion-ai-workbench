@@ -7,11 +7,12 @@ import { safeSegment } from "@/lib/ai/validators";
 import { colorDistance } from "@/lib/color-palette";
 import { rotatedDimensions, rotateAndExtract } from "@/lib/image-limits";
 import {stripeVariantName} from "@/lib/color-shared-base";
+import {detectAutoColorCropRegion} from "@/lib/auto-color-crop";
 
 type Region = { x: number; y: number; width: number; height: number };
 
 function validVariantRegion(region?: Region) {
-  return Boolean(region && region.width >= 0.08 && region.height >= 0.08 && region.width * region.height >= 0.015);
+  return Boolean(region && region.width >= 0.05 && region.height >= 0.08 && region.width * region.height >= 0.008);
 }
 
 export async function POST(
@@ -40,7 +41,11 @@ export async function POST(
       throw new Error("没有从参考图中识别到有效颜色，请更换清晰的产品平铺图");
     const source = await localImage(reference);
     const metadata = await rotatedDimensions(source);
-    const baseRegion = reference === project.assets.colorReferenceCropImage ? project.assets.colorReferenceCropRegion : undefined;
+    const allAutoCandidates = result.colors.map((c, idx) => ({
+      id: `detected-${idx}`,
+      name: c.name,
+      hex: c.hex,
+    }));
     const usedReferences=new Set<string>();
     const colors = await Promise.all(result.colors.map(async (color, index) => {
       // 同底色条纹款不能仅按衣身 HEX 匹配，否则五款会共用第一款黑条纹裁图。
@@ -62,7 +67,15 @@ export async function POST(
           manualReviewConfirmed: true,
         } : {}),
       };
-      const region = color.boundingBox;
+      let region = color.boundingBox;
+      if (!validVariantRegion(region)) {
+        const autoDetected = await detectAutoColorCropRegion(
+          source,
+          allAutoCandidates[index],
+          allAutoCandidates,
+        );
+        region = autoDetected.region;
+      }
       if (!validVariantRegion(region)) return color;
       const padding = 0.012;
       const x = Math.max(0, region!.x - padding);
@@ -76,13 +89,8 @@ export async function POST(
       const height = Math.min(metadata.height - top, Math.max(10, Math.ceil(cropRegion.height * metadata.height)));
       const buffer = await rotateAndExtract(source, { left, top, width, height }, 95);
       const cropImage = await saveOutput(project.sku, "source/colors", `${safeSegment(color.name || `variant-${index + 1}`)}-color-reference-${crypto.randomUUID()}.jpg`, buffer);
-      const sourceRegion = baseRegion ? {
-        x: baseRegion.x + cropRegion.x * baseRegion.width,
-        y: baseRegion.y + cropRegion.y * baseRegion.height,
-        width: cropRegion.width * baseRegion.width,
-        height: cropRegion.height * baseRegion.height,
-      } : cropRegion;
-      return { ...color, cropImage, cropRegion: sourceRegion };
+      // cropRegion 与前端 ColorCropper 显示的 reference（优先 colorReferenceCropImage）保持同一坐标系
+      return { ...color, cropImage, cropRegion };
     }));
     const missingDesignReferences = colors.filter(color => !("cropImage" in color && color.cropImage)).length;
     const needsReview = result.needsReview || missingDesignReferences > 0;
