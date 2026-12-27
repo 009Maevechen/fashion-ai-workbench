@@ -9,7 +9,7 @@ allowBuilds:
   esbuild: true
   fs-xattr: true
   macos-alias: true
-  onnxruntime-node: set this to true or false
+  onnxruntime-node: true
   sharp: true
   unrs-resolver: true
 
@@ -22,5 +22,6 @@ onlyBuiltDependencies:
   - fs-xattr
   - macos-alias
   - sharp
+  - onnxruntime-node
   - esbuild
   - unrs-resolver
