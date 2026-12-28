@@ -14,17 +14,44 @@ const dataDir = runtimeDataDir();
 const recordsFile = path.join(dataDir, "model-runs.jsonl");
 let queue = Promise.resolve();
 
-function sanitizeRecord(record: ModelRunRecord): ModelRunRecord {
+const SECRET_VALUE_PATTERN = /(?:sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|Bearer\s+[A-Za-z0-9._-]{12,})/gi;
+const BASE64_DATA_URL_PATTERN = /data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=\s]{64,}/g;
+const SENSITIVE_KEY_PATTERN = /(?:api[_-]?key|token|secret|authorization|password|base64)/i;
+
+function sanitizeString(value: string, maxLength = 500): string {
+  return value
+    .replace(BASE64_DATA_URL_PATTERN, "[redacted-image-base64]")
+    .replace(SECRET_VALUE_PATTERN, "[redacted-secret]")
+    .slice(0, maxLength);
+}
+
+function sanitizeUnknown(value: unknown, depth = 0): unknown {
+  if (depth > 4 || value === null || value === undefined) return value;
+  if (typeof value === "string") return sanitizeString(value, 300);
+  if (typeof value === "number" || typeof value === "boolean") return value;
+  if (Array.isArray(value)) return value.slice(0, 32).map((item) => sanitizeUnknown(item, depth + 1));
+  if (typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+      if (SENSITIVE_KEY_PATTERN.test(key)) continue;
+      out[key] = sanitizeUnknown(item, depth + 1);
+    }
+    return out;
+  }
+  return undefined;
+}
+
+export function sanitizeModelRunRecord(record: ModelRunRecord): ModelRunRecord {
   return {
     ...record,
-    errorMessage: record.errorMessage?.slice(0, 500),
-    parameters: record.parameters || {},
+    errorMessage: record.errorMessage ? sanitizeString(record.errorMessage, 500) : undefined,
+    parameters: (sanitizeUnknown(record.parameters || {}) as Record<string, unknown>) || {},
   };
 }
 
 export async function appendModelRunRecord(record: Omit<ModelRunRecord, "id">): Promise<ModelRunRecord> {
   const full: ModelRunRecord = { ...record, id: crypto.randomUUID() };
-  const safe = sanitizeRecord(full);
+  const safe = sanitizeModelRunRecord(full);
   queue = queue.then(async () => {
     await fs.mkdir(dataDir, { recursive: true });
     await fs.appendFile(recordsFile, `${JSON.stringify(safe)}\n`, { mode: 0o600 });

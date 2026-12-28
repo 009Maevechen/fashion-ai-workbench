@@ -232,11 +232,18 @@ export async function runUnifiedConsistencyCheck(
         return latest?.consistencyCheck || result;
       }
 
+      const qcDurationMs = Date.now() - runStarted;
       const patch =
         latest!.workflow === "pose"
           ? poseConsistencyJobPatch(latest!, result)
           : buildNonPoseQcPatch(latest!, result);
-      await patchJob(jobId, patch);
+      await patchJob(jobId, {
+        ...patch,
+        timing: {
+          ...(latest!.timing || {}),
+          qcMs: qcDurationMs,
+        },
+      });
 
       void appendQcStageDiagnostic({
         workflow: initialJob.workflow,

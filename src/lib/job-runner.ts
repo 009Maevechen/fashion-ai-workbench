@@ -21,8 +21,10 @@ type JobRuntimeGlobal=typeof globalThis&{
   __workbenchOperationQueue?:Operation[];
   __workbenchActiveOperationCount?:number;
   __workbenchActiveOperations?:Map<string,WorkflowType>;
+  __workbenchConsecutiveTryonPriority?:number;
   __workbenchEnqueueTail?:Promise<void>;
 };
+const MAX_CONSECUTIVE_TRYON_PRIORITY=2;
 const jobRuntime=globalThis as JobRuntimeGlobal;
 // 一次只展开一个完整工作流。单个工作流本身可能包含 2 至 4 张大图，
 // Windows 上再并行多个工作流会让 Node、Sharp 和 Electron 同时争抢内存。
@@ -43,13 +45,16 @@ export async function initializeJobState(){
 }
 async function execute(workflow:WorkflowType,payload:unknown){if(workflow==="tryon")return executeTryon(payload as Parameters<typeof executeTryon>[0]);if(workflow==="pose")return executePose(payload as Parameters<typeof executePose>[0]);if(workflow==="inpaint")throw new Error("内部局部重绘已停用，请使用外部局部返修");return executeRecolor(payload as Parameters<typeof executeRecolor>[0])}
 async function run(operation: Operation) {
+  const createdMs = Date.parse(operation.createdAt);
+  const runStartMs = Date.now();
+  const queuedMs = Number.isFinite(createdMs) ? Math.max(0, runStartMs - createdMs) : 0;
   try {
     // 排队期间被暂停的任务不再启动，也不会把“已中断”改回“运行中”。
     if (isOperationCancelled(operation.id)) {
       await patchOperation(operation.id, { status: "interrupted", error: "任务已被用户取消" });
       return;
     }
-    await patchOperation(operation.id, { status: "running" });
+    await patchOperation(operation.id, { status: "running", timing: { queuedMs } });
     const results = await runInOperation(operation.id, () =>
       execute(operation.workflow, operation.payload),
     );
@@ -73,11 +78,25 @@ async function run(operation: Operation) {
           : uniqueErrors.join("；")
         : undefined;
     // 任务创建时已逐个挂上；这里合并而不是覆盖，防止丢掉中途已挂上的编号。
-    const linked = (await getOperation(operation.id))?.jobIds || [];
+    const latestOp = await getOperation(operation.id);
+    const linked = latestOp?.jobIds || [];
+    const batchTotalMs = Date.now() - runStartMs;
+    const savedJobs = await Promise.all([...new Set([...linked, ...jobIds])].map((jobId) => getJob(jobId).catch(() => undefined)));
+    const visibleOffsets = savedJobs
+      .filter((job): job is NonNullable<typeof job> => Boolean(job?.outputImages?.length && job.finishedAt))
+      .map((job) => Math.max(0, Date.parse(job.finishedAt!) - runStartMs))
+      .filter((ms) => Number.isFinite(ms));
+    const firstVisibleMs = visibleOffsets.length ? Math.min(...visibleOffsets) : undefined;
     await patchOperation(operation.id, {
       status: errors.length === results.length ? "failed" : "success",
       jobIds: [...new Set([...linked, ...jobIds])],
       error: errorSummary,
+      timing: {
+        queuedMs,
+        ...(firstVisibleMs !== undefined ? { firstVisibleMs } : {}),
+        batchTotalMs,
+        completedCount: visibleOffsets.length,
+      },
     });
   } catch (error) {
     if (isOperationCancelled(operation.id)) {
@@ -108,14 +127,34 @@ function drainOperationQueue(){
   jobRuntime.__workbenchActiveOperationCount=active.size;
   while(queue.length){
     const activeWorkflows=[...active.values()];
-    const index=queue.findIndex(operation=>
-      active.size===0||(
-        operation.workflow==="recolor"&&
-        activeWorkflows.every(workflow=>workflow==="recolor")&&
-        active.size<MAX_CONCURRENT_RECOLOR_OPERATIONS
-      )
-    );
-    if(index<0)break;
+    const eligibleIndices:number[]=[];
+    for(let i=0;i<queue.length;i+=1){
+      const operation=queue[i];
+      if(
+        active.size===0||(
+          operation.workflow==="recolor"&&
+          activeWorkflows.every(workflow=>workflow==="recolor")&&
+          active.size<MAX_CONCURRENT_RECOLOR_OPERATIONS
+        )
+      )eligibleIndices.push(i);
+    }
+    if(!eligibleIndices.length)break;
+    // 换装优先获得下一个可用名额，但连续优先达到上限后放行等待最久的非换装任务，防止饥饿。
+    const tryonIdx=eligibleIndices.find(i=>queue[i].workflow==="tryon");
+    const nonTryonIdx=eligibleIndices.find(i=>queue[i].workflow!=="tryon");
+    const consecutive=jobRuntime.__workbenchConsecutiveTryonPriority??0;
+    let index=eligibleIndices[0];
+    if(tryonIdx!==undefined){
+      if(nonTryonIdx!==undefined&&consecutive>=MAX_CONSECUTIVE_TRYON_PRIORITY){
+        index=nonTryonIdx;
+        jobRuntime.__workbenchConsecutiveTryonPriority=0;
+      }else{
+        index=tryonIdx;
+        jobRuntime.__workbenchConsecutiveTryonPriority=consecutive+1;
+      }
+    }else{
+      jobRuntime.__workbenchConsecutiveTryonPriority=0;
+    }
     const [operation]=queue.splice(index,1);
     active.set(operation.id,operation.workflow);
     jobRuntime.__workbenchActiveOperationCount=active.size;
@@ -182,16 +221,23 @@ export async function retryJob(id:string,modelPreference:ModelSlot="primary",cor
   if(operation.status==="queued"||operation.status==="running")throw new Error("这组图片的原始任务还没结束（可能正在做生成后质检），请等它完成后再重新生成这一张");
   const payload:Record<string,unknown>={...(operation.payload as Record<string,unknown>),slot:job.slot,modelPreference};
   if(job.workflow==="pose"){const current=await getProject(job.projectId);if(current)Object.assign(payload,refreshPoseReferencePayload(payload,current))}
-  // 复色在 enqueueWorkflow 统一重建当前清单，不能重放旧识别文字。
-  payload.mode=job.workflow==="recolor"?"fast":"quality";
+  // 优先沿用用户原始选定的档位；没有已保存档位时保持现有默认行为，避免无故强制切到最慢的精细档。
+  const savedMode =
+    (operation.payload as Record<string, unknown>)?.mode || job.mode;
+  const resolvedRetryMode =
+    savedMode === "fast" || savedMode === "standard" || savedMode === "quality"
+      ? savedMode
+      : job.workflow === "recolor"
+        ? "fast"
+        : "quality";
+  payload.mode = resolvedRetryMode;
   payload.correctionQualityBaseline=job.correctionQualityBaseline||job.outputImages[0]||job.inputImages[0];
   const correction=correctionRequest?.trim();
   if(correction&&!job.outputImages[0])throw new Error("没有已保存的生成结果，无法执行咒语修改，请先重新生成");
   if(correction){
     payload.correctionRequest=correction;
-    // 咒语修改一律使用精细模式；连续修改始终继承第一次修改前的图片作为
-    // 质量基线，不能一代接一代逐步变糊。
-    payload.mode=job.workflow==="recolor"?"fast":"quality";
+    // 咒语修改同样优先沿用已保存档位（未保存时维持原有默认），并始终继承第一次修改前的画质基线。
+    payload.mode=resolvedRetryMode;
     const plan=confirmedPlan?normalizeCorrectionCommandPlan(confirmedPlan,correction):await refineCorrectionRequest(correction);
     payload.correctionPlan=plan;
     if(job.workflow==="inpaint"){

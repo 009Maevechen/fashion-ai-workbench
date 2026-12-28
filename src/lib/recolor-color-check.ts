@@ -107,6 +107,8 @@ export type RecolorColorCheck = {
   needsReviewOnly?: boolean;
   referenceHex?: string;
   outputHex?: string;
+  oldBaseHex?: string;
+  oldColorResidueRatio?: number;
   distance: number;
   deltaE00?: number;
   textureRetentionRatio?: number;
@@ -527,11 +529,87 @@ export async function checkRecolorWithRegionPlan(input: {
     });
   }
 
+  // 3) 变色区域旧底色原色残留检测（排除极暗阴影、缎面强高光与中性灰环境反光，仅在旧底色与目标色差异足够大时启用）
+  let oldBaseHex: string | undefined;
+  let oldColorResidueRatio: number | undefined;
+  if (input.plan?.mode !== "part_only" && bodyHex && isValidHex6(bodyHex)) {
+    const baseMidtones: LabColor[] = [];
+    for (let i = 0; i < total; i += 2) {
+      if (segment.garmentMask[i] === 0) continue;
+      const bL = segment.baseLab[i * 3];
+      if (bL < 14 || bL > 92) continue;
+      baseMidtones.push({ L: bL, a: segment.baseLab[i * 3 + 1], b: segment.baseLab[i * 3 + 2] });
+    }
+    if (baseMidtones.length >= 24) {
+      baseMidtones.sort((x, y) => x.L - y.L);
+      const lo = Math.floor(baseMidtones.length * 0.2);
+      const hi = Math.max(lo + 1, Math.ceil(baseMidtones.length * 0.8));
+      const slice = baseMidtones.slice(lo, hi);
+      const oldBaseLab: LabColor = {
+        L: slice.reduce((s, p) => s + p.L, 0) / slice.length,
+        a: slice.reduce((s, p) => s + p.a, 0) / slice.length,
+        b: slice.reduce((s, p) => s + p.b, 0) / slice.length,
+      };
+      const targetLab = hexToLab(bodyHex);
+      const oldToTarget = deltaE00(oldBaseLab, targetLab);
+      const oldChroma = Math.hypot(oldBaseLab.a, oldBaseLab.b);
+      if (oldToTarget >= 14) {
+        const fy = (oldBaseLab.L + 16) / 116;
+        const fx = oldBaseLab.a / 500 + fy;
+        const fz = fy - oldBaseLab.b / 200;
+        const inv = (t: number) => (t ** 3 > 0.008856 ? t ** 3 : (t - 16 / 116) / 7.787);
+        const x = inv(fx) * 0.95047, y = inv(fy) * 1.0, z = inv(fz) * 1.08883;
+        const lin = (c: number) => {
+          const cl = Math.max(0, Math.min(1, c));
+          return Math.round((cl <= 0.0031308 ? 12.92 * cl : 1.055 * cl ** (1 / 2.4) - 0.055) * 255);
+        };
+        oldBaseHex = rgbToHex(
+          lin(x * 3.2404542 + y * -1.5371385 + z * -0.4985314),
+          lin(x * -0.969266 + y * 1.8760108 + z * 0.041556),
+          lin(x * 0.0556434 + y * -0.2040259 + z * 1.0572252),
+        );
+        let checked = 0;
+        let residue = 0;
+        for (let i = 0; i < total; i += 2) {
+          if (segment.garmentMask[i] === 0) continue;
+          const oL = outLab[i * 3];
+          const oA = outLab[i * 3 + 1];
+          const oB = outLab[i * 3 + 2];
+          // 跳过深阴影与缎面强高光，避免将自然明暗和反光误判为原色残留
+          if (oL < 14 || oL > 92) continue;
+          checked += 1;
+          const outChroma = Math.hypot(oA, oB);
+          if (oldChroma >= 12 && outChroma < 6) continue;
+          const outPixel: LabColor = { L: oL, a: oA, b: oB };
+          if (deltaE00(outPixel, oldBaseLab) <= 9 && deltaE00(outPixel, targetLab) >= 16) {
+            residue += 1;
+          }
+        }
+        if (checked >= 24) {
+          oldColorResidueRatio = Number((residue / checked).toFixed(4));
+          if (oldColorResidueRatio >= 0.06) {
+            hardFail = true;
+            issues.push(
+              `变色区域存在明显旧底色残留（旧底色 ${oldBaseHex} 残留约 ${(oldColorResidueRatio * 100).toFixed(1)}%，可能存在边缘漏染或旧配件未同步变色）`,
+            );
+          } else if (oldColorResidueRatio >= 0.03) {
+            reviewOnly = true;
+            issues.push(
+              `变色区域检测到少量疑似旧底色残留（旧底色 ${oldBaseHex} 约 ${(oldColorResidueRatio * 100).toFixed(1)}%），请放大核对边缘与盘扣`,
+            );
+          }
+        }
+      }
+    }
+  }
+
   return {
     passed: !hardFail,
     needsReviewOnly: !hardFail && reviewOnly,
     referenceHex: bodyHex,
     outputHex: mainMeasuredHex,
+    ...(oldBaseHex ? { oldBaseHex } : {}),
+    ...(oldColorResidueRatio !== undefined ? { oldColorResidueRatio } : {}),
     distance: Math.round(mainDeltaE),
     deltaE00: mainDeltaE,
     textureRetentionRatio,

@@ -65,8 +65,8 @@ jobs:
       - name: Lint
         continue-on-error: true
         run: pnpm lint
-      - name: Test new providers
-        run: node --import tsx --test tests/gemini-dashscope-providers.test.ts
+      - name: Test core upgrades
+        run: node --import tsx --test tests/gemini-dashscope-providers.test.ts tests/generation-speedup.test.ts tests/recolor-button-and-residue.test.ts tests/batch-external-repair.test.ts
       - name: Full test suite (non-blocking for legacy tests)
         continue-on-error: true
         run: pnpm test

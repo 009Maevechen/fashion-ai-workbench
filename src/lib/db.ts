@@ -20,6 +20,7 @@ import type {
   ExternalRepairTask,
   ExternalRepairTool,
 } from "./external-repair-types";
+import type { BatchExternalRepairTask } from "./batch-external-repair-types";
 import type { CalibratedVariantPalette } from "./recolor-calibration-types";
 import type {
   ColorVariantBinding,
@@ -865,11 +866,21 @@ export type Job = {
 };
 export type JobTiming = {
   queuedMs?: number;
+  prepareMs?: number;
+  providerWaitMs?: number;
   preprocessMs?: number;
   apiMs?: number;
   downloadMs?: number;
   localMs?: number;
+  persistMs?: number;
+  qcMs?: number;
   totalMs?: number;
+};
+export type OperationTiming = {
+  queuedMs?: number;
+  firstVisibleMs?: number;
+  batchTotalMs?: number;
+  completedCount?: number;
 };
 export type InpaintMeta = {
   sourceImageId: string;
@@ -892,6 +903,7 @@ export type InpaintMeta = {
   pixelVerification?: ExternalRepairPixelVerification;
 };
 export type { ExternalRepairTask, ExternalRepairTool, ExternalRepairPixelVerification };
+export type { BatchExternalRepairTask };
 export type OperationStatus =
   "queued" | "running" | "success" | "failed" | "interrupted";
 export type Operation = {
@@ -904,6 +916,7 @@ export type Operation = {
   createdAt: string;
   updatedAt: string;
   error?: string;
+  timing?: OperationTiming;
 };
 export type Store = {
   schemaVersion: number;
@@ -912,6 +925,7 @@ export type Store = {
   operations: Operation[];
   poseTemplateGroups: PoseTemplateGroup[];
   externalRepairTasks: ExternalRepairTask[];
+  batchExternalRepairTasks?: BatchExternalRepairTask[];
 };
 
 const dataDir = runtimeDataDir(),
@@ -929,6 +943,7 @@ const normalizeStore = (parsed: Partial<Store>): Store => ({
   operations: parsed.operations || [],
   poseTemplateGroups: parsed.poseTemplateGroups || [],
   externalRepairTasks: parsed.externalRepairTasks || [],
+  batchExternalRepairTasks: parsed.batchExternalRepairTasks || [],
 });
 const defaults = (): Store => ({
   schemaVersion: SCHEMA_VERSION,
@@ -1512,6 +1527,72 @@ export const deleteExternalRepairTask = (id: string) => {
       if (!task) return false;
       projectId = task.projectId;
       s.externalRepairTasks = (s.externalRepairTasks || []).filter(
+        (item) => item.id !== id,
+      );
+      return true;
+    },
+    () => (projectId ? [projectId] : []),
+  );
+};
+
+export const listBatchExternalRepairTasks = async (filter?: {
+  projectId?: string;
+}) => {
+  let tasks = (await load()).batchExternalRepairTasks || [];
+  if (filter?.projectId) {
+    tasks = tasks.filter((item) => item.projectId === filter.projectId);
+  }
+  return [...tasks].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+};
+
+export const getBatchExternalRepairTask = async (id: string) =>
+  ((await load()).batchExternalRepairTasks || []).find((item) => item.id === id);
+
+export const saveBatchExternalRepairTask = (task: BatchExternalRepairTask) =>
+  mutate(
+    (s) => {
+      s.batchExternalRepairTasks = s.batchExternalRepairTasks || [];
+      const index = s.batchExternalRepairTasks.findIndex(
+        (item) => item.id === task.id,
+      );
+      if (index >= 0) {
+        s.batchExternalRepairTasks[index] = task;
+      } else {
+        s.batchExternalRepairTasks.push(task);
+      }
+      return task;
+    },
+    [task.projectId],
+  );
+
+export const patchBatchExternalRepairTask = (
+  id: string,
+  patch: Partial<BatchExternalRepairTask>,
+) => {
+  let projectId = "";
+  return mutate(
+    (s) => {
+      const task = (s.batchExternalRepairTasks || []).find((item) => item.id === id);
+      if (!task) return undefined;
+      projectId = task.projectId;
+      Object.assign(task, patch, {
+        id: task.id,
+        updatedAt: new Date().toISOString(),
+      });
+      return task;
+    },
+    () => (projectId ? [projectId] : []),
+  );
+};
+
+export const deleteBatchExternalRepairTask = (id: string) => {
+  let projectId = "";
+  return mutate(
+    (s) => {
+      const task = (s.batchExternalRepairTasks || []).find((item) => item.id === id);
+      if (!task) return false;
+      projectId = task.projectId;
+      s.batchExternalRepairTasks = (s.batchExternalRepairTasks || []).filter(
         (item) => item.id !== id,
       );
       return true;

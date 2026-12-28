@@ -88,7 +88,7 @@ import {
 import { appendModelRunRecord } from "./model-runs";
 import { optimizeFinalImage } from "./image-optimize";
 import { cachedPrepare } from "./image-cache";
-import { acquireProviderSlot } from "./provider-concurrency";
+import { acquireProviderSlot, acquireProviderSlotWithMetrics } from "./provider-concurrency";
 import {
   generationProviderConcurrency,
   providerSafeGenerationMode,
@@ -477,6 +477,8 @@ async function runOne(args: {
   recolorPartMode?: boolean;
   editInstruction?: string;
   referenceTryon?: boolean;
+  prepareMs?: number;
+  providerWaitMs?: number;
   submissionGuard?: () =>
     | string
     | undefined
@@ -773,7 +775,9 @@ async function runOne(args: {
       workingBuffer = await padToRatio(downloaded.buffer, targetSize.width, targetSize.height).catch(() => downloaded.buffer);
     }
     let buttonProtectionIssue: string | undefined;
-    if (buttonRegions?.buttons.length) {
+    // 红线守卫：只有配件被明确标为保留原色（preserve）时，才允许恢复原配件像素；
+    // 需要随衣身变色（follow_body）或改为指定目标色（change）的盘扣/纽扣，绝不允许恢复成旧颜色！
+    if (args.recolorTask?.buttons.mode === "preserve" && buttonRegions?.buttons.length) {
       try { workingBuffer = await restoreOriginalButtons(buttonSourceBuffer, workingBuffer, buttonRegions); }
       catch (error) {
         // 保留真实生成结果并明确未通过，禁止用整张原图兜底。
@@ -864,6 +868,7 @@ async function runOne(args: {
     }
     const localMs = Date.now() - localStart;
     await patchJob(id, { phase: "saving" });
+    const persistStart = Date.now();
     const url = await saveOutput(
       project.sku,
       args.folder,
@@ -877,6 +882,7 @@ async function runOne(args: {
       ),
       optimized.buffer,
     );
+    const persistMs = Date.now() - persistStart;
     let correctionCheck;
     try {
       if (args.correctionPlan)
@@ -926,10 +932,13 @@ async function runOne(args: {
       totalMs = Date.now() - tStart,
       timing = {
         queuedMs: preprocessStart - tStart,
+        ...(args.prepareMs !== undefined ? { prepareMs: args.prepareMs } : {}),
+        ...(args.providerWaitMs !== undefined ? { providerWaitMs: args.providerWaitMs } : {}),
         preprocessMs,
         apiMs: apiDurationMs,
         downloadMs,
         localMs,
+        persistMs,
         totalMs,
       },
       qualityIssues = [
@@ -949,10 +958,12 @@ async function runOne(args: {
           : []),
       ];
     const awaitingPoseCheck = args.workflow === "pose" && Boolean(args.poseReferenceImage) && finalStatus !== "needs_redo";
+    const awaitingRecolorCheck = args.workflow === "recolor" && finalStatus !== "needs_redo";
+    const awaitingAsyncQc = awaitingPoseCheck || awaitingRecolorCheck;
     await patchJob(id, {
-      status: awaitingPoseCheck ? "generating" : finalStatus,
-      requestStatus: awaitingPoseCheck ? "generating" : finalStatus,
-      phase: awaitingPoseCheck ? "validating" : "success",
+      status: awaitingAsyncQc ? "generating" : finalStatus,
+      requestStatus: awaitingAsyncQc ? "generating" : finalStatus,
+      phase: awaitingAsyncQc ? "qc_queued" : "success",
       outputImages: [url],
       outputImageVersions: [imageSourceVersions(url)],
       pendingResultUrl: undefined,
@@ -997,7 +1008,7 @@ async function runOne(args: {
           ? "FAIL"
           : review
             ? "NEEDS_REVIEW"
-            : awaitingPoseCheck ? undefined : "PASS",
+            : awaitingAsyncQc ? undefined : "PASS",
       errorCode:
         (commandFailed || boundaryFailed) && args.workflow === "inpaint"
           ? "repair_fail"
@@ -1025,7 +1036,7 @@ async function runOne(args: {
         boundaryFailed ||
         recolorColorFailed
           ? "failed"
-          : review || awaitingPoseCheck
+          : review || awaitingAsyncQc
             ? "needs_review"
             : "passed",
       promptVersion: args.promptVersion,
@@ -1329,7 +1340,15 @@ export async function executeTryon(v: {
   }
   const generateFirstPass = (activeGarmentSource: string) => Promise.all(
     slots.map(async (slot) => {
-      const release = await acquireProviderSlot(slotKey, maxConcurrency);
+      const { release, waitMs: providerWaitMs } = await acquireProviderSlotWithMetrics(
+        slotKey,
+        maxConcurrency,
+        {
+          priority: "high",
+          accountKey: `account:${choice.id}`,
+          accountMax: maxConcurrency,
+        },
+      );
       const faceRule = faceVisibilityPrompt(v.faces?.[slot - 1] ?? v.face);
       try {
         return await runTryOnEdit({
@@ -1341,6 +1360,7 @@ export async function executeTryon(v: {
               workflow: "tryon",
               mode: v.mode,
               modelSlot: v.modelPreference,
+              providerWaitMs,
               images: [
                 generationBaseImage,
                 activeGarmentSource,
@@ -1860,15 +1880,25 @@ export async function executePose(v: {
     slots.map(async (slot) => {
       const instruction = instructions[slot - 1],
         reference = v.poseReferenceImages[slot - 1];
-      const release = await acquireProviderSlot(slotKey, maxConcurrency);
+      const { release, waitMs: providerWaitMs } = await acquireProviderSlotWithMetrics(
+        slotKey,
+        maxConcurrency,
+        {
+          priority: "normal",
+          accountKey: `account:${choice.id}`,
+          accountMax: generationProviderConcurrency(choice.type, v.mode),
+        },
+      );
       const releaseSerial = volcenginePoseSerialKey
         ? await acquireProviderSlot(volcenginePoseSerialKey, 1)
         : undefined;
       try {
+        const prepareStart = Date.now();
         const savedSlotSkeleton = p.settings.pose?.referenceSkeletons?.[slot - 1];
         const skeletonGuidance = referenceTryon
           ? null
           : await preparePoseSkeletonGuidance(v.sourceImage, reference, savedSlotSkeleton).catch(() => null);
+        const prepareMs = Date.now() - prepareStart;
         const basePrompt = [
           posePrompt(
             instruction,
@@ -1893,6 +1923,8 @@ export async function executePose(v: {
           workflow: "pose",
           mode: v.mode,
           modelSlot: v.modelPreference,
+          prepareMs,
+          providerWaitMs,
           // 参考图直接换装时第一张是姿势参考图（人物、姿势、景别来源，也是画质和尺寸基准），第二张是服装。
           images: referenceTryon
             ? [reference, (referenceShowsBack(reference) && poseBackImage) || tryonGarment!]
@@ -2137,13 +2169,15 @@ export async function executeRecolor(v: {
     p.contentReview?.category || "",
   );
   // 敏感类目（泳衣/内衣等）或历史已被服务商拒审的素材保持串行，便于第一时间熔断；
-  // 常规服装复色允许 3 路并发，大幅缩短整批（如 6 色 × 3 姿势 = 18 张）的等待时间。
+  // 常规服装复色严格遵循服务商级并发上限（保留 SYC 串行、FASHN/BFL 限 2、直连 2~3）。
   const maxConcurrency =
     previouslyRejected || specializedCategory
       ? 1
-      : Math.min(3, Math.max(3, generationProviderConcurrency(choice.type, v.mode)));
+      : generationProviderConcurrency(choice.type, v.mode);
   let batchContentSafetyBlocked = false;
   const batchId = crypto.randomUUID();
+  const recolorQcPromises: Array<Promise<unknown>> = [];
+  const recolorQcDispatchedIds = new Set<string>();
   const runSlot = async (slot: number, anchorUrl?: string) => {
     const source = sources[slot - 1];
     if (!source)
@@ -2155,13 +2189,22 @@ export async function executeRecolor(v: {
     const expectedMainHex = !task.partOnly && /^#[0-9A-F]{6}$/i.test(task.mainColor.hex) && !task.specialSurfaceFinish
       ? task.mainColor.hex : undefined;
     const prompt = currentRecolorPrompt(task, confirmedSpec?.buttonCount, approved ? refs.length : undefined);
-    const release = await acquireProviderSlot(slotKey, maxConcurrency);
+    const { release, waitMs: providerWaitMs } = await acquireProviderSlotWithMetrics(
+      slotKey,
+      maxConcurrency,
+      {
+        priority: "normal",
+        accountKey: `account:${choice.id}`,
+        accountMax: maxConcurrency,
+      },
+    );
     try {
       const result = await runOne({
         projectId: p.id,
         workflow: "recolor",
         mode: v.mode,
         modelSlot: v.modelPreference,
+        providerWaitMs,
         images: refs,
         prompt,
         promptVersion: RECOLOR_TASK_PROMPT_VERSION,
@@ -2192,9 +2235,12 @@ export async function executeRecolor(v: {
       });
       if (result.error && providerContentSafetyStage(String(result.error)))
         batchContentSafetyBlocked = true;
-      // 每张复色结果落盘后立即进入视觉质检，无需等待整批生成完成，缩短总耗时。
-      if (result && "id" in result && result.id && "url" in result && result.url) {
-        void runUnifiedConsistencyCheck(p.id, result.id, { trigger: "auto" }).catch(() => {});
+      // 每张复色结果落盘后立即排入受控并发（最多 2）质检，记录已派发集合避免整批结束时重复调用。
+      if (result && "id" in result && result.id && "url" in result && result.url && !isOperationCancelled(currentOperationId())) {
+        recolorQcDispatchedIds.add(result.id);
+        recolorQcPromises.push(
+          runUnifiedConsistencyCheck(p.id, result.id, { trigger: "auto" }).catch(() => undefined),
+        );
       }
       return result;
     } finally {
@@ -2224,7 +2270,15 @@ export async function executeRecolor(v: {
   }
   const results = [...newResults, ...completedRoundJobs.map(job => ({ id: job.id, slot: job.slot!, url: job.outputImages[0], provider: job.provider, providerId: job.providerId || "", providerType: job.providerType || "", model: job.model, status: job.status }))];
   if (isOperationCancelled(currentOperationId())) return results;
-  await autoCheckRecolorConsistency(p.id, newResults);
+  if (recolorQcPromises.length) {
+    await Promise.allSettled(recolorQcPromises);
+  }
+  const remainingForQc = newResults.filter(
+    (item) => "id" in item && item.id && !recolorQcDispatchedIds.has(item.id),
+  );
+  if (remainingForQc.length) {
+    await autoCheckRecolorConsistency(p.id, remainingForQc);
+  }
   await autoCheckRecolorGroupColor(p.id, targetId);
   const latestBySlot = await latestSlotJobs(p.id, "recolor", targetId),
     generatedPoseResults = Array.from({ length: sources.length }, (_, index) => {

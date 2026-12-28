@@ -7,6 +7,7 @@ import { requestTextJson, requestVisionJson, requestVisionText } from "./vision-
 import {
   getCachedProductAnalysis,
   hashBuffer,
+  PRODUCT_ANALYSIS_CACHE_VERSION,
   putCachedProductAnalysis,
 } from "../product-analysis-cache";
 import { resizeToJpeg } from "../image-limits";
@@ -160,6 +161,9 @@ async function runProductAnalysis(input: Buffer, imageHash: string): Promise<Pro
     detailDescription: result.detailDescription,
     protectionItems: result.protectionItems,
     garmentClassification: result.garmentClassification,
+    recognitionModel: visionRuntime.model,
+    recognitionProviderId: visionRuntime.id,
+    analysisVersion: PRODUCT_ANALYSIS_CACHE_VERSION,
     cachedAt: new Date().toISOString(),
   });
   return result;
@@ -171,8 +175,16 @@ export async function analyzeProductImage(
 ): Promise<ProductImageAnalysis> {
   const input = await localImage(imageUrl);
   const imageHash = hashBuffer(input);
+  const visionRuntime = await resolveProductAnalysisModel("primary").catch(() => undefined);
+  const cacheKey = visionRuntime
+    ? {
+        recognitionModel: visionRuntime.model,
+        recognitionProviderId: visionRuntime.id,
+        analysisVersion: PRODUCT_ANALYSIS_CACHE_VERSION,
+      }
+    : undefined;
   if (!options.force) {
-    const cached = await getCachedProductAnalysis(imageHash);
+    const cached = await getCachedProductAnalysis(imageHash, cacheKey);
     if (cached?.garmentClassification) {
       return {
         productType: cached.productType as ProductType,
@@ -184,7 +196,7 @@ export async function analyzeProductImage(
     }
   }
 
-  const inflightKey = `${imageHash}:${options.force ? "force" : "normal"}`;
+  const inflightKey = `${imageHash}:${cacheKey?.recognitionProviderId || "default"}:${cacheKey?.recognitionModel || "default"}:v${PRODUCT_ANALYSIS_CACHE_VERSION}:${options.force ? "force" : "normal"}`;
   const existing = inflight.get(inflightKey);
   if (existing) return existing;
   const pending = runProductAnalysis(input, imageHash);
