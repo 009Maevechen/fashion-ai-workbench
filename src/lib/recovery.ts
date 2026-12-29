@@ -9,6 +9,71 @@ export function interruptJobs(jobs:Job[],now=new Date().toISOString()){
   return count;
 }
 
+/**
+ * 修复已完成（phase 为 success/failed，或已写入 finishedAt 且已有成片）
+ * 但因旧版 QC/返修回写未同步更新 status 而长期停留在 generating/queued 的任务。
+ */
+export function repairCompletedStuckJobs(jobs:Job[],now=new Date().toISOString()){
+  let count=0;
+  for(const job of jobs){
+    if(job.status!=="generating"&&job.status!=="queued")continue;
+    const isCompletedPhase=job.phase==="success"||job.phase==="failed"||(!job.phase&&Boolean(job.finishedAt));
+    if(!isCompletedPhase)continue;
+
+    if(job.phase==="failed"||(job.error&&job.outputImages.length===0)){
+      job.phase="failed";
+      job.status="failed";
+      job.requestStatus="failed";
+      if(!job.finishedAt)job.finishedAt=now;
+      count++;
+      continue;
+    }
+
+    if(job.outputImages.length===0){
+      job.phase="interrupted";
+      job.status="interrupted";
+      job.requestStatus="interrupted";
+      if(!job.finishedAt)job.finishedAt=now;
+      count++;
+      continue;
+    }
+
+    const consistencyStatus=job.consistencyCheck?.status;
+    const hasFailure=
+      job.qcStatus==="FAIL"||
+      consistencyStatus==="failed"||
+      consistencyStatus==="needs_redo"||
+      job.recolorColorCheck?.passed===false||
+      job.dimensionCheck?.decision==="fail";
+    const hasReview=
+      job.qcStatus==="NEEDS_REVIEW"||
+      consistencyStatus==="needs_review"||
+      (job.qualityIssues?.length??0)>0;
+    const repairedStatus:Job["status"]=
+      hasFailure
+        ?"needs_redo"
+        :hasReview
+          ?"needs_review"
+          :job.workflow==="pose"
+            ?"confirmed"
+            :"success";
+
+    job.status=repairedStatus;
+    job.requestStatus=repairedStatus;
+    if(!job.phase)job.phase="success";
+    if(repairedStatus==="confirmed"||repairedStatus==="success"){
+      if(!job.qcStatus)job.qcStatus="PASS";
+    }else if(repairedStatus==="needs_review"){
+      if(!job.qcStatus)job.qcStatus="NEEDS_REVIEW";
+    }else if(repairedStatus==="needs_redo"){
+      if(!job.qcStatus)job.qcStatus="FAIL";
+    }
+    if(!job.finishedAt)job.finishedAt=now;
+    count++;
+  }
+  return count;
+}
+
 export function interruptOperations(operations:Operation[],now=new Date().toISOString()){
   let count=0;
   for(const operation of operations)if(operation.status==="queued"||operation.status==="running"){

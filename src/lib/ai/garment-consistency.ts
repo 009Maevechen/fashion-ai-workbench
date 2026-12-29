@@ -285,7 +285,13 @@ export async function checkGarmentConsistency(
       : Promise.resolve(priorCheck?.poseAnatomy),
     runSkeleton
       ? timedRun("pose_skeleton", "本地骨骼精准验收", () =>
-          verifyGeneratedPoseSkeleton(posePersonSource, job.poseReferenceImage!, output, savedSlotSkeleton),
+          verifyGeneratedPoseSkeleton(
+            posePersonSource,
+            job.poseReferenceImage!,
+            output,
+            savedSlotSkeleton,
+            job.poseReferenceAnalysis,
+          ),
         )
       : Promise.resolve(priorCheck?.poseSkeletonCheck),
   ]);
@@ -455,7 +461,13 @@ export async function checkGarmentConsistency(
             },
           })
         : resolvePoseConsistencyStatus(parsed, requireReferenceScene);
-  const status = baseStatus === "passed" && (countAudit?.status === "needs_review" || poseAnatomy?.status === "needs_review") ? "needs_review" : baseStatus;
+  const status =
+    baseStatus === "passed" &&
+    (countAudit?.status === "needs_review" ||
+      poseAnatomy?.status === "needs_review" ||
+      poseSkeletonCheck?.status === "needs_review")
+      ? "needs_review"
+      : baseStatus;
   return {
     status,
     score: Math.round(parsed.score),

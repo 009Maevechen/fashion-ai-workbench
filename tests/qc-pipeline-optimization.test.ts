@@ -103,3 +103,126 @@ test("三姿势单张保存后立即排入质检与后续生图重叠，且手�
   assert.match(routeSource, /runUnifiedConsistencyCheck/);
   assert.match(routeSource, /ALLOWED_SCOPES/);
 });
+
+test("buildNonPoseQcPatch 为 recolor、inpaint 与 tryon 结束 generating 状态并保留本地复核标记", async (t) => {
+  const hook = registerHooks({
+    resolve(specifier, context, next) {
+      return next(specifier === "server-only" ? "next/dist/compiled/server-only/empty.js" : specifier, context);
+    },
+  });
+  t.after(() => hook.deregister());
+  const { buildNonPoseQcPatch } = await import("../src/lib/ai/qc-orchestrator");
+
+  const recolorPassed = buildNonPoseQcPatch(
+    mockJob({ workflow: "recolor", status: "generating", phase: "qc_queued" }),
+    { status: "passed", summary: "服装细节通过", score: 95, issues: [], checkedAt: "2026-12-29T06:00:00.000Z" },
+  );
+  assert.equal(recolorPassed.status, "success");
+  assert.equal(recolorPassed.requestStatus, "success");
+  assert.equal(recolorPassed.phase, "success");
+  assert.equal(recolorPassed.qcStatus, "PASS");
+
+  const recolorWithLocalReview = buildNonPoseQcPatch(
+    mockJob({
+      workflow: "recolor",
+      status: "generating",
+      phase: "qc_queued",
+      qcStatus: "NEEDS_REVIEW",
+      qualityIssues: ["边缘颜色轻微偏差", "裤脚清晰度需复核"],
+    }),
+    { status: "passed", summary: "服装细节通过", score: 95, issues: [], checkedAt: "2026-12-29T06:00:00.000Z" },
+  );
+  assert.equal(recolorWithLocalReview.status, "needs_review");
+  assert.equal(recolorWithLocalReview.requestStatus, "needs_review");
+  assert.equal(recolorWithLocalReview.phase, "success");
+  assert.equal(recolorWithLocalReview.qcStatus, "NEEDS_REVIEW");
+
+  const inpaintPassed = buildNonPoseQcPatch(
+    mockJob({ workflow: "inpaint", status: "generating", phase: "qc_queued" }),
+    { status: "passed", summary: "服装细节通过", score: 95, issues: [], checkedAt: "2026-12-29T06:00:00.000Z" },
+  );
+  assert.equal(inpaintPassed.status, "success");
+  assert.equal(inpaintPassed.requestStatus, "success");
+  assert.equal(inpaintPassed.phase, "success");
+  assert.equal(inpaintPassed.qcStatus, "PASS");
+
+  const inpaintFailed = buildNonPoseQcPatch(
+    mockJob({ workflow: "inpaint", status: "generating", phase: "qc_queued" }),
+    { status: "failed", summary: "裤脚侧边条纹丢失", score: 42, issues: ["侧边条纹缺失"], checkedAt: "2026-12-29T06:00:00.000Z" },
+  );
+  assert.equal(inpaintFailed.status, "needs_redo");
+  assert.equal(inpaintFailed.requestStatus, "needs_redo");
+  assert.equal(inpaintFailed.phase, "success");
+  assert.equal(inpaintFailed.qcStatus, "FAIL");
+
+  const tryonPassed = buildNonPoseQcPatch(
+    mockJob({ workflow: "tryon", status: "generating", phase: "qc_queued" }),
+    { status: "passed", summary: "服装细节通过", score: 92, issues: [], checkedAt: "2026-12-29T06:00:00.000Z" },
+  );
+  assert.equal(tryonPassed.status, "success");
+  assert.equal(tryonPassed.requestStatus, "success");
+  assert.equal(tryonPassed.phase, "success");
+});
+
+test("repairCompletedStuckJobs 修复已出图但仍卡在 generating 的历史任务且不影响真正在途任务", async () => {
+  const { repairCompletedStuckJobs } = await import("../src/lib/recovery");
+  const stuckRecolorReview = mockJob({
+    id: "stuck-review",
+    workflow: "recolor",
+    status: "generating",
+    requestStatus: "generating",
+    phase: "success",
+    qcStatus: "NEEDS_REVIEW",
+    qualityIssues: ["画质需复核 1", "画质需复核 2"],
+    consistencyCheck: {
+      status: "passed",
+      summary: "服装细节通过",
+      score: 95,
+      issues: [],
+      checkedAt: "2026-12-29T06:00:00.000Z",
+    },
+  });
+  const stuckInpaintPass = mockJob({
+    id: "stuck-inpaint",
+    workflow: "inpaint",
+    status: "generating",
+    requestStatus: "generating",
+    phase: "success",
+    qcStatus: undefined,
+    consistencyCheck: {
+      status: "passed",
+      summary: "通过",
+      score: 95,
+      issues: [],
+      checkedAt: "2026-12-29T06:00:00.000Z",
+    },
+  });
+  const stuckFailed = mockJob({
+    id: "stuck-failed",
+    workflow: "recolor",
+    status: "generating",
+    phase: "failed",
+    outputImages: [],
+    error: "provider error",
+  });
+  const trulyActive = mockJob({
+    id: "active-job",
+    workflow: "recolor",
+    status: "generating",
+    phase: "waiting_provider",
+    outputImages: [],
+  });
+
+  const repaired = repairCompletedStuckJobs(
+    [stuckRecolorReview, stuckInpaintPass, stuckFailed, trulyActive],
+    "2026-12-29T07:00:00.000Z",
+  );
+  assert.equal(repaired, 3);
+  assert.equal(stuckRecolorReview.status, "needs_review");
+  assert.equal(stuckRecolorReview.requestStatus, "needs_review");
+  assert.equal(stuckInpaintPass.status, "success");
+  assert.equal(stuckInpaintPass.qcStatus, "PASS");
+  assert.equal(stuckFailed.status, "failed");
+  assert.equal(trulyActive.status, "generating");
+  assert.equal(trulyActive.phase, "waiting_provider");
+});

@@ -11,9 +11,11 @@ import { explainPreSubmissionError } from "@/lib/generation-retry";
 import { resolveWorkflowModel } from "@/lib/ai/provider-settings";
 import { unconfirmedPartOverrides, usesPartRecolor } from "@/lib/part-recolor";
 import { buildRecolorTask, isButtonPart } from "@/lib/recolor-task";
-import { assertRecolorRound } from "@/lib/recolor-round";
+import { assertRecolorRound, jobInRecolorRound } from "@/lib/recolor-round";
 import { classifyRecolorBatchOperation } from "@/lib/recolor-operation-state";
 import { ensureColorVariantPlan } from "@/lib/recolor-region-plan";
+import { confirmedColorResults } from "@/lib/recolor-collection";
+import { resultWorkflow } from "@/lib/tryon-confirmation";
 const image = z.string().startsWith("/api/files/");
 const optionalHex = z
   .string()
@@ -165,17 +167,24 @@ export async function POST(request: Request) {
     poseImages?.forEach((url, index) =>
       assertFormalImageSource(url, `复色姿势${index + 1}源图`),
     );
-    // “以这张为准”：基准图必须是本项目同一颜色款已经生成并保存的复色结果，
-    // 不能把任意地址当作服装依据。
+    // “以这张为准”：基准图必须是本项目同一颜色款已经保存或确认的复色结果
+    // （包含由该色款生成的外部局部返修 / 批量外部修图成片），不能把任意地址当作服装依据。
     if (input.approvedResultImage) {
-      const ownJobs = await listJobs({ projectId: input.projectId, workflow: "recolor" });
-      const owned = ownJobs.some(
+      const ownJobs = await listJobs({ projectId: input.projectId });
+      const ownedByColorResults = Boolean(
+        targetColor &&
+          (targetColor.poseResults?.includes(input.approvedResultImage) ||
+            confirmedColorResults(targetColor).includes(input.approvedResultImage)),
+      );
+      const ownedByJob = ownJobs.some(
         (job) =>
+          resultWorkflow(job) === "recolor" &&
           job.targetColorId === input.targetColorId &&
-          job.recolorRoundId === project.recolorRound?.id &&
+          (jobInRecolorRound(job, project.recolorRound?.id) ||
+            job.workflow === "inpaint") &&
           job.outputImages.includes(input.approvedResultImage!),
       );
-      if (!owned)
+      if (!ownedByColorResults && !ownedByJob)
         throw new Error("所选基准图不是当前颜色款已生成的复色结果，请重新选择");
       assertFormalImageSource(input.approvedResultImage, "复色基准结果");
     }

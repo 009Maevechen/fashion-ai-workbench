@@ -166,6 +166,11 @@ export function verifyPoseSkeletonMatch(params: {
   outputRecord: PoseDetectionRecord;
   targetSkeletonOverride?: PosePersonSkeleton | null;
   retargetedComparison?: boolean;
+  referenceAnalysis?: {
+    cameraAngle?: "high_angle" | "eye_level" | "low_angle" | "unknown";
+    perspectiveForeshortening?: "strong" | "moderate" | "minimal" | "unknown";
+    outOfFrameParts?: string[];
+  };
 }): PoseSkeletonVerification {
   const checkedAt = new Date().toISOString();
   const targetPerson = params.targetSkeletonOverride || params.targetRecord.primaryPerson;
@@ -345,6 +350,31 @@ export function verifyPoseSkeletonMatch(params: {
           correctionHint: `调整${sideCn}肘弯曲角度至接近 ${tElbow}°`,
         });
       }
+
+      // 关键否决：参考图手臂明显向上抬起（含向镜头抬起/出画），但结果垂放到腰部或髋部以下
+      const tArm = side === "left" ? targetA.leftArm : targetA.rightArm;
+      const oArm = side === "left" ? outputA.leftArm : outputA.rightArm;
+      const tWristKp = kpMap(targetPerson).get(`${side}_wrist`);
+      const oWristKp = kpMap(outputPerson).get(`${side}_wrist`);
+      const targetArmRaised =
+        tArm.wristHeightZone === "above_head" ||
+        tArm.wristHeightZone === "head_to_shoulder" ||
+        (typeof tArm.upperArmAngleDeg === "number" && tArm.upperArmAngleDeg < -18) ||
+        Boolean(tWristKp?.outOfFrame && typeof tArm.upperArmAngleDeg === "number" && tArm.upperArmAngleDeg < 0);
+      const outputArmDropped =
+        oArm.wristHeightZone === "shoulder_to_hip" ||
+        oArm.wristHeightZone === "below_hip" ||
+        (typeof oArm.upperArmAngleDeg === "number" && oArm.upperArmAngleDeg > 35 && !oWristKp?.outOfFrame);
+      if (targetArmRaised && outputArmDropped) {
+        const msg = `${sideCn}臂抬举方向错误：参考图${sideCn}臂明显向上抬起/伸向镜头，但生成结果改为垂放或放低`;
+        vetoReasons.push(msg);
+        deviations.push({
+          region: "arms",
+          severity: "critical",
+          message: msg,
+          correctionHint: `严格恢复参考图${sideCn}臂向上抬起方向与高度，不得改成自然垂放或扶腰`,
+        });
+      }
     }
   }
 
@@ -520,6 +550,78 @@ export function verifyPoseSkeletonMatch(params: {
         correctionHint: "拉远取景保留完整全身（头顶与双脚均需完整留在画面内）",
       });
     }
+
+    // 关键否决：参考图头部在画外（俯拍/近距无头构图），但生成结果擅自补全了完整头脸
+    const oMapFraming = kpMap(outputPerson);
+    const outputNose = oMapFraming.get("nose");
+    const outputHasClearHead =
+      outputA.margins.headroomRatio !== "out_of_frame" &&
+      (outputPerson.faceVisibleCount >= 18 || (usable(outputNose) && outputNose.ny >= 0.08));
+    if (
+      targetA.margins.headroomRatio === "out_of_frame" &&
+      targetPerson.faceVisibleCount < 8 &&
+      outputHasClearHead
+    ) {
+      const msg = "参考图头脸在画外，但生成结果擅自补全了头部并改变了取景裁切";
+      vetoReasons.push(msg);
+      deviations.push({
+        region: "framing",
+        severity: "critical",
+        message: msg,
+        correctionHint: "严格遵循参考图上边缘裁切，不要拉远镜头或补画画外头部",
+      });
+    }
+
+    // 画布归一化位置与占比偏差提醒（避免仅靠躯干相对坐标抹平构图偏移）
+    if (hDiff > 0.25 || cxDiff > 0.2 || cyDiff > 0.2) {
+      deviations.push({
+        region: "framing",
+        severity: "major",
+        message: `人物在画布中的位置或占比明显偏移（参考高占比 ${Math.round(targetA.subjectFraming.heightRatio * 100)}%，结果 ${Math.round(outputA.subjectFraming.heightRatio * 100)}%）`,
+        correctionHint: "对齐参考图的人物画幅占比、中心位置与裁切边界",
+      });
+    }
+
+    // 高机位俯拍透视缩短辅助核验（2D 骨架相似不能单独证明机位一致）
+    const shoulderToLegRatio = (person: PosePersonSkeleton): number | null => {
+      const m = kpMap(person);
+      const ls = m.get("left_shoulder");
+      const rs = m.get("right_shoulder");
+      const lh = m.get("left_hip");
+      const rh = m.get("right_hip");
+      const la = m.get("left_ankle");
+      const ra = m.get("right_ankle");
+      if (!usable(ls) || !usable(rs) || !usable(lh) || !usable(rh) || (!usable(la) && !usable(ra))) return null;
+      const shoulderW = Math.hypot(ls.x - rs.x, ls.y - rs.y);
+      const hipY = (lh.y + rh.y) / 2;
+      const ankleY = usable(la) && usable(ra) ? (la.y + ra.y) / 2 : usable(la) ? la.y : ra!.y;
+      const legSpan = Math.abs(ankleY - hipY);
+      if (legSpan < 20) return null;
+      return shoulderW / legSpan;
+    };
+    const tPerspective = shoulderToLegRatio(targetPerson);
+    const oPerspective = shoulderToLegRatio(outputPerson);
+    const refMarkedHighAngle =
+      params.referenceAnalysis?.cameraAngle === "high_angle" &&
+      params.referenceAnalysis?.perspectiveForeshortening === "strong";
+    if (
+      tPerspective !== null &&
+      oPerspective !== null &&
+      (tPerspective >= 0.48 || refMarkedHighAngle) &&
+      oPerspective < tPerspective * 0.68 &&
+      oPerspective < 0.34
+    ) {
+      const msg = "疑似高机位俯拍透视被拉平成平视站姿（上身相对下肢的透视缩短明显消失）";
+      deviations.push({
+        region: "framing",
+        severity: "major",
+        message: msg,
+        correctionHint: "保持参考图的高机位俯拍视角与近大远小透视缩短，禁止改回平视站立",
+      });
+      if (refMarkedHighAngle) {
+        vetoReasons.push(msg);
+      }
+    }
   }
 
   // 关键否决：参考图可见的核心肢体在结果中大面积缺失
@@ -600,7 +702,12 @@ export function verifyPoseSkeletonMatch(params: {
   let status: PoseSkeletonVerification["status"] = "passed";
   if (vetoReasons.length > 0 || (actionScore !== null && actionScore < 65)) {
     status = "failed";
-  } else if (detectionCoverage < 0.45 || (actionScore !== null && actionScore < 78)) {
+  } else if (
+    detectionCoverage < 0.45 ||
+    (actionScore !== null && actionScore < 78) ||
+    (compositionScore !== null && compositionScore < 55) ||
+    deviations.some((item) => item.region === "framing" && item.severity === "major")
+  ) {
     status = "needs_review";
   }
 

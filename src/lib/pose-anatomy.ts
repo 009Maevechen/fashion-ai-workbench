@@ -16,6 +16,7 @@ const schema = z.object({
   arms: observation,
   legs: observation,
   feet: observation,
+  cameraPerspective: visualMatch.optional(),
   scene: visualMatch.optional(),
   framing: visualMatch.optional(),
 });
@@ -51,6 +52,14 @@ export function assessPoseAnatomy(raw: unknown): PoseAnatomyCheck {
     const { verdict, reference, result } = observations[region];
     if (verdict === "different") mismatches.push(`${regions[region]}未跟随参考图：参考${reference}；结果${result}`);
     if (verdict === "unclear") uncertainties.push(`${regions[region]}证据不足：参考${reference}；结果${result}`);
+  }
+  if (observations.cameraPerspective) {
+    const { verdict, reference, result } = observations.cameraPerspective;
+    if (verdict === "different") {
+      mismatches.push(`机位俯仰、透视或画外裁切未跟随参考图：参考${reference}；结果${result}`);
+    } else if (verdict === "unclear") {
+      uncertainties.push(`机位与透视证据不足：参考${reference}；结果${result}`);
+    }
   }
   if (observations.legs.verdict === "out_of_frame" && legStance.reference !== "out_of_frame")
     uncertainties.push("双腿可见情况的验收记录互相矛盾");

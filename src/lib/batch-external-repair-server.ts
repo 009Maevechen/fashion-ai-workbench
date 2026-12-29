@@ -684,7 +684,7 @@ export async function applyBatchExternalRepairPairs(input: {
       sourceModelImage: sourceJob.sourceModelImage,
       targetColorId: sourceJob.targetColorId,
       colorName: sourceJob.colorName,
-      recolorRoundId: sourceJob.recolorRoundId,
+      recolorRoundId: sourceJob.recolorRoundId || project.recolorRound?.id,
       recolorTask: sourceJob.recolorTask,
       confirmedGarmentSpec: sourceJob.confirmedGarmentSpec,
       correctionQualityBaseline: sourceJob.correctionQualityBaseline || item.sourceUrl,
@@ -710,6 +710,7 @@ export async function applyBatchExternalRepairPairs(input: {
       sourceJob,
       sourceUrl: item.sourceUrl,
       savedUrl: outputUrl,
+      savedJobId: newJobId,
     });
 
     // 4) 立即异步触发真实重新质检（复用现有统一质检编排）

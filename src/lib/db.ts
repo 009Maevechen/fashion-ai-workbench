@@ -52,12 +52,21 @@ import {
   interruptJobs,
   interruptOperations,
   reconcileProjects,
+  repairCompletedStuckJobs,
 } from "./recovery";
 
 export type ProductType = "上衣" | "裤装" | "连衣裙" | "半身裙" | "套装";
 export type PoseShotType =
   "full_body" | "half_body" | "upper_body" | "lower_body";
 export type PoseFaceMode = "visible" | "hidden" | "either";
+/**
+ * 三姿势生成底图模式（显式区分，绝不静默换人）：
+ * - reference_tryon：以每张姿势参考图为第 1 张待编辑底图直接换装（保留参考图人物、姿势、机位、透视缩短、出画肢体、持物与场景）
+ * - keep_model_identity：保留已确认换装模特的身份，在换装图人物上复刻姿势参考图的动作与镜头
+ */
+export type PoseBaseMode = "reference_tryon" | "keep_model_identity";
+export type PoseCameraAngle = "high_angle" | "eye_level" | "low_angle" | "unknown";
+export type PosePerspectiveForeshortening = "strong" | "moderate" | "minimal" | "unknown";
 export type PoseReferenceInput = {
   id: string;
   poseIndex: 1 | 2 | 3;
@@ -386,6 +395,23 @@ export type PoseReferenceAnalysis = {
   garmentSide?: "front" | "back" | "side" | "unknown";
   orientationEvidence?: string;
   limbPlacement?: string;
+  /** 结构化机位俯仰角（俯拍/平视/仰拍/未知） */
+  cameraAngle?: PoseCameraAngle;
+  /** 结构化透视缩短程度（明显/中等/轻微/未知） */
+  perspectiveForeshortening?: PosePerspectiveForeshortening;
+  /** 可见身体范围（如“锁骨以下至双脚，头脸在画外”） */
+  visibleBodyRange?: string;
+  /** 画外肢体或关键点列表（不编造画外部位，不把出画手臂误判为缺肢） */
+  outOfFrameParts?: string[];
+  /** 画面左/右起臂的抬起、放下、弯曲与出画状态 */
+  armStates?: {
+    screenLeft?: string;
+    screenRight?: string;
+  };
+  /** 持物、接触与遮挡关系（如“画面左侧手提白色手提包”） */
+  propsAndContacts?: string[];
+  /** 人物在画面中的位置与占比说明 */
+  subjectFrameSummary?: string;
 };
 export type VariantColorRegion = {
   part: string;
@@ -577,6 +603,7 @@ export type WorkflowSettings = {
     faces?: boolean[];
     background: boolean;
     sceneSource?: "reference" | "base";
+    poseBaseMode?: PoseBaseMode;
     detailRequirements: string;
     poseInstructions: string[];
     referenceAnalyses?: PoseReferenceAnalysis[];
@@ -812,6 +839,7 @@ export type Job = {
   poseInstruction?: string;
   poseReferenceImage?: string;
   poseSceneSource?: "reference" | "base";
+  poseBaseMode?: PoseBaseMode;
   /** 同组三姿势里与另一槽位保存了完全相同的成片。 */
   poseDuplicateOfSlot?: number;
   /** 本次生成实际使用的参考图识别与服装证据，不随项目后续换图变化。 */
@@ -1298,6 +1326,7 @@ export const deleteWorkflowRecords = (
   });
 export const markInterruptedJobs = () =>
   mutate((s) => {
+    repairCompletedStuckJobs(s.jobs);
     const count = interruptJobs(s.jobs);
     if (count)
       persistenceRuntime.__workbenchRecoveredBackup =

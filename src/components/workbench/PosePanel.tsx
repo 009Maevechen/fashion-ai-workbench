@@ -3,7 +3,7 @@
 import { canManuallyConfirmJob } from "@/lib/tryon-confirmation";
 import { useEffect, useMemo, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import type { Job, PoseReferenceAnalysis, PoseTemplateGroup } from "@/lib/db";
+import type { Job, PoseBaseMode, PoseReferenceAnalysis, PoseTemplateGroup } from "@/lib/db";
 import type { PanelProps } from "./types";
 import AssetUploadCard, { type LocalAsset } from "./AssetUploadCard";
 import ResultCard from "./ResultCard";
@@ -30,6 +30,7 @@ import { normalizePoseFaceSlots, updatePoseFaceSlot } from "@/lib/pose-face-slot
 import { editablePoseDetailRequirements } from "@/lib/tryon-detail-requirements";
 import { POSE_ANALYSIS_VERSION } from "@/lib/pose-analysis-version";
 import { NEUTRAL_POSE_INSTRUCTION } from "@/lib/pose-reference-refresh";
+import { detectPoseSettingConflicts } from "@/lib/ai/pose-reference-result";
 
 const DETAILS =
   "保持服装领口、袖口、肩部、下摆、纽扣、印花、面料纹理和服装长度，不得改变商品设计。";
@@ -148,6 +149,9 @@ export default function PosePanel({
     ),
     [background, setBackground] = useState(saved?.background ?? true),
     [sceneSource, setSceneSource] = useState<"reference" | "base">(saved?.sceneSource ?? "reference"),
+    [poseBaseMode, setPoseBaseMode] = useState<PoseBaseMode>(
+      saved?.poseBaseMode ?? ((saved?.sceneSource ?? "reference") === "reference" ? "reference_tryon" : "keep_model_identity"),
+    ),
     [details, setDetails] = useState(() =>
       editablePoseDetailRequirements(
         saved?.detailRequirements || "",
@@ -384,6 +388,7 @@ export default function PosePanel({
           faces: faceSlots,
           background,
           sceneSource,
+          poseBaseMode,
           detailRequirements: details,
           poseInstructions: instructions,
           referenceAnalyses,
@@ -397,6 +402,7 @@ export default function PosePanel({
     [
       background,
       sceneSource,
+      poseBaseMode,
       details,
       face,
       faceSlots,
@@ -626,6 +632,7 @@ export default function PosePanel({
       faces: faceSlots,
       background,
       sceneSource,
+      poseBaseMode,
       detailRequirements: details,
       poseInstructions: recognized.instructions,
       focus: focus || undefined,
@@ -1586,13 +1593,28 @@ export default function PosePanel({
                     全选不露脸
                   </button>
                 </div>
-                <label className="field">场景来源
-                  <select value={sceneSource} onChange={e => setSceneSource(e.target.value as "reference" | "base")}>
-                    <option value="reference">跟随每张姿势参考图</option>
-                    <option value="base">沿用商品模特图</option>
+                <label className="field">生成底图模式
+                  <select
+                    value={poseBaseMode}
+                    onChange={(e) => {
+                      const nextMode = e.target.value as PoseBaseMode;
+                      setPoseBaseMode(nextMode);
+                      if (nextMode === "reference_tryon") setSceneSource("reference");
+                    }}
+                  >
+                    <option value="reference_tryon">以姿势参考图为底图直接换装（推荐 · 锁定复杂机位/透视/参考人物）</option>
+                    <option value="keep_model_identity">保留换装模特身份（复用已确认模特脸型身材，重绘新姿势）</option>
                   </select>
                 </label>
-                {sceneSource === "base" && <label className="check-item">
+                {poseBaseMode === "keep_model_identity" && (
+                  <label className="field">场景来源
+                    <select value={sceneSource} onChange={e => setSceneSource(e.target.value as "reference" | "base")}>
+                      <option value="reference">跟随每张姿势参考图</option>
+                      <option value="base">沿用商品模特图</option>
+                    </select>
+                  </label>
+                )}
+                {poseBaseMode === "keep_model_identity" && sceneSource === "base" && <label className="check-item">
                   <input
                     type="checkbox"
                     checked={background}
@@ -1601,8 +1623,30 @@ export default function PosePanel({
                   保持背景
                 </label>}
                 <small className="setting-help">
-                  每张姿势图可单独设置露脸或不露脸；不露脸时结果不得露出或补画脸部。
+                  {poseBaseMode === "reference_tryon"
+                    ? "直接以每张姿势参考图为第 1 张待编辑底图替换目标服装，保留参考图的人物姿态、高机位俯拍、透视缩短、出画手臂、持物与场景；不把平视换装图作为底图。"
+                    : "严格保留已确认换装模特的人物身份（绝不静默换人），按参考图重绘动作；遇到极端俯拍/近距出画姿态时，模型还原度可能弱于“直接换装”模式。"}
                 </small>
+                {(() => {
+                  const slotConflicts = referenceUrls.flatMap((url, idx) => {
+                    const analysis = referenceAnalyses.find((item) => item.referenceImage === url);
+                    return detectPoseSettingConflicts(analysis, {
+                      shotType: shot,
+                      face: faceSlots[idx] ?? face,
+                    }).map((msg) => `姿势 0${idx + 1}：${msg}`);
+                  });
+                  if (!slotConflicts.length) return null;
+                  return (
+                    <div className="notice" style={{ marginTop: 8 }}>
+                      <strong>参考图与页面设置冲突提示（系统将以参考图实际机位与裁切为准）：</strong>
+                      <ul style={{ margin: "4px 0 0 18px", padding: 0 }}>
+                        {slotConflicts.map((item, i) => (
+                          <li key={i}>{item}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  );
+                })()}
               </div>
             </div>
           </div>

@@ -1201,6 +1201,11 @@ export default function RecolorPanel({
             status: "generating" as const,
             generationStartedAt,
             sourceCount: expectedCount,
+            poseResults: Array.from({ length: expectedCount }, (_, index) =>
+              index + 1 === approvedSlot
+                ? approvedUrl
+                : color.poseResults?.[index] || "",
+            ),
           }
         : color,
     );
@@ -3205,11 +3210,15 @@ export default function RecolorPanel({
                           busy ||
                           active.status === "generating" ||
                           !url ||
-                          !job ||
-                          !canManuallyConfirmRecolorJob(active, job, url) ||
                           sources.length < 2
                         }
-                        title="这张颜色和设计准确时，用它作为依据重新生成其余姿势"
+                        title={
+                          !url
+                            ? "当前槽位还没有可用图片"
+                            : sources.length < 2
+                              ? "至少需要 2 张姿势图，才能以当前图片为参考生成其余姿势"
+                              : "无论生成图还是外部修改后的图片，只要有图都可以用它作为服装/配色参考重做其余姿势"
+                        }
                         onClick={() =>
                           url && run(() => regenerateOthersFrom(slot, url))
                         }

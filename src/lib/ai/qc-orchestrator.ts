@@ -42,8 +42,15 @@ export function shouldApplyQcCallback(latest: Job | undefined, snapshot: QcCallb
   return true;
 }
 
-function buildNonPoseQcPatch(job: Job, result: GarmentConsistencyCheck): Partial<Job> {
-  const label = job.workflow === "tryon" ? "换装细节校验" : job.workflow === "recolor" ? "复色校验" : "服装校验";
+export function buildNonPoseQcPatch(job: Job, result: GarmentConsistencyCheck): Partial<Job> {
+  const label =
+    job.workflow === "tryon"
+      ? "换装细节校验"
+      : job.workflow === "recolor"
+        ? "复色校验"
+        : job.workflow === "inpaint"
+          ? "外部修图校验"
+          : "服装校验";
   const priorLocalIssues = (job.qualityIssues || []).filter(
     (issue) => !issue.startsWith(`${label}：`) && !issue.startsWith("复色一致性自动校验不可用："),
   );
@@ -55,91 +62,77 @@ function buildNonPoseQcPatch(job: Job, result: GarmentConsistencyCheck): Partial
 
   // 人工已确认的任务只更新质检报告，绝不降级 confirmed 状态
   if (job.status === "confirmed") {
-    return { consistencyCheck: result, qualityIssues: issues.length ? issues : undefined };
-  }
-
-  if (job.workflow === "tryon") {
-    if (blocking) {
-      return {
-        consistencyCheck: result,
-        status: "needs_redo",
-        requestStatus: "needs_redo",
-        phase: "success",
-        qcStatus: "FAIL",
-        errorMessage: `${label}未通过：${result.summary}`,
-        qualityIssues: issues,
-      };
-    }
-    if (result.status === "needs_review") {
-      return {
-        consistencyCheck: result,
-        status: "needs_review",
-        requestStatus: "needs_review",
-        phase: "success",
-        qcStatus: "NEEDS_REVIEW",
-        qualityIssues: issues,
-      };
-    }
     return {
       consistencyCheck: result,
       phase: "success",
-      qcStatus: job.qcStatus === "FAIL" ? "FAIL" : "PASS",
       qualityIssues: issues.length ? issues : undefined,
     };
   }
 
-  if (job.workflow === "recolor") {
-    const localCheck = job.recolorColorCheck;
+  const localFailed =
+    job.qcStatus === "FAIL" ||
+    job.errorCode === "repair_fail" ||
+    job.dimensionCheck?.decision === "fail" ||
+    job.recolorColorCheck?.passed === false;
+  const localReview = !localFailed && (job.qcStatus === "NEEDS_REVIEW" || priorLocalIssues.length > 0);
+  const hasLocalVisualConflict =
+    job.workflow === "recolor" &&
+    result.status === "passed" &&
+    Boolean(job.recolorColorCheck && !job.recolorColorCheck.passed);
+
+  if (hasLocalVisualConflict) {
     const localConflictRegions =
-      localCheck?.regionChecks
+      job.recolorColorCheck?.regionChecks
         ?.filter((item) => item.status === "fail" || item.status === "insufficient_samples")
         .map((item) => item.label) || [];
-    const hasLocalVisualConflict = result.status === "passed" && localCheck && !localCheck.passed;
-    if (hasLocalVisualConflict) {
-      // 本地颜色检测与 AI 视觉检测冲突时：保留两项真实结果与冲突部位，转为待人工复核而非直接硬判重做。
-      const conflictHint = `质检结果冲突（AI视觉检测通过，本地Lab/ΔE00检测发现偏差${localConflictRegions.length ? `：${localConflictRegions.join("、")}` : ""}）：请结合成片放大复核`;
-      return {
-        consistencyCheck: result,
-        status: "needs_review",
-        requestStatus: "needs_review",
-        phase: "success",
-        qcStatus: "NEEDS_REVIEW",
-        error: undefined,
-        errorMessage: conflictHint,
-        qualityIssues: [...new Set([conflictHint, ...issues])],
-      };
-    }
-    if (blocking) {
-      return {
-        consistencyCheck: result,
-        status: "needs_redo",
-        requestStatus: "needs_redo",
-        phase: "success",
-        qcStatus: "FAIL",
-        error: `自动复色校验失败：${result.summary}`,
-        errorMessage: `自动复色校验失败：${result.summary}`,
-        qualityIssues: issues,
-      };
-    }
-    if (result.status === "needs_review") {
-      return {
-        consistencyCheck: result,
-        status: "needs_review",
-        requestStatus: "needs_review",
-        phase: "success",
-        qcStatus: "NEEDS_REVIEW",
-        qualityIssues: issues,
-      };
-    }
+    // 本地颜色检测与 AI 视觉检测冲突时：保留两项真实结果与冲突部位，转为待人工复核而非直接硬判重做。
+    const conflictHint = `质检结果冲突（AI视觉检测通过，本地Lab/ΔE00检测发现偏差${localConflictRegions.length ? `：${localConflictRegions.join("、")}` : ""}）：请结合成片放大复核`;
     return {
       consistencyCheck: result,
+      status: "needs_review",
+      requestStatus: "needs_review",
       phase: "success",
-      qcStatus: job.qcStatus === "FAIL" ? "FAIL" : "PASS",
+      qcStatus: "NEEDS_REVIEW",
+      error: undefined,
+      errorMessage: conflictHint,
+      qualityIssues: [...new Set([conflictHint, ...issues])],
+    };
+  }
+
+  if (blocking || localFailed) {
+    const failPrefix = job.workflow === "recolor" ? "自动复色校验失败：" : `${label}未通过：`;
+    const failMessage = `${failPrefix}${result.summary}`;
+    return {
+      consistencyCheck: result,
+      status: "needs_redo",
+      requestStatus: "needs_redo",
+      phase: "success",
+      qcStatus: "FAIL",
+      ...(job.workflow === "recolor" ? { error: failMessage } : {}),
+      errorMessage: job.errorMessage || failMessage,
+      qualityIssues: issues.length ? issues : [failMessage],
+    };
+  }
+
+  if (result.status === "needs_review" || localReview) {
+    return {
+      consistencyCheck: result,
+      status: "needs_review",
+      requestStatus: "needs_review",
+      phase: "success",
+      qcStatus: "NEEDS_REVIEW",
       qualityIssues: issues.length ? issues : undefined,
     };
   }
 
-  return { consistencyCheck: result, phase: "success" };
+  return {
+    consistencyCheck: result,
+    status: "success",
+    requestStatus: "success",
+    phase: "success",
+    qcStatus: "PASS",
+    qualityIssues: issues.length ? issues : undefined,
+  };
 }
 
 const inFlightQcChecks = new Map<string, Promise<GarmentConsistencyCheck>>();

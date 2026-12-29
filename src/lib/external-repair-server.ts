@@ -15,6 +15,7 @@ import {
   type ExternalRepairMaterialAsset,
 } from "./external-repair";
 import { storedOutputExists } from "./ai/storage";
+import { repairCompletedStuckJobs } from "./recovery";
 import { resultWorkflow } from "./tryon-confirmation";
 import {
   confirmedRecolorImagesFor,
@@ -111,6 +112,39 @@ export async function buildTaskMaterials(
   return materials;
 }
 
+async function reconcileActiveSlotJobs(
+  jobs: Job[],
+  predicate: (job: Job) => boolean,
+  savedJobId?: string,
+) {
+  for (const item of jobs) {
+    if (savedJobId && item.id === savedJobId) continue;
+    if (item.status !== "generating" && item.status !== "queued") continue;
+    if (!predicate(item)) continue;
+
+    const cloned: Job = { ...item, outputImages: [...item.outputImages] };
+    if (repairCompletedStuckJobs([cloned]) > 0) {
+      await patchJob(item.id, {
+        status: cloned.status,
+        requestStatus: cloned.requestStatus,
+        phase: cloned.phase,
+        qcStatus: cloned.qcStatus,
+        finishedAt: cloned.finishedAt,
+      });
+      continue;
+    }
+
+    if (item.phase === "qc_queued" && item.outputImages.length > 0) {
+      await patchJob(item.id, {
+        status: "stale",
+        requestStatus: "stale",
+        phase: "success",
+        dependencyStatus: "stale",
+      });
+    }
+  }
+}
+
 /**
  * 可选将外部返修合格版本同步设为当前步骤的确认图；
  * 原图与历史版本 Job 及磁盘文件均完整保留。
@@ -120,12 +154,18 @@ export async function applyExternalRepairToConfirmedSlot(input: {
   sourceJob: Job;
   sourceUrl: string;
   savedUrl: string;
+  savedJobId?: string;
 }): Promise<Project> {
-  const { project, sourceJob, sourceUrl, savedUrl } = input;
+  const { project, sourceJob, sourceUrl, savedUrl, savedJobId } = input;
   const sourceStep = resultWorkflow(sourceJob);
   const allJobs = await listJobs({ projectId: project.id });
 
   if (sourceStep === "tryon") {
+    await reconcileActiveSlotJobs(
+      allJobs,
+      (item) => resultWorkflow(item) === "tryon",
+      savedJobId,
+    );
     for (const item of allJobs) {
       if (
         ["pose", "recolor"].includes(item.workflow) &&
@@ -154,6 +194,12 @@ export async function applyExternalRepairToConfirmedSlot(input: {
     const index =
       sourceIndex >= 0 ? sourceIndex : Math.max(0, (sourceJob.slot || 1) - 1);
     images[index] = savedUrl;
+    await reconcileActiveSlotJobs(
+      allJobs,
+      (item) =>
+        resultWorkflow(item) === "pose" && (item.slot || 1) === index + 1,
+      savedJobId,
+    );
     for (const item of allJobs) {
       if (
         item.workflow === "recolor" &&
@@ -185,6 +231,14 @@ export async function applyExternalRepairToConfirmedSlot(input: {
     );
     if (!color) return project;
     const slot = sourceJob.slot || 1;
+    await reconcileActiveSlotJobs(
+      allJobs,
+      (item) =>
+        resultWorkflow(item) === "recolor" &&
+        item.targetColorId === color.id &&
+        (item.slot || 1) === slot,
+      savedJobId,
+    );
     const confirmedPoseResults = mergeConfirmedColorResults(color, [
       { slot, url: savedUrl },
     ]);

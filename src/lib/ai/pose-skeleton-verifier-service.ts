@@ -68,6 +68,11 @@ export async function verifyGeneratedPoseSkeleton(
   poseReferenceImage: string,
   outputImage: string,
   savedReferenceSkeleton?: PoseDetectionRecord | null,
+  referenceAnalysis?: {
+    cameraAngle?: "high_angle" | "eye_level" | "low_angle" | "unknown";
+    perspectiveForeshortening?: "strong" | "moderate" | "minimal" | "unknown";
+    outOfFrameParts?: string[];
+  },
 ): Promise<PoseSkeletonVerification | undefined> {
   if (!dwposeModelStatus().ready) return undefined;
   const useSaved =
@@ -98,5 +103,6 @@ export async function verifyGeneratedPoseSkeleton(
     outputRecord,
     targetSkeletonOverride: retargeted?.skeleton || null,
     retargetedComparison: Boolean(retargeted),
+    referenceAnalysis,
   });
 }

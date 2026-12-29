@@ -3,8 +3,9 @@ import {GARMENT_NO_PHOTO_LIGHTING_RULE,GARMENT_ONE_TO_ONE_RULE,GARMENT_PLACEMENT
 import {PHOTOREAL_QUALITY_PROMPT,QUALITY_SELF_CHECK_PROMPT} from "./image-quality";
 import {COMMERCIAL_FASHION_CONTEXT_PROMPT} from "./commercial-fashion";
 import {hasSpecialSurfaceFinish} from "../../surface-finish";
+import type {PoseReferenceAnalysis} from "../../db";
 
-export const POSE_PROMPT_VERSION="pose-v24-strict-back-view-isolation";
+export const POSE_PROMPT_VERSION="pose-v25-reference-base-tryon-and-camera-lock";
 
 /**
  * 三姿势的默认取景规则。通用的“不得裁剪服装、只能缩小人物扩展背景”规则会让模型
@@ -19,10 +20,191 @@ export const POSES=["自然站立，身体正面或轻微侧向镜头，双手�
  */
 export type PoseGarmentEvidence={image:string;role:"primary"|"product_full"|"detail";label:string};
 
-/** 顺序固定：人物底图第一，服装证据居中，当前姿势参考图最后。 */
+/** 顺序固定（保留换装模特身份模式）：人物底图第一，服装证据居中，当前姿势参考图最后。 */
 export function poseInputImages(sourceModelImage:string,poseReferenceImage:string,garment?:string|PoseGarmentEvidence[]){
   const evidence=typeof garment==="string"?[garment]:(garment||[]).map(item=>item.image);
   return [sourceModelImage,...evidence,poseReferenceImage];
+}
+
+/**
+ * 顺序固定（以姿势参考图为底图直接换装模式）：
+ * 第 1 张永远是当前槽位的姿势参考图（唯一待编辑底图，锁定姿势、手部、机位、俯仰透视、出画裁切、道具与场景），
+ * 第 2 张为已确认换装模特图（提供已确认服装外观与固有色），后续为同款产品服装证据图（去重）。
+ */
+export function poseReferenceTryonImages(
+  poseReferenceImage:string,
+  garmentModelImage?:string,
+  garment?:string|PoseGarmentEvidence[],
+){
+  const evidence=typeof garment==="string"?[garment]:(garment||[]).map(item=>item.image);
+  const result=[poseReferenceImage];
+  const pushUnique=(url?:string)=>{
+    if(url&&!result.includes(url))result.push(url);
+  };
+  pushUnique(garmentModelImage);
+  for(const item of evidence)pushUnique(item);
+  return result;
+}
+
+const CAMERA_ANGLE_LABELS:Record<NonNullable<PoseReferenceAnalysis["cameraAngle"]>,string>={
+  high_angle:"高机位俯拍（相机位于人物上方斜向下拍摄，严禁改回平视镜头）",
+  eye_level:"平视机位（保持与参考图一致的相机高度与水平视角）",
+  low_angle:"低机位仰拍（相机位于人物下方斜向上拍摄，严禁改回平视镜头）",
+  unknown:"以姿势参考图实际相机高度与俯仰角为准",
+};
+
+const FORESHORTENING_LABELS:Record<NonNullable<PoseReferenceAnalysis["perspectiveForeshortening"]>,string>={
+  strong:"明显近大远小透视缩短（如俯拍导致上身更大、下肢与地面明显透视压缩倾斜，必须完整保留，严禁拉直拉平）",
+  moderate:"中等镜头透视缩短（保留参考图的透视比例与地面角度）",
+  minimal:"常规自然透视（与参考图保持一致）",
+  unknown:"按姿势参考图真实透视比例保持",
+};
+
+export function formatPoseCameraAndFramingLock(analysis?:Partial<PoseReferenceAnalysis>):string{
+  if(!analysis)return "";
+  const lines:string[]=[];
+  if(analysis.cameraAngle&&analysis.cameraAngle!=="unknown"){
+    lines.push(`- 相机机位：${CAMERA_ANGLE_LABELS[analysis.cameraAngle]}`);
+  }
+  if(analysis.perspectiveForeshortening&&analysis.perspectiveForeshortening!=="unknown"){
+    lines.push(`- 透视缩短：${FORESHORTENING_LABELS[analysis.perspectiveForeshortening]}`);
+  }
+  if(analysis.visibleBodyRange){
+    lines.push(`- 可见身体范围：${analysis.visibleBodyRange}`);
+  }
+  if(analysis.outOfFrameParts?.length){
+    lines.push(`- 画外肢体/部位（严禁擅自补全入画，也不要把出画手臂拉回画内垂放）：${analysis.outOfFrameParts.join("、")}`);
+  }
+  if(analysis.armStates?.screenLeft||analysis.armStates?.screenRight){
+    const parts=[
+      analysis.armStates.screenLeft?`画面左侧起臂=${analysis.armStates.screenLeft}`:"",
+      analysis.armStates.screenRight?`画面右侧起臂=${analysis.armStates.screenRight}`:"",
+    ].filter(Boolean);
+    if(parts.length)lines.push(`- 双臂抬举与方向（严禁左右镜像或改回垂放）：${parts.join("；")}`);
+  }
+  if(analysis.propsAndContacts?.length){
+    lines.push(`- 持物与接触（保持同一只手与接触关系）：${analysis.propsAndContacts.join("；")}`);
+  }
+  if(analysis.subjectFrameSummary){
+    lines.push(`- 人物画幅占比与位置：${analysis.subjectFrameSummary}`);
+  }
+  return lines.length?`【结构化机位、透视与画外锁定】\n${lines.join("\n")}`:"";
+}
+
+function targetGarmentScopeRule(productType:string):string{
+  switch(productType){
+    case "上衣":
+      return "只替换上衣区域；底图人物原本穿的裤子/半裙、鞋袜、手提包、首饰和露出皮肤必须保持底图原样，不得一并替换。";
+    case "裤装":
+      return "只替换裤装区域；底图人物原本穿的上衣、鞋袜、手提包、首饰和露出皮肤必须保持底图原样，不得一并替换。";
+    case "半身裙":
+      return "只替换半身裙区域；底图人物原本穿的上衣、鞋袜、手提包、首饰和露出皮肤必须保持底图原样，不得一并替换。";
+    case "连衣裙":
+      return "只替换连衣裙覆盖的服装区域；底图人物的鞋袜、手提包、首饰、手部姿势、皮肤和背景必须保持底图原样。";
+    case "套装":
+      return "替换整套套装（上装与下装）为目标商品套装；底图人物的鞋袜、手提包、项链/手链/戒指等配饰、姿势、手部、机位和背景必须保持底图原样。";
+    default:
+      return `只替换目标商品（${productType}）对应的服装区域；其他非目标衣物、鞋帽、包包、配饰和背景全部保持底图原样。`;
+  }
+}
+
+function referenceTryonGarmentRoleText(hasGarmentModel:boolean,evidence:PoseGarmentEvidence[]):string{
+  const lines:string[]=[];
+  const startIndex=hasGarmentModel?3:2;
+  if(hasGarmentModel){
+    lines.push("- 第2张“已确认换装图 / 商品模特图”：提供本次目标服装的已确认固有色、版型、长度、面料材质、表面工艺与设计细节。严禁复制第2张图里人物的平视正面站姿、手臂位置、脸部、相机机位或背景！");
+  }
+  evidence.forEach((item,index)=>{
+    const n=`第${startIndex+index}张`;
+    if(item.role==="primary"){
+      lines.push(`- ${n}“产品服装原图（${item.label}）”：目标商品的设计、纹理、结构、纽扣/刺绣/花边/口袋细节依据；严禁复制其中人物、站姿、构图或背景。`);
+    }else if(item.role==="product_full"){
+      lines.push(`- ${n}“完整产品参考图（${item.label}）”：用于核对目标服装的背面、侧面、口袋、拼接和局部结构；拼图里其他颜色款不提供颜色，严禁输出多格拼图。`);
+    }else{
+      lines.push(`- ${n}“服装细节特写（${item.label}）”：校准对应局部的形状、数量、比例与面料纹理，不改变第1张底图的姿势和机位。`);
+    }
+  });
+  return lines.join("\n");
+}
+
+/**
+ * 以姿势参考图为第 1 张待编辑底图的直接换装提示词：
+ * 彻底解决“底图放平视站姿导致复杂俯拍/抬臂/出画参考姿势被抹平”的根因。
+ */
+export function poseReferenceTryonPrompt(params:{
+  pose:string;
+  productType:string;
+  shot:string;
+  face:boolean;
+  details:string;
+  hasGarmentModel:boolean;
+  evidence:PoseGarmentEvidence[];
+  focus?:""|"upper"|"lower";
+  referenceSide?:PoseReferenceSide;
+  specialFinish?:boolean;
+  manualPose?:string;
+  referenceAnalysis?:Partial<PoseReferenceAnalysis>;
+}){
+  const referenceSide=params.referenceSide||"unknown";
+  const effectiveDetails=referenceSide==="back"?sanitizeDetailsForBackView(params.details):params.details;
+  const cameraLock=formatPoseCameraAndFramingLock(params.referenceAnalysis);
+  const hasOutOfFrameHead=Boolean(
+    params.referenceAnalysis?.outOfFrameParts?.some(part=>/头|脸|面部/.test(part)) ||
+    /头部在画外|脸部在画外|头顶在画外|裁掉头|未拍到头|颈部以下|锁骨以下/.test(
+      `${params.referenceAnalysis?.visibleBodyRange||""} ${params.referenceAnalysis?.framingDescription||""} ${params.pose}`,
+    ),
+  );
+  const faceRule=hasOutOfFrameHead
+    ?"【画外头部裁切锁定】第1张底图的头部/脸部原本在画面外或被上边缘裁切，输出必须严格保持相同的上边缘裁切位置，绝对禁止拉远镜头或擅自补出完整头部和脸部！"
+    :params.face
+      ?faceVisibilityPrompt(true)
+      :"露脸要求：严格保持第1张底图的头部裁切与遮挡，不得擅自补画或露出第1张中未出现的脸部。";
+  const backViewRule=referenceSide==="back"
+    ?"\n【背面换装严格隔离】第1张底图人物背对镜头，露出的是服装背面。严禁把目标服装正面的前襟、纽扣、拉链、抽绳、前领口或前袋画到背面！背面结构优先对照产品背面图，无背面图时保持同面料同色的简洁自然后片与平整后腰头。\n"
+    :referenceSide==="front"
+      ?"\n【正面朝向锁定】第1张底图人物正面/微侧朝向镜头，保持第1张原有朝向与转角。\n"
+      :referenceSide==="side"
+        ?"\n【侧面朝向锁定】严格保持第1张底图原有的侧身朝向与角度，严禁转成正面或镜像。\n"
+        :`\n${POSE_UNIVERSAL_BACK_GUARD}\n`;
+  const effectiveFocus=params.shot==="上半身"?"upper":params.shot==="下半身"?"lower":(params.focus||"");
+  const focusText=effectiveFocus==="upper"
+    ?"展示重点：重点确保上半身目标服装细节精准，同时完整保留第1张底图的真实取景与可见动作，禁止改变裁切。"
+    :effectiveFocus==="lower"
+      ?"展示重点：重点确保下半身目标服装细节精准，同时完整保留第1张底图的真实取景与可见动作，禁止改变裁切。"
+      :"";
+  const poseNote=params.manualPose?.trim()
+    ?`【动作核对补充】${params.manualPose.trim()}（仅用于强化对第1张底图的忠实保持，不得覆盖第1张画面）`
+    :`【第1张底图姿势与镜头记录】${params.pose}`;
+
+  return `任务：以第1张“姿势参考图”为唯一待编辑底图，直接完成电商服装换装，输出一张独立高清实拍图。
+【最高优先级 · 直接在底图上换装，绝不改姿势与机位】
+1. 第1张图是本次图像编辑的唯一底图！你必须直接在第1张图上进行局部换装编辑，完整锁定第1张图的人物姿态、身体轮廓、肩颈、手臂抬起/放下方向、出画手臂、手腕手掌、手持物品（包/手机/杯子）、双腿站位、鞋袜、皮肤、相机高度、俯拍/平视/仰拍机位、近大远小透视缩短、地板/墙面透视斜角、画面裁切边界与完整背景。
+2. 严禁把第1张图重画成常规平视正面站姿！严禁放下第1张里向镜头抬起或伸出画外的手臂！严禁擅自补全第1张里原本在画面外的头部、脸部、手臂或脚部！严禁左右镜像！
+3. ${targetGarmentScopeRule(params.productType)}
+4. 【彻底清除底图原服装残留】第1张底图里人物原来穿的服装（它的条纹、纯色、纽扣、领口、翻领、腰线、面料和颜色）必须彻底替换干净，绝对不能把原服装的条纹、颜色、扣子或领型混入目标产品。若目标服装与底图原服装的领口深浅、袖长、肩宽、腰线或下摆覆盖范围不同，须按目标服装的真实覆盖范围自然重绘衔接处的皮肤或布料，禁止机械残留旧衣边缘。
+5. 【目标服装服从底图真实透视】把目标服装穿在第1张底图人物身上时，服装的领口、肩带、衣身、纽扣、刺绣、花边、口袋和裤腿必须严格贴合第1张底图的俯仰角与透视缩短（例如高机位俯拍时上身显大、下肢与裤腿向鞋面透视收窄），并继承第1张的自然光影方向与布料受力褶皱，同时保持目标服装自身的固有色、面料材质与全部设计细节。
+${cameraLock}
+${poseNote}
+${COMMERCIAL_FASHION_CONTEXT_PROMPT}
+
+输入图职责（严格区分，不可混淆）：
+- 第1张“姿势参考图（唯一待编辑底图）”：锁定人物本人、体态轮廓、全部关节动作、手部接触与持物、相机机位、俯仰角、透视缩短、裁切边界、人物占比与场景背景；其身上原本穿的旧衣服是要被替换掉的对象，绝不保留旧衣款式与花色。
+${referenceTryonGarmentRoleText(params.hasGarmentModel,params.evidence)}
+
+【目标服装设计、固有色与质感绝对锁定】
+- 目标服装的款式、版型、衣长/裤长相对身体落点、领口、袖窿/袖口、门襟、纽扣数量与位置、刺绣/花边/波浪边轮廓、口袋、面料织法纹理、光泽和固有色，必须严格与第2张及产品证据图一致。
+- 严禁受第1张底图原服装颜色或背景色污染而偏色、串色或混入旧衣纹样。
+${params.evidence.length?GARMENT_HIDDEN_SIDE_RULE:""}${params.evidence.length?`\n${POSE_PART_MATCH_RULE}\n`:""}${POSE_SURFACE_TEXTURE_RULE}\n${params.specialFinish||hasSpecialSurfaceFinish(params.details)?`${POSE_SPECIAL_FINISH_RULE}\n`:""}${backViewRule}
+${GARMENT_ONE_TO_ONE_RULE}
+${GARMENT_NO_PHOTO_LIGHTING_RULE}
+${GARMENT_SCALE_CONSISTENCY_RULE}
+${GARMENT_PLACEMENT_ANCHOR_RULE}
+商品类型：${params.productType}
+${focusText?`${focusText}\n`:""}${faceRule}
+服装细节保护（不得覆盖第1张底图的姿势、机位和裁切）：${effectiveDetails}
+${POSE_REFERENCE_FRAME_RULE}
+输出前逐项自检：①机位俯仰角与近大远小透视是否和第1张完全一致（没有被拉平成平视正面站姿）；②抬起/出画的手臂、手部持物、双腿站位与裁切边界是否和第1张像素级对齐；③第1张原服装是否已彻底替换且无旧条纹/旧色残留；④目标服装的领口、纽扣、刺绣、花边、面料与固有色是否完整准确；⑤非目标区域（鞋、包、皮肤、饰品、背景墙面地面）是否保持第1张不变。
+禁止擅自改成常规平视站姿、禁止放下抬起的手臂、禁止补全画外头脸或肢体、禁止镜像、禁止混入第1张旧服装、禁止遗漏目标服装细节、禁止拼图多宫格或文字水印、禁止直接返回未换装的第1张原图。${PHOTOREAL_QUALITY_PROMPT}${QUALITY_SELF_CHECK_PROMPT}`;
 }
 
 function garmentEvidenceRoleText(evidence:PoseGarmentEvidence[]){
@@ -92,6 +274,7 @@ export function posePrompt(
   hasGarmentSource: boolean | PoseGarmentEvidence[] = false, focus: "" | "upper" | "lower" = "",
   referenceSide: PoseReferenceSide = "unknown", specialFinish = false, manualPose?: string,
   sceneSource: "reference" | "base" = "base",
+  referenceAnalysis?: Partial<PoseReferenceAnalysis>,
 ) {
   const backViewRule = referenceSide === "back" ? `\n${sceneSource === "reference" ? POSE_BACK_VIEW_RULE.replace("人物身份、肤色、场景", "人物身份、肤色") : POSE_BACK_VIEW_RULE}\n`
     : referenceSide === "front" ? "\n【本张正面姿势锁定】胸腹与前腰朝向镜头，不能转成背面或侧面；身体转角按本张参考图，禁止沿用底图朝向。\n"
@@ -107,9 +290,12 @@ export function posePrompt(
     : effectiveFocus === "lower" ? "侧重展示：只把下半身服装细节作为展示与质检重点，突出腰头、裤型或裙型、下摆、裤脚与下半身细节。上半身仍照参考图复刻可见动作，不作为服装细节展示重点。" : "";
   const faceRule = face ? faceVisibilityPrompt(true)
     : "露脸要求：最终图片不得露出脸部。沿用参考图的脸部遮挡或裁切，必要时只对脸部应用最小范围的裁切。保持参考图的人体朝向和可见动作，不得生成、补画或露出任何人物脸部。";
-  const poseNotes = manualPose?.trim()
-    ? `【本张参考图的动作补充】以下说明用于定位当前参考图中实际可见的关节和动作，不能覆盖参考图画面：${manualPose}`
-    : `【本张动作辅助说明】文字由识别模型写出，可能有误；包括景别、裁切位置、头和脚是否在画面内、手臂和双腿位置在内，一律以本张参考图实际画面为准：${pose}`;
+  const poseNotes = [
+    formatPoseCameraAndFramingLock(referenceAnalysis),
+    manualPose?.trim()
+      ? `【本张参考图的动作补充】以下说明用于定位当前参考图中实际可见的关节和动作，不能覆盖参考图画面：${manualPose}`
+      : `【本张动作辅助说明】文字由识别模型写出，可能有误；包括景别、裁切位置、头和脚是否在画面内、手臂和双腿位置在内，一律以本张参考图实际画面为准：${pose}`,
+  ].filter(Boolean).join("\n");
   const referenceScene = sceneSource === "reference";
   const sceneAnchor = referenceScene ? "背景、光线和场景布局以最后一张姿势参考图为准" : "背景内容仍以人物底图为准";
   const sceneRule = referenceScene

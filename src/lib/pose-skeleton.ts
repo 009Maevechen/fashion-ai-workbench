@@ -198,6 +198,8 @@ export const HAND_BONE_EDGES: ReadonlyArray<[number, number]> = [
 export type ProviderPoseControlCapabilities = {
   singleImageReference: boolean;
   multiImageReference: boolean;
+  /** 是否支持“以姿势参考图为第 1 张待编辑底图直接换装” */
+  directReferenceTryon: boolean;
   dedicatedPoseControl: boolean;
   controlNetPose: boolean;
   depthControl: boolean;
@@ -218,26 +220,29 @@ export function providerPoseControlCapabilities(providerType?: string): Provider
       return {
         singleImageReference: true,
         multiImageReference: true,
+        directReferenceTryon: true,
         dedicatedPoseControl: false,
         controlNetPose: false,
         depthControl: false,
         poseStrengthControl: false,
-        summary: "支持多图参考（原图 + 服装证据 + 姿势参考），不支持原生 ControlNet Pose 或骨骼强度参数",
+        summary: "支持多图参考及“以姿势参考图为底图直接换装”，不支持原生 ControlNet Pose、深度图或 pose_strength 参数",
       };
     case "fashn":
       return {
         singleImageReference: true,
         multiImageReference: false,
+        directReferenceTryon: true,
         dedicatedPoseControl: false,
         controlNetPose: false,
         depthControl: false,
         poseStrengthControl: false,
-        summary: "支持单张姿势参考图直接试衣 / 单图上下文编辑，不支持独立骨骼 ControlNet 控制",
+        summary: "支持单张姿势参考图直接试衣 / 单图上下文编辑，不支持独立骨骼或深度 ControlNet 控制",
       };
     case "bfl":
       return {
         singleImageReference: false,
         multiImageReference: false,
+        directReferenceTryon: false,
         dedicatedPoseControl: false,
         controlNetPose: false,
         depthControl: false,
@@ -248,6 +253,7 @@ export function providerPoseControlCapabilities(providerType?: string): Provider
       return {
         singleImageReference: false,
         multiImageReference: false,
+        directReferenceTryon: false,
         dedicatedPoseControl: false,
         controlNetPose: false,
         depthControl: false,

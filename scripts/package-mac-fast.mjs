@@ -20,6 +20,7 @@ const installedAppDir = path.join("/Applications", appName);
 const SOURCE_EXCLUDES = [
   "/.git",
   "/.backups",
+  "/.deps-hash",
   "/.next*",
   "/node_modules",
   "/desktop-runtime",

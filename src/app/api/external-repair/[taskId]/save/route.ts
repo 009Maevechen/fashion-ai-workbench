@@ -273,6 +273,7 @@ export async function POST(
         sourceJob,
         sourceUrl: task.sourceUrl,
         savedUrl: outcome.outputUrl,
+        savedJobId: newJob.id,
       });
     }
 

@@ -19,6 +19,7 @@ import {
   type Job,
   type ProductType,
   type Project,
+  type PoseBaseMode,
   type PoseReferenceAnalysis,
   type TargetColor,
   type PartColorOverride,
@@ -54,6 +55,8 @@ import { ensureGarmentDetailReferenceBoard } from "./ai/garment-detail-reference
 import {
   poseInputImages,
   posePrompt,
+  poseReferenceTryonImages,
+  poseReferenceTryonPrompt,
   POSE_PROMPT_VERSION,
   resolvePoseReferenceSide,
   type PoseGarmentEvidence,
@@ -343,8 +346,9 @@ async function latestSlotJobs(
     Awaited<ReturnType<typeof listJobs>>[number]
   >();
   const roundId = workflow === "recolor" ? (await getProject(projectId))?.recolorRound?.id : undefined;
-  for (const job of await listJobs({ projectId, workflow })) {
-    if (!jobInRecolorRound(job, roundId)) continue;
+  for (const job of await listJobs({ projectId })) {
+    if (resultWorkflow(job) !== workflow) continue;
+    if (!jobInRecolorRound(job, roundId) && !(workflow === "recolor" && job.workflow === "inpaint" && !job.recolorRoundId)) continue;
     if (targetColorId !== undefined && job.targetColorId !== targetColorId)
       continue;
     const slot = job.slot || 0;
@@ -451,6 +455,7 @@ async function runOne(args: {
   poseInstruction?: string;
   poseReferenceImage?: string;
   poseSceneSource?: "reference" | "base";
+  poseBaseMode?: PoseBaseMode;
   poseReferenceAnalysis?: PoseReferenceAnalysis;
   poseGarmentModelImage?: string;
   poseGarmentEvidence?: PoseGarmentEvidence[];
@@ -576,6 +581,7 @@ async function runOne(args: {
     poseInstruction: args.poseInstruction,
     poseReferenceImage: args.poseReferenceImage,
     poseSceneSource: args.poseSceneSource,
+    poseBaseMode: args.poseBaseMode,
     poseReferenceAnalysis: args.poseReferenceAnalysis,
     poseGarmentModelImage: args.poseGarmentModelImage,
     poseGarmentEvidence: args.poseGarmentEvidence,
@@ -1686,6 +1692,7 @@ export async function executePose(v: {
   faces?: boolean[];
   background: boolean;
   sceneSource?: "reference" | "base";
+  poseBaseMode?: PoseBaseMode;
   detailRequirements: string;
   poseInstructions?: string[];
   focus?: "upper" | "lower";
@@ -1705,6 +1712,14 @@ export async function executePose(v: {
     v.mode,
     v.modelPreference || "primary",
   );
+  // 显式区分两种底图模式，绝不为了姿势一致而静默替换人物：
+  // 1) reference_tryon：保留参考图人物及场景时，以每张姿势参考图为第 1 张待编辑底图直接换装；
+  // 2) keep_model_identity：保留已确认换装模特身份时，继续以换装图为第 1 张底图。
+  const fashnReferenceTryon = choice.type === "fashn";
+  const poseBaseMode: PoseBaseMode = fashnReferenceTryon
+    ? "reference_tryon"
+    : (v.poseBaseMode ?? p.settings.pose?.poseBaseMode ?? (sceneSource === "reference" ? "reference_tryon" : "keep_model_identity"));
+  const directReferenceTryon = poseBaseMode === "reference_tryon";
   // FASHN 通过 Edit 接口（底图 + 姿势参考图）支持三姿势；BFL 只有换装能力。
   if (choice.type === "bfl")
     throw new Error(
@@ -1811,6 +1826,7 @@ export async function executePose(v: {
         faces: v.faces,
         background: v.background,
         sceneSource,
+        poseBaseMode,
         detailRequirements: editableDetails,
         poseInstructions: instructions,
         sourceMode:
@@ -1842,9 +1858,8 @@ export async function executePose(v: {
   const poseSpecialFinish = hasSpecialSurfaceFinish(
     (poseLock ? garmentDetailFieldFacts(poseLock) : []).join("；"),
   );
-  // FASHN：不在换装图上“改姿势”，而是把服装直接穿到每张姿势参考图上，
-  // 姿势、景别和裁切由参考图本身决定，不会被模型改写。试衣模型只接收一张服装图。
-  const referenceTryon = choice.type === "fashn";
+  // FASHN：单图试衣接口只接收 1 张底图 + 1 张服装图；
+  // 多图模型在 directReferenceTryon 模式下同样以姿势参考图为第 1 张待编辑底图，同时传入已确认换装图与完整服装证据图。
   const tryonGarment = garmentEvidence.find((item) => item.role === "primary")?.image;
   const poseBackImage = tryonGarment
     ? garmentLock?.primaryView === "back" && garmentLock.sourceImage === tryonGarment
@@ -1859,7 +1874,7 @@ export async function executePose(v: {
     );
   const referenceShowsBack = (reference: string) =>
     referenceSide(reference) === "back";
-  if (referenceTryon) {
+  if (fashnReferenceTryon) {
     if (!tryonGarment)
       throw new Error("FASHN 三姿势需要服装产品图，请先在商品资料里上传或框选服装");
     if (
@@ -1894,30 +1909,58 @@ export async function executePose(v: {
         : undefined;
       try {
         const prepareStart = Date.now();
+        const slotAnalysis = savedAnalyses.find((item) => item.referenceImage === reference);
         const savedSlotSkeleton = p.settings.pose?.referenceSkeletons?.[slot - 1];
-        const skeletonGuidance = referenceTryon
+        const skeletonGuidance = directReferenceTryon
           ? null
           : await preparePoseSkeletonGuidance(v.sourceImage, reference, savedSlotSkeleton).catch(() => null);
         const prepareMs = Date.now() - prepareStart;
-        const basePrompt = [
-          posePrompt(
-            instruction,
-            confirmedSpec?.productType || p.productType,
-            v.shotType,
-            v.faces?.[slot - 1] ?? v.face,
-            v.background,
-            protectedDetails,
-            garmentEvidence,
-            v.focus,
-            referenceSide(reference),
-            poseSpecialFinish,
-            manualPoseSupplement(v.poseInstructions?.[slot - 1]),
-            sceneSource,
-          ),
-          skeletonGuidance?.constraintsText || "",
-        ]
-          .filter(Boolean)
-          .join("\n");
+        const slotProductType = confirmedSpec?.productType || p.productType;
+        const slotFace = v.faces?.[slot - 1] ?? v.face;
+        const slotSide = referenceSide(reference);
+        const slotManualSupplement = manualPoseSupplement(v.poseInstructions?.[slot - 1]);
+        const slotImages = fashnReferenceTryon
+          ? [reference, (referenceShowsBack(reference) && poseBackImage) || tryonGarment!]
+          : directReferenceTryon
+            ? poseReferenceTryonImages(reference, v.sourceImage, garmentEvidence)
+            : poseInputImages(v.sourceImage, reference, garmentEvidence);
+        const basePrompt = directReferenceTryon
+          ? poseReferenceTryonPrompt({
+              pose: instruction,
+              productType: slotProductType,
+              shot: v.shotType,
+              face: slotFace,
+              details: protectedDetails,
+              hasGarmentModel: !fashnReferenceTryon && Boolean(v.sourceImage && v.sourceImage !== reference),
+              evidence: fashnReferenceTryon
+                ? [{ image: (referenceShowsBack(reference) && poseBackImage) || tryonGarment!, role: "primary", label: "本次换装服装" }]
+                : garmentEvidence,
+              focus: v.focus,
+              referenceSide: slotSide,
+              specialFinish: poseSpecialFinish,
+              manualPose: slotManualSupplement,
+              referenceAnalysis: slotAnalysis,
+            })
+          : [
+              posePrompt(
+                instruction,
+                slotProductType,
+                v.shotType,
+                slotFace,
+                v.background,
+                protectedDetails,
+                garmentEvidence,
+                v.focus,
+                slotSide,
+                poseSpecialFinish,
+                slotManualSupplement,
+                sceneSource,
+                slotAnalysis,
+              ),
+              skeletonGuidance?.constraintsText || "",
+            ]
+              .filter(Boolean)
+              .join("\n");
         const result = await runOne({
           projectId: p.id,
           workflow: "pose",
@@ -1925,37 +1968,38 @@ export async function executePose(v: {
           modelSlot: v.modelPreference,
           prepareMs,
           providerWaitMs,
-          // 参考图直接换装时第一张是姿势参考图（人物、姿势、景别来源，也是画质和尺寸基准），第二张是服装。
-          images: referenceTryon
-            ? [reference, (referenceShowsBack(reference) && poseBackImage) || tryonGarment!]
-            : poseInputImages(v.sourceImage, reference, garmentEvidence),
+          // 参考图直接换装时第 1 张是姿势参考图（人物、姿势、机位、透视与构图唯一底图），后续为目标服装证据。
+          images: slotImages,
           prompt: basePrompt,
-          promptVersion: referenceTryon
+          promptVersion: fashnReferenceTryon
             ? `${POSE_PROMPT_VERSION}-fashn-reference-tryon`
-            : POSE_PROMPT_VERSION,
-          referenceTryon,
+            : directReferenceTryon
+              ? `${POSE_PROMPT_VERSION}-reference-tryon`
+              : POSE_PROMPT_VERSION,
+          referenceTryon: fashnReferenceTryon,
           folder: "pose",
           filename: `${safeSegment(p.sku)}_original_pose${String(slot).padStart(2, "0")}.jpg`,
           slot,
           otherHashes: hashes,
           poseInstruction: instruction,
-          editInstruction: referenceTryon
-            ? fashnReferenceTryonInstruction(confirmedSpec?.productType || p.productType)
+          editInstruction: fashnReferenceTryon
+            ? fashnReferenceTryonInstruction(slotProductType)
             : fashnPoseInstruction({
-                face: v.faces?.[slot - 1] ?? v.face,
+                face: slotFace,
                 background: v.background,
-                sceneSource,
+                sceneSource: directReferenceTryon ? "reference" : sceneSource,
               }),
           poseReferenceImage: reference,
-          poseSceneSource: referenceTryon ? "reference" : sceneSource,
+          poseSceneSource: directReferenceTryon ? "reference" : sceneSource,
+          poseBaseMode,
           poseGarmentModelImage: v.sourceImage,
           confirmedGarmentSpec: confirmedSpec ? buildConfirmedTryOnEditTask(confirmedSpec, poseCorrectionActions).confirmedGarmentSpec : undefined,
-          poseReferenceAnalysis: savedAnalyses.find((item) => item.referenceImage === reference),
-          poseGarmentEvidence: referenceTryon
+          poseReferenceAnalysis: slotAnalysis,
+          poseGarmentEvidence: fashnReferenceTryon
             ? [{ image: (referenceShowsBack(reference) && poseBackImage) || tryonGarment!, role: "primary", label: "本次换装服装" }]
             : garmentEvidence,
-          // 参考图直接换装时人物来自姿势参考图，质检按参考图核对人物。
-          sourceModelImage: referenceTryon ? reference : v.sourceImage,
+          // 参考图直接换装时人物来自姿势参考图，质检按参考图核对人物、姿态、机位与构图；服装仍按 poseGarmentModelImage 核对。
+          sourceModelImage: directReferenceTryon ? reference : v.sourceImage,
           batchId,
           correctionPlan: v.correctionPlan,
           correctionQualityBaseline: v.correctionQualityBaseline,
@@ -2285,56 +2329,58 @@ export async function executeRecolor(v: {
       const job = latestBySlot.get(index + 1);
       return canManuallyConfirmJob(job) ? job?.outputImages[0] || "" : "";
     }),
-    // 单张重试只能替换当前姿势；同色其他姿势已经保存的结果必须保留。
-    // 即使旧结果因上游变化暂时不可确认，也应继续显示并明确标记过期，
-    // 不能让一次重试把它们从集合中静默删除。
-    poseResults = mergeRecolorPoseResults(
-      previousColor?.poseResults,
+    stepState = slotState(latestBySlot, expectedSourceCount);
+  await updateProjectWith(p.id, (current) => {
+    const currentColor = (current.targetColors || []).find((c) => c.id === targetId);
+    // 单张重试只能替换当前姿势；同色其他姿势（包含外部局部返修结果）已经保存的结果必须保留。
+    // 在 updateProjectWith 内部基于最新 current.targetColors 合并，避免并行重做其余姿势时互相覆盖。
+    const poseResults = mergeRecolorPoseResults(
+      currentColor?.poseResults ?? previousColor?.poseResults,
       generatedPoseResults,
       v.slot,
-    ),
-    savedCount=poseResults.filter(Boolean).length,
-    stepState = slotState(latestBySlot, expectedSourceCount),
-    collectionState =
+    );
+    const savedCount = poseResults.filter(Boolean).length;
+    const collectionState =
       savedCount === 0
         ? "failed"
         : savedCount < expectedSourceCount
           ? "partial_success"
           : "completed";
-  const colorState: TargetColor["status"] =
-    collectionState === "completed"
-      ? "success"
-      : collectionState === "partial_success"
-        ? "partial_success"
-        : stepState === "awaiting_confirmation"
-          ? "success"
-          : "failed";
-  await updateProjectWith(p.id, (current) => ({
-    currentStep: savedCount
-      ? Math.max(current.currentStep, 5)
-      : current.currentStep,
-    status: savedCount
-      ? "等待最终确认"
-      : current.status === "生成中"
-        ? "生成失败"
-        : current.status,
-    dependencyStatus: savedCount ? "current" : current.dependencyStatus,
-    targetColors: (current.targetColors || []).map((c) =>
-      c.id === targetId
-        ? ({
-            ...c,
-            status: colorState,
-            sourceCount: expectedSourceCount,
-            poseResults,
-          } as TargetColor)
-        : c,
-    ),
-    stepStatuses: {
-      ...current.stepStatuses,
-      "4": collectionState,
-      "5": savedCount ? "ready" : current.stepStatuses?.["5"] || "not_started",
-    },
-  }));
+    const colorState: TargetColor["status"] =
+      collectionState === "completed"
+        ? "success"
+        : collectionState === "partial_success"
+          ? "partial_success"
+          : stepState === "awaiting_confirmation"
+            ? "success"
+            : "failed";
+    return {
+      currentStep: savedCount
+        ? Math.max(current.currentStep, 5)
+        : current.currentStep,
+      status: savedCount
+        ? "等待最终确认"
+        : current.status === "生成中"
+          ? "生成失败"
+          : current.status,
+      dependencyStatus: savedCount ? "current" : current.dependencyStatus,
+      targetColors: (current.targetColors || []).map((c) =>
+        c.id === targetId
+          ? ({
+              ...c,
+              status: colorState,
+              sourceCount: expectedSourceCount,
+              poseResults,
+            } as TargetColor)
+          : c,
+      ),
+      stepStatuses: {
+        ...current.stepStatuses,
+        "4": collectionState,
+        "5": savedCount ? "ready" : current.stepStatuses?.["5"] || "not_started",
+      },
+    };
+  });
   return results;
 }
 

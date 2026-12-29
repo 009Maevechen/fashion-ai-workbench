@@ -152,3 +152,36 @@ test("单张重试失败时保留原槽位结果，整套重做仍使用新结�
   assert.deepEqual(mergeRecolorPoseResults(previous,["",""],1),previous);
   assert.deepEqual(mergeRecolorPoseResults(previous,["/api/files/one-new.jpg",""]),["/api/files/one-new.jpg",""]);
 });
+
+test("外部修图替换的复色槽位即使未带轮次ID也能正常展示与确认",()=>{
+  const repaired="/api/files/SKU/black-pose3-repaired.png";
+  const color={
+    id:"black",
+    name:"纯黑色",
+    status:"partial_success" as const,
+    sourceCount:3,
+    recolorRoundId:"round-2",
+    poseResults:["","",repaired],
+  };
+  const inpaintJob={
+    id:"inpaint-3",
+    projectId:"p",
+    sku:"SKU",
+    workflow:"inpaint",
+    provider:"external-repair",
+    model:"gemini",
+    mode:"quality",
+    inputImages:["/api/files/SKU/black-pose3.jpg"],
+    outputImages:[repaired],
+    promptVersion:"external-batch-repair-v1",
+    startedAt:"2026-01-04",
+    status:"needs_review",
+    targetColorId:"black",
+    slot:3,
+    inpaint:{sourceImageId:"orig-3",sourceStep:"recolor",sourceUrl:"/api/files/SKU/black-pose3.jpg",maskUrl:"",editPrompt:"",decision:"pending"},
+  } satisfies Job;
+  const displayed=displayRecolorResultForSlot(color,[inpaintJob],3);
+  assert.equal(displayed.url,repaired);
+  assert.equal(displayed.job?.id,"inpaint-3");
+  assert.equal(canManuallyConfirmRecolorJob(color,inpaintJob,repaired),true);
+});

@@ -45,7 +45,11 @@ export function canManuallyConfirmRecolorJob(
   job:Job|undefined,
   image?:string,
 ){
-  if(job && !jobInRecolorRound(job,color.recolorRoundId))return false;
+  const inRound=job?jobInRecolorRound(job,color.recolorRoundId):true;
+  const legacyPersistedInpaint=Boolean(
+    job&&job.workflow==="inpaint"&&!job.recolorRoundId&&resultWorkflow(job)==="recolor"&&job.targetColorId===color.id&&job.slot&&image&&job.outputImages.includes(image)&&color.poseResults?.[job.slot-1]===image,
+  );
+  if(job&&!inRound&&!legacyPersistedInpaint)return false;
   if(canManuallyConfirmJob(job,image))return true;
   if(!job||!image||job.status!=="stale"||job.dependencyStatus!=="stale")return false;
   if(resultWorkflow(job)!=="recolor"||job.targetColorId!==color.id||!job.slot)return false;
